@@ -2,10 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildSync } from "esbuild";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 const { outputFiles } = buildSync({
   stdin: {
     contents: "export * from './retouch'; export * from './smart'",
-    resolveDir: process.cwd(),
+    resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
   },
   bundle: true,
   write: false,
@@ -15,7 +16,7 @@ const { retouch, selection, sample, suggest, scale, pairs } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
 );
-const codes = Object.keys(JSON.parse(readFileSync("palette.json")));
+const codes = Object.keys(JSON.parse(readFileSync(new URL("../src/assets/palette.json", import.meta.url))));
 const [ink, shade, skin, white] = ["H7", "H16", "G1", "H1"].map((key) =>
   codes.indexOf(key),
 );

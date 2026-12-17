@@ -1,4 +1,4 @@
-import palette from "./palette.json";
+import palette from "../assets/palette.json";
 type RGB = number[];
 // OKLab coordinates for perceptual matching
 const linear = Float64Array.from({ length: 256 }, (_, v) =>

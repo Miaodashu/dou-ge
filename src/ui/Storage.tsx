@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { local, recover, migration, type Info } from "./records";
+import { local, recover, migration, type Info } from "../storage/records";
 export function Storage({
   count,
   refresh,

@@ -1,5 +1,6 @@
-import unittest, tempfile, copy, base64, sqlite3
+import unittest, tempfile, copy, base64, sqlite3, sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'server'))
 from archive import run, CODES, digest
 
 

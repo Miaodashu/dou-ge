@@ -1,5 +1,5 @@
-import type { Config } from "./runner";
-import { codes } from "./render";
+import type { Config } from "../algorithm/runner";
+import { codes } from "../render/render";
 export const version = "0.4.0";
 export type Trial = {
   id: string;

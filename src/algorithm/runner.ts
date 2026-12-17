@@ -1,4 +1,4 @@
-import { drawFrame, type Frame } from "./render";
+import { drawFrame, type Frame } from "../render/render";
 export type Config = {
   w: number;
   h: number;

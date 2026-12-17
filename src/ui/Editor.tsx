@@ -1,7 +1,7 @@
 import { Tune } from "./Tune";
 import { useRef, useState } from "react";
-import { codes, colors, modes, paint, stats } from "./render";
-import { type Trial, diff, stroke } from "./records";
+import { codes, colors, modes, paint, stats } from "../render/render";
+import { type Trial, diff, stroke } from "../storage/records";
 export function Editor({
   tune = false,
   row,

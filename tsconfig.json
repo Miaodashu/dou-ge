@@ -8,5 +8,5 @@
     "strict": true,
     "skipLibCheck": true
   },
-  "include": ["*.tsx", "engine.ts"]
+  "include": ["src"]
 }

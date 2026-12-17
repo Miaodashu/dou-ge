@@ -3,12 +3,12 @@
   "version": "0.4.0",
   "main": "index.js",
   "scripts": {
-    "test": "npm run build && node --test engine.test.mjs retouch.test.mjs workflow.test.mjs frame.test.mjs && python3 -m unittest test_archive",
+    "test": "npm run build && node --test tests/engine.test.mjs tests/retouch.test.mjs tests/workflow.test.mjs tests/frame.test.mjs && python3 -m unittest discover -s tests -p 'test_*.py'",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test:ui": "playwright test lab.spec.js",
-    "analysis": "python3 archive.py analysis",
-    "backup": "python3 archive.py snapshot"
+    "test:ui": "playwright test tests/lab.spec.js",
+    "analysis": "python3 server/archive.py analysis",
+    "backup": "python3 server/archive.py snapshot"
   },
   "keywords": [],
   "author": "",

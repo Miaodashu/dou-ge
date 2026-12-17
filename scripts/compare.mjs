@@ -1,4 +1,4 @@
-import { drawFrame } from "./frame.mjs";
+import { drawFrame } from "../src/render/frame.mjs";
 // Offline comparison against a user-supplied exported trial. No sample files bundled.
 import { loadImage, createCanvas } from "@napi-rs/canvas";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -9,7 +9,7 @@ if (!destination)
     "Usage: node compare.mjs source.jpg records.json report.html [recordIndex]",
   );
 const { codes, data } = JSON.parse(readFileSync(record, "utf8"));
-const palette = JSON.parse(readFileSync("palette.json", "utf8"));
+const palette = JSON.parse(readFileSync(new URL("../src/assets/palette.json", import.meta.url), "utf8"));
 assert.deepEqual(codes, Object.keys(palette));
 const trial = data[+index],
   { w, h, max, ink, remove, frame } = trial.config;

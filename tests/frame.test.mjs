@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCanvas } from "@napi-rs/canvas";
-import { drawFrame } from "./frame.mjs";
+import { drawFrame } from "../src/render/frame.mjs";
 test("all four corners survive full fit, including arbitrary angles", () => {
   for (const [w, h] of [
     [120, 60],

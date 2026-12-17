@@ -1,4 +1,4 @@
-import { connect, migration } from "./records";
+import { connect, migration } from "./storage/records";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -17,8 +17,8 @@ import {
   ImagePlus,
   Info,
 } from "lucide-react";
-import palette from "./palette.json";
-import "./style.css";
+import palette from "./assets/palette.json";
+import "./styles/style.css";
 import {
   codes,
   colors,
@@ -28,9 +28,9 @@ import {
   type Frame,
   full,
   drawFrame,
-} from "./render";
-import { Runner, type Config } from "./runner";
-import { Center } from "./Center";
+} from "./render/render";
+import { Runner, type Config } from "./algorithm/runner";
+import { Center } from "./ui/Center";
 const descriptions = [
   "直接取格子中心的颜色",
   "混合每格内的颜色",
@@ -42,7 +42,7 @@ const descriptions = [
   "结合细线和轮廓，清理相近杂色。",
   "本地算法简化色块、重画外轮廓，不使用 AI。",
 ];
-const sample = new URL("./cat.svg", import.meta.url).href;
+const sample = new URL("./assets/cat.svg", import.meta.url).href;
 function Crop({
   src,
   w,

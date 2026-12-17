@@ -1,4 +1,4 @@
-import { colors } from "./render";
+import { colors } from "../render/render";
 
 export type Evidence = {
   ink: number;

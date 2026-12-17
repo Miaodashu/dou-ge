@@ -1,4 +1,4 @@
-import palette from "./palette.json";
+import palette from "../assets/palette.json";
 export const codes = Object.keys(palette),
   colors = Object.values(palette);
 export const modes = [

@@ -10,6 +10,8 @@ import { createCanvas, Image } from "@napi-rs/canvas";
 import { readFileSync, readdirSync } from "node:fs";
 import vm from "node:vm";
 import { setTimeout as wait } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+const serverDir = fileURLToPath(new URL("../server", import.meta.url));
 const asset = (name) =>
   readFileSync(
     "dist/assets/" +
@@ -67,7 +69,11 @@ for (const online of [false, true])
                 folder,
                 action,
               ],
-              { input: body, maxBuffer: 10 * 1024 * 1024 },
+              {
+                input: body,
+                maxBuffer: 10 * 1024 * 1024,
+                env: { ...process.env, PYTHONPATH: serverDir },
+              },
             ),
           );
         win.fetch = async (url, options) => {

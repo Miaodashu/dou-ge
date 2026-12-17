@@ -2,8 +2,8 @@
 import base64, datetime, hashlib, json, math, os, sqlite3, sys, uuid, zlib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-CODES = list(json.loads((ROOT / 'palette.json').read_text()))
+ROOT = Path(__file__).resolve().parent.parent
+CODES = list(json.loads((ROOT / 'src/assets/palette.json').read_text()))
 FORMAT = 'douge-archive-1'
 
 

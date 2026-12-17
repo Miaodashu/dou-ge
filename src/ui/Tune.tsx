@@ -5,11 +5,11 @@ import {
   fixes,
   type Fix,
   type Evidence,
-} from "./smart";
+} from "../algorithm/smart";
 import { useEffect, useRef, useState, useMemo } from "react";
-import { codes, colors, modes, paint, stats } from "./render";
-import { retouch, selection, type Adjustment } from "./retouch";
-import type { Trial } from "./records";
+import { codes, colors, modes, paint, stats } from "../render/render";
+import { retouch, selection, type Adjustment } from "../algorithm/retouch";
+import type { Trial } from "../storage/records";
 
 export function Tune({
   row,

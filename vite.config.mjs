@@ -16,7 +16,7 @@ const allowed = new Set([
 ]);
 function call(action, body) {
   return new Promise((resolve, reject) => {
-    const proc = spawn("python3", ["archive.py", action], { cwd: root });
+    const proc = spawn("python3", ["server/archive.py", action], { cwd: root });
     const chunks = [];
     proc.stdout.on("data", (chunk) => chunks.push(chunk));
     proc.stderr.on("data", (msg) => console.error(msg.toString()));

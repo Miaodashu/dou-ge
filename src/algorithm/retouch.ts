@@ -1,4 +1,4 @@
-import { colors } from "./render";
+import { colors } from "../render/render";
 export type Box = { x: number; y: number; width: number; height: number };
 export function selection(a: number, b: number, w: number): Box {
   const x = a % w,

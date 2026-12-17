@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Runner, reference, type Config } from "./runner";
+import { Runner, reference, type Config } from "../algorithm/runner";
 import { Storage } from "./Storage";
-import { migration, store, create, diff, type Trial, version } from "./records";
-import { modes, paint, codes, full } from "./render";
+import { migration, store, create, diff, type Trial, version } from "../storage/records";
+import { modes, paint, codes, full } from "../render/render";
 import { Editor } from "./Editor";
-import "./center.css";
+import "../styles/center.css";
 type Start = "history" | "vote" | "edit" | "tune";
 const issues = [
   "五官变形",
