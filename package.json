@@ -1,0 +1,34 @@
+{
+  "name": "pindou",
+  "version": "0.4.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "npm run build && node --test engine.test.mjs retouch.test.mjs workflow.test.mjs frame.test.mjs && python3 -m unittest test_archive",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test:ui": "playwright test lab.spec.js",
+    "analysis": "python3 archive.py analysis",
+    "backup": "python3 archive.py snapshot"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "type": "module",
+  "dependencies": {
+    "@playwright/test": "^1.66.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "lucide-react": "^1.91.0",
+    "prettier": "^3.10.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.6"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "fake-indexeddb": "^6.2.9",
+    "jsdom": "^26.1.0"
+  }
+}
