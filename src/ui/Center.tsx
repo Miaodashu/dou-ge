@@ -1,8 +1,43 @@
 import { useEffect, useRef, useState } from "react";
 import { Runner, reference, type Config } from "../algorithm/runner";
 import { Storage } from "./Storage";
-import { migration, store, create, diff, type Trial, version } from "../storage/records";
+import {
+  migration,
+  store,
+  create,
+  diff,
+  type Trial,
+  version,
+} from "../storage/records";
 import { modes, paint, codes, full } from "../render/render";
+import {
+  commit,
+  createWork,
+  readDB,
+  digest,
+  readWork,
+  fileOf,
+} from "../studio/model";
+async function copyTrial(row: Trial, i: number) {
+  try {
+    const v = createWork(
+      row.name,
+      row.config,
+      row.edits[i] ?? row.grids[i],
+      "评测稿",
+    );
+    v.original = row.grids[i];
+    v.mode = i;
+    const p = readWork(fileOf(v));
+    p.origin = "评测稿";
+    p.fingerprint = await digest(row.image);
+    const db = await readDB();
+    await commit(db.rev, { ...db, rev: db.rev + 1, works: [p, ...db.works] });
+    alert("已另存到本机作品库，不含原图");
+  } catch {
+    alert("另存失败，请检查空间、版本与其他窗口");
+  }
+}
 import { Editor } from "./Editor";
 import "../styles/center.css";
 type Start = "history" | "vote" | "edit" | "tune";
@@ -256,6 +291,11 @@ export function Center({
                           : modes[i]}
                         {vote === i ? " ✓" : ""}
                       </button>
+                      {row.choice !== undefined && (
+                        <button onClick={() => void copyTrial(row, i)}>
+                          另存到作品库
+                        </button>
+                      )}
                       {row.choice !== undefined && (
                         <button onClick={() => setEdit(i)}>
                           {row.edits[i] ? "查看修图" : "修改此图"}

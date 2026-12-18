@@ -26,7 +26,7 @@ for (const online of [false, true])
       " UI: blind vote, edit, undo, redo, export, reopen, batch",
     async (t) => {
       const dom = new JSDOM('<div id="root"></div>', {
-        url: online ? "http://localhost/" : "http://localhost/?smart=1",
+        url: online ? "http://localhost/?lab=1" : "http://localhost/?smart=1",
         runScripts: "outside-only",
       });
       const win = dom.window,

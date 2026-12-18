@@ -1,0 +1,355 @@
+import { test, expect } from "@playwright/test";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { readFileSync } from "node:fs";
+const palette = JSON.parse(readFileSync("src/assets/palette.json"));
+const colors = Object.values(palette),
+  black = Object.keys(palette).indexOf("H7");
+test.use({
+  channel: "chrome",
+  baseURL: "http://127.0.0.1:5173",
+  hasTouch: true,
+  viewport: { width: 1024, height: 768 },
+});
+const btn = (p, name) => p.getByRole("button", { name, exact: true });
+const click = (p, name) => btn(p, name).click();
+const db = (p) =>
+  p.evaluate(async () => await (await import("/src/studio/model.ts")).readDB());
+async function choose(p, title, file) {
+  const upload = p.waitForEvent("filechooser");
+  await click(p, title);
+  await (await upload).setFiles(file);
+}
+async function data(p, button) {
+  const d = p.waitForEvent("download");
+  await click(p, button);
+  return readFileSync(await (await d).path());
+}
+async function at(p, x = 0, y = 0) {
+  const r = await p.locator(".paint5").boundingBox();
+  await p.touchscreen.tap(
+    Math.floor(r.x + x * r.width + 3),
+    Math.floor(r.y + y * r.height + 3),
+  );
+}
+async function saved(p) {
+  await expect(p.locator(".workName5 small")).toHaveText("已保存");
+}
+test.beforeEach(async ({ context, page }) => {
+  await context.route("**/*", (r) => {
+    const url = new URL(r.request().url());
+    return url.origin !== "http://127.0.0.1:5173" ||
+      url.pathname.startsWith("/api/archive") ||
+      url.pathname.includes("cat.svg") ||
+      url.pathname.endsWith("/generate")
+      ? r.abort()
+      : r.continue();
+  });
+  page.on("pageerror", (e) => {
+    throw e;
+  });
+});
+for (const [file, width, height] of [
+  [process.env.DOUGE_JPG, 1024, 768],
+  [process.env.DOUGE_PNG, 1180, 820],
+]) {
+  test(
+    "input, edit, restore, exact mirrored PNG and paginated boards " + width,
+    async ({ page: p }) => {
+      test.skip(!file, "Local user-provided image required");
+      await p.setViewportSize({ width, height });
+      await p.goto("/");
+      await click(p, "选图开始");
+      await choose(p, "选择本机图片", file);
+      await click(p, "进入创作台");
+      await saved(p);
+      const before = (await db(p)).works[0];
+      expect(before.source).toBeUndefined();
+      expect(before.grid.length).toBe(4096);
+      await at(p);
+      await saved(p);
+      expect((await db(p)).works[0].grid[0]).toBe(black);
+      await click(p, "橡皮");
+      await at(p);
+      await saved(p);
+      expect((await db(p)).works[0].grid[0]).toBe(-1);
+      await click(p, "撤销");
+      await saved(p);
+      await click(p, "显示");
+      await click(p, "重新取景与转图");
+      await click(p, "关闭");
+      await p.reload();
+      await saved(p);
+      const v = (await db(p)).works[0];
+      expect(v.grid[0]).toBe(black);
+      expect(v.original).toEqual(before.grid);
+      await click(p, "导出");
+      await p.getByText("左右镜像").check();
+      const im = await loadImage(await data(p, "成品 PNG")),
+        c = createCanvas(im.width, im.height).getContext("2d");
+      c.drawImage(im, 0, 0);
+      const bytes = c.getImageData(0, 0, im.width, im.height).data;
+      const expected = v.grid.map((_, i) => v.grid[i + 63 - 2 * (i % 64)]);
+      const grid = expected.map((_, i) => {
+        const s = im.width / 64,
+          at =
+            4 *
+            (Math.floor(((i % 64) + 0.5) * s) +
+              im.width * Math.floor((Math.floor(i / 64) + 0.5) * s));
+        return bytes[at + 3]
+          ? colors.indexOf(
+              "#" + Buffer.from(bytes.slice(at, at + 3)).toString("hex"),
+            )
+          : -1;
+      });
+      expect(grid).toEqual(expected);
+      const w = p.waitForEvent("popup");
+      await p.evaluate(() => {
+        const open = window.open;
+        window.open = (...args) => {
+          const win = open(...args);
+          win.print = () => {};
+          return win;
+        };
+      });
+      await click(p, "打印 / 存为 PDF");
+      const tab = await w;
+      await expect(tab.locator("canvas")).toHaveCount(9);
+      await expect(tab.locator("div").last()).toContainText("起点行 59 列 59");
+      await tab.close();
+      await click(p, "关闭");
+      await click(p, "返回作品库");
+      await click(p, "数据实验室");
+      await click(p, "从作品纳入");
+      await click(p, "确认纳入");
+      await expect(p.getByText(/1 个来源/)).toBeVisible();
+      await choose(p, "同条件盲选", file);
+      await click(p, "都不满意");
+      await expect(p.getByText("已保存到样本")).toBeVisible();
+      await click(p, "关闭");
+      await click(p, "问题回看");
+      await expect(p.getByText(/有标记 · 1/)).toBeVisible();
+      const anon = JSON.parse((await data(p, "匿名明细")).toString());
+      expect(anon[0].choice).toBe("双拒");
+      expect(anon[0].snapshot).toBeUndefined();
+      await click(p, "样本");
+      await click(p, "排除");
+      await click(p, "实验结果");
+      await expect(p.getByText("试验记录 · 0")).toBeVisible();
+      await click(p, "样本");
+      await expect(p.getByText(/0 个来源/)).toBeVisible();
+      p.once("dialog", (d) => d.accept());
+      await click(p, "撤回并删除");
+      await expect(btn(p, "排除")).toHaveCount(0);
+    },
+  );
+}
+test("tracing, reposition, opacity and pinch isolation", async ({
+  page: p,
+  context,
+}) => {
+  const file = process.env.DOUGE_PNG;
+  test.skip(!file, "Local image required");
+  await p.setViewportSize({ width: 1366, height: 1024 });
+  await p.goto("/");
+  await p.getByRole("button", { name: /垫图描绘/ }).click();
+  await choose(p, "选择本机图片", file);
+  await click(p, "进入创作台");
+  await saved(p);
+  await expect(btn(p, "跟拼")).toBeDisabled();
+  await click(p, "底图已锁定");
+  await p.mouse.move(440, 310);
+  await p.mouse.down();
+  await p.mouse.move(496, 335);
+  await p.mouse.up();
+  await saved(p);
+  const first = (await db(p)).works[0];
+  expect(first.layer.x).toBeGreaterThan(0);
+  expect(first.grid.every((v) => v < 0)).toBeTruthy();
+  await click(p, "拖动定位中");
+  const cdp = await context.newCDPSession(p);
+  for (const [type, touchPoints] of [
+    ["touchStart", [{ x: 500, y: 300 }]],
+    [
+      "touchStart",
+      [
+        { x: 500, y: 300 },
+        { x: 650, y: 300 },
+      ],
+    ],
+    [
+      "touchMove",
+      [
+        { x: 470, y: 300 },
+        { x: 690, y: 300 },
+      ],
+    ],
+    ["touchEnd", []],
+  ]) {
+    await cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+  }
+  await expect(btn(p, "跟拼")).toBeDisabled();
+  await at(p, 0.5, 0.5);
+  await saved(p);
+  await p.getByLabel("豆稿不透明度").press("Home");
+  await saved(p);
+  const v = (await db(p)).works[0];
+  expect(v.grid.filter((i) => i >= 0)).toHaveLength(1);
+  expect(v.layer.beads).toBe(0);
+  await click(p, "导出");
+  const doc = JSON.parse((await data(p, "完整作品文件")).toString());
+  expect(doc.ref).toBeUndefined();
+  expect(doc.grid).toEqual(v.grid);
+});
+test("stock, resume board, concurrent deduction and reversal", async ({
+  page: p,
+  context,
+}) => {
+  await p.goto("/");
+  await click(p, "豆仓");
+  await click(p, "批量入库");
+  await p.locator("textarea").fill("H7,86");
+  await click(p, "预览入库");
+  await click(p, "确认入库");
+  await click(p, "首页");
+  await click(p, "新建画布");
+  await click(p, "进入创作台");
+  await at(p);
+  await click(p, "备料");
+  await p.locator("button.supply5").click();
+  await saved(p);
+  expect(Object.values((await db(p)).stock)).toEqual([86]);
+  await click(p, "跟拼");
+  await click(p, "本板此色完成");
+  await saved(p);
+  await p.reload();
+  await click(p, "完工 · 核对用量");
+  await saved(p);
+  const other = await context.newPage();
+  await other.goto(p.url());
+  await saved(other);
+  for (const t of [p, other]) {
+    await click(t, "完工扣库存");
+    await click(t, "确认扣减");
+    if (t === p) await saved(p);
+  }
+  await expect(other.getByRole("alert")).toContainText("其他窗口");
+  expect(Object.values((await db(p)).stock)).toEqual([85]);
+  await click(p, "返回作品库");
+  await click(p, "豆仓");
+  await click(p, "出入库流水");
+  p.once("dialog", (d) => d.accept());
+  await btn(p, "冲销").first().click();
+  await expect
+    .poll(async () => Object.values((await db(p)).stock))
+    .toEqual([86]);
+});
+test("disabled storage and quota still allow file export", async ({
+  page: p,
+}) => {
+  for (const disabled of [false, true]) {
+    await p.addInitScript((disabled) => {
+      if (disabled) Object.defineProperty(window, "indexedDB", { value: null });
+      else
+        IDBObjectStore.prototype.put = function () {
+          this.transaction.abort();
+        };
+    }, disabled);
+    await p.goto("/");
+    await click(p, "新建画布");
+    await click(p, "进入创作台");
+    await expect(p.getByRole("alert")).toBeVisible();
+    await click(p, "导出");
+    expect(
+      JSON.parse((await data(p, "完整作品文件")).toString()).grid.length,
+    ).toBe(900);
+    await p.goto("about:blank");
+  }
+});
+test("mock AI setup, canceled generation and recovery, no credentials in browser DB", async ({
+  page: p,
+}) => {
+  let count = 0;
+  await p.route("**/api/studio/*", async (r) => {
+    const name = r.request().url().split("/").at(-1);
+    if (name === "generate" && ++count === 1)
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    await r.fulfill({
+      status: name === "generate" && count === 2 ? 429 : 200,
+      json:
+        name === "options"
+          ? { services: ["OpenAI"] }
+          : name === "test"
+            ? { token: "mock-token" }
+            : name === "generate"
+              ? {
+                  error: "测试限流",
+                  image:
+                    "data:image/png;base64," +
+                    createCanvas(1, 1).toBuffer("image/png").toString("base64"),
+                }
+              : { ok: true },
+    });
+  });
+  await p.goto("/");
+  await p.getByRole("button", { name: /AI 创作/ }).click();
+  await click(p, "配置服务");
+  await p.getByLabel("API Key").fill("mock-credential");
+  await click(p, "测试连接");
+  await p.locator("textarea").fill("测试");
+  p.on("dialog", (d) => d.accept());
+  const generate = () => click(p, "确认内容并生成 · 可能计费");
+  await generate();
+  await click(p, "取消请求");
+  await generate();
+  await expect(p.getByText("测试限流")).toBeVisible();
+  await p.waitForTimeout(900);
+  await expect(btn(p, "设为垫图")).toHaveCount(0);
+  await generate();
+  await expect(btn(p, "设为垫图")).toBeVisible();
+  expect(
+    JSON.stringify([
+      await db(p),
+      await p.evaluate(() => [localStorage, sessionStorage]),
+    ]),
+  ).not.toContain("mock-");
+});
+test("desktop library, revision, deletion undo, copy and damaged import", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 1512, height: 982 });
+  await p.goto("/");
+  await click(p, "新建画布");
+  await click(p, "进入创作台");
+  await at(p);
+  await saved(p);
+  await click(p, "历史");
+  p.once("dialog", (d) => d.accept());
+  await p.locator(".version5").first().click();
+  await saved(p);
+  await expect(btn(p, "跟拼")).toBeDisabled();
+  await click(p, "返回作品库");
+  await click(p, "管理作品");
+  await p.getByLabel("作品名").fill("桌面画稿");
+  await click(p, "保存信息");
+  await click(p, "管理作品");
+  await click(p, "创建副本");
+  await saved(p);
+  await at(p);
+  await saved(p);
+  const [copy, orig] = (await db(p)).works;
+  expect(copy.id).not.toEqual(orig.id);
+  expect(orig.grid[0]).toEqual(-1);
+  await click(p, "返回作品库");
+  await btn(p, "管理作品").first().click();
+  p.once("dialog", (d) => d.accept());
+  await click(p, "删除作品");
+  await click(p, "撤销删除");
+  await expect(p.locator(".card5")).toHaveCount(2);
+  await choose(p, "导入作品", {
+    name: "bad.json",
+    mimeType: "application/json",
+    buffer: Buffer.from("{}"),
+  });
+  await expect(p.getByRole("status")).toContainText("不兼容");
+  await expect(p.locator(".card5")).toHaveCount(2);
+});

@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 test.use({ channel: "chrome", baseURL: "http://127.0.0.1:5173" });
 test("compare and export", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?lab=1");
   await expect(page.locator("canvas")).toHaveCount(3);
   for (const width of [390, 820, 1280]) {
     await page.setViewportSize({ width, height: 900 });

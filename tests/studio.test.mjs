@@ -1,0 +1,132 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { buildSync } from "esbuild";
+import { indexedDB } from "fake-indexeddb";
+globalThis.indexedDB = indexedDB;
+const code = buildSync({
+  entryPoints: ["src/studio/model.ts"],
+  format: "esm",
+  bundle: true,
+  write: false,
+}).outputFiles[0].contents;
+const m = await import(
+  "data:text/javascript;base64," + Buffer.from(code).toString("base64")
+);
+test("project, reference privacy, import bounds and revised progress", () => {
+  const p = m.createWork("试作", m.config(3, 2), [1, 2, 1, -1, 1, 1], "图片");
+  p.done = [0, 1, 4];
+  p.source = "fake";
+  p.ref = "fake";
+  const q = m.revise(p, [2, 2, 1, -1, -1, 1]);
+  assert.deepEqual(q.done, [1]);
+  const file = m.fileOf(q);
+  assert(!JSON.stringify(file).includes("fake"));
+  assert.deepEqual(m.readWork(file).grid, q.grid);
+  assert.throws(() => m.readWork({ ...file, grid: [999] }));
+});
+test("revision conflicts prevent stale writes", async () => {
+  const d = await m.readDB();
+  await m.commit(d.rev, { ...d, rev: 1 });
+  await assert.rejects(m.commit(d.rev, { ...d, rev: 1 }));
+});
+
+test("stock gap, spec separation, invalid batch, duplicate use and reversal", () => {
+  const p = m.createWork("挂件", m.config(10, 12), Array(120).fill(0), "手绘");
+  const key = m.stockKey(p.spec, 0);
+  const db = m.ledger(m.empty(), "初始", { [key]: 86 });
+  assert.equal(m.materials(p, db)[0].missing, 34);
+  assert.equal(m.materials({ ...p, spec: m.specs[1] }, db)[0].missing, null);
+  assert.throws(() => m.parseStock("A1,9\nA1,5", p.spec));
+  assert.throws(() => m.parseStock("A1,99\nB1,-1", p.spec));
+  assert.throws(() => m.ledger(db, "消耗", { [key]: -120 }, p.batch));
+  const used = m.ledger(db, "消耗", { [key]: -86 }, p.batch);
+  assert.throws(() => m.ledger(used, "消耗", { [key]: 0 }, p.batch));
+  const back = m.ledger(
+    used,
+    "冲销",
+    { [key]: 86 },
+    undefined,
+    used.logs[0].id,
+  );
+  assert.equal(back.stock[key], 86);
+  assert.throws(() =>
+    m.ledger(back, "重复", { [key]: 86 }, undefined, used.logs[0].id),
+  );
+});
+test("draw tools preserve boundaries and support clipping preview", async () => {
+  const code = buildSync({
+    entryPoints: ["src/studio/draw.ts"],
+    format: "esm",
+    bundle: true,
+    write: false,
+  }).outputFiles[0].contents;
+  const { draw, move, box } = await import(
+    "data:text/javascript;base64," + Buffer.from(code).toString("base64")
+  );
+  const g = [0, -1, 1, 1, -1, -1];
+  assert.deepEqual(draw(g, 3, 2, 2, 3, "填充"), [0, -1, 3, 1, -1, -1]);
+  assert.deepEqual(draw(g, 3, 2, 2, 3, "换色"), [0, -1, 3, 3, -1, -1]);
+  assert.deepEqual(draw(g, 3, 0, 5, 2, "矩形"), Array(6).fill(2));
+  assert.deepEqual(
+    move(g, 3, box(3, 0, 2), 0, 0, "水平翻转").next,
+    [1, -1, 0, 1, -1, -1],
+  );
+  assert.equal(move(g, 3, box(3, 0, 2), 1, 0, "移动选区").clipped, true);
+});
+import { createServer } from "node:http";
+import { aiService } from "../server/ai.mjs";
+test("AI loopback adapter, model probe, confirmation, expiry invalidation and redaction", async (t) => {
+  const calls = [];
+  const handler = aiService(async (url, init) => {
+    calls.push({ url, init });
+    if (init.headers.Authorization === "Bearer fake-bad")
+      return new Response("fake-bad", { status: 401 });
+    return Response.json({ data: [{ b64_json: "YQ==" }] });
+  });
+  const server = createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const post = async (path, body, token = "", site = origin) => {
+    const res = await fetch(origin + "/api/studio/" + path, {
+      method: "POST",
+      headers: {
+        Origin: site,
+        "X-Douge": "studio",
+        "Content-Type": "application/json",
+        "X-Studio-Session": token,
+      },
+      body: JSON.stringify(body),
+    });
+    const value = await res.json();
+    assert(!JSON.stringify(value).includes("fake-"));
+    return value;
+  };
+  const config = { service: "OpenAI", key: "fake-local", model: "mock" };
+  assert.ok((await post("test", config, "", "https://else.invalid")).error);
+  assert.ok(
+    (await post("test", { ...config, service: "https://else.invalid" })).error,
+  );
+  assert.equal(calls.length, 0);
+  assert.ok((await post("test", { ...config, key: "fake-bad" })).error);
+  const { token } = await post("test", config);
+  assert(token);
+  assert.equal(calls.at(-1).init.method, "GET");
+  assert.equal(calls.at(-1).init.body, undefined);
+  assert.ok((await post("generate", { prompt: "test" }, token)).error);
+  const body = { prompt: "test", confirm: true };
+  assert.ok((await post("generate", body, token)).image);
+  assert.match(calls.at(-1).url, /images\/generations$/);
+  assert.ok(
+    (
+      await post(
+        "generate",
+        { ...body, image: "data:image/png;base64,YQ==" },
+        token,
+      )
+    ).image,
+  );
+  assert.match(calls.at(-1).url, /images\/edits$/);
+  await post("clear", {}, token);
+  assert.ok((await post("generate", body, token)).error);
+});

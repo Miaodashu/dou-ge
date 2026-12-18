@@ -17,7 +17,7 @@ import {
   ImagePlus,
   Info,
 } from "lucide-react";
-import palette from "./assets/palette.json";
+
 import "./styles/style.css";
 import {
   codes,
@@ -31,6 +31,10 @@ import {
 } from "./render/render";
 import { Runner, type Config } from "./algorithm/runner";
 import { Center } from "./ui/Center";
+import { focusFrame } from "./algorithm/pendant";
+import { Quality } from "./ui/Quality";
+import type { Category } from "./algorithm/quality";
+
 const descriptions = [
   "直接取格子中心的颜色",
   "混合每格内的颜色",
@@ -187,6 +191,22 @@ function App() {
       ),
     );
   }, []);
+  const [pendant, setPendant] = useState(false),
+    [join, setJoin] = useState(true);
+  const beforeMini = useRef<
+    { w: number; h: number; frame: Frame; src: string } | undefined
+  >(undefined);
+  function leaveMini() {
+    const prev = beforeMini.current;
+    if (prev) {
+      W(prev.w);
+      H(prev.h);
+      F(prev.src === src ? prev.frame : full);
+      beforeMini.current = undefined;
+    }
+    setPendant(false);
+  }
+  const sourceImage = useRef<HTMLImageElement>(null);
   const [frame, F] = useState(full),
     [remove, B] = useState(true);
 
@@ -205,6 +225,9 @@ function App() {
     [compare, setCompare] = useState(true),
     [dialog, D] = useState(-1),
     [error, E] = useState(""),
+    [fileError, setFileError] = useState(""),
+    [quality, setQuality] = useState(params.has("quality")),
+    [category, setCategory] = useState<Category>("人像"),
     [results, R] = useState<number[][]>([]);
   const file = useRef<HTMLInputElement>(null);
   const selected = lab ? algo : mode,
@@ -222,20 +245,25 @@ function App() {
   }, [mode, compare, lab]);
   const current = results[selected] || [],
     list = stats(current);
+  const uploadSeq = useRef(0);
   function upload(f?: File) {
     if (!f) return;
+    const ticket = ++uploadSeq.current;
     const url = URL.createObjectURL(f),
       im = new Image();
     im.onload = () => {
+      if (ticket !== uploadSeq.current) return URL.revokeObjectURL(url);
       setSrc(url);
       setFile(f);
+      setFileError("");
       F(full);
 
       E("");
     };
     im.onerror = () => {
       URL.revokeObjectURL(url);
-      E("图片读取失败，请换一张 PNG、JPG 或 WebP 图片。");
+      if (ticket !== uploadSeq.current) return;
+      setFileError("图片读取失败，请换一张 PNG、JPG 或 WebP 图片。");
     };
     im.src = url;
   }
@@ -261,7 +289,10 @@ function App() {
       open("tune");
     }
   }, [updating, current.length]);
+  const mini =
+    quality && pendant && Math.min(w, h) >= 16 && Math.max(w, h) <= 36;
   const config: Config = {
+    ...(mini ? { mini: true } : {}),
     w,
     h,
     frame,
@@ -309,7 +340,7 @@ function App() {
       active = false;
       clearTimeout(timer);
     };
-  }, [src, w, h, max, ink, frame, remove, outline, shadows, local]);
+  }, [src, w, h, max, ink, frame, remove, outline, shadows, local, mini]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") D(-1);
@@ -319,6 +350,7 @@ function App() {
   }, []);
   function save() {
     if (!current.length) return;
+
     const c = document.createElement("canvas");
     paint(c, current, w, h, true, true);
     const link = document.createElement("a");
@@ -342,7 +374,7 @@ function App() {
       aria-label={label}
       min="1"
       max="128"
-      key={n}
+      key={label + n}
       defaultValue={n}
       onKeyDown={(e) => {
         if (e.key === "Enter") e.currentTarget.blur();
@@ -358,14 +390,18 @@ function App() {
     <>
       <header>
         <div className="bar">
-          <b className="logo">
+          <a href="/#数据实验室" title="回到数据实验室"><b className="logo">
             <i />
             豆格
-          </b>
+          </b></a>
           <button
             aria-label={lab ? "返回生成器" : "算法实验室"}
             className="nav"
-            onClick={() => setLab(!lab)}
+            onClick={() => {
+              setQuality(false);
+              leaveMini();
+              setLab(!lab);
+            }}
           >
             <FlaskConical />
             {lab ? "返回生成器" : "算法实验室"}
@@ -376,13 +412,14 @@ function App() {
           </button>
           <button
             className="smartEntry"
+            hidden={quality}
             disabled={updating || !current.length}
             onClick={() => open("tune")}
           >
             <Sparkles />
             智能精修
           </button>
-          {exportBtn}
+          {!quality && exportBtn}
         </div>
       </header>
       <main
@@ -421,7 +458,7 @@ function App() {
             title="调整取景"
             onClick={() => D(-2)}
           >
-            <img src={src} />
+            <img ref={sourceImage} src={src} />
             <small>{src === sample ? "示例原图" : "原图"}</small>
             <ImagePlus />
           </button>
@@ -439,8 +476,14 @@ function App() {
             <Upload />
             上传图片
           </button>
-          <p>保存评分或修图时同步保存原图</p>
-          {error && <strong role="alert">{error}</strong>}
+          <p>
+            {quality
+              ? "试验记录仅保存图纸与评测数据"
+              : "保存评分或修图时同步保存原图"}
+          </p>
+          {(fileError || error) && (
+            <strong role="alert">{fileError || error}</strong>
+          )}
           <hr />
           <div className="row">
             画布尺寸<small>宽 × 高（颗）</small>
@@ -449,18 +492,20 @@ function App() {
             {dim(w, W, "宽")} × {dim(h, H, "高")}
           </div>
           <div className="presets">
-            {[16, 20, 24, 30].map((n) => (
-              <button
-                key={n}
-                className={w === n && h === n ? "on" : ""}
-                onClick={() => {
-                  W(n);
-                  H(n);
-                }}
-              >
-                {n}²
-              </button>
-            ))}
+            {(pendant ? [16, 20, 24, 29, 30, 36] : [16, 20, 24, 30]).map(
+              (n) => (
+                <button
+                  key={n}
+                  className={w === n && h === n ? "on" : ""}
+                  onClick={() => {
+                    W(n);
+                    H(n);
+                  }}
+                >
+                  {n}²
+                </button>
+              ),
+            )}
           </div>
           <button
             className="portrait"
@@ -554,140 +599,249 @@ function App() {
         </aside>
         <section>
           <div className="actions">
-            <button className="on" onClick={() => open("history")}>
-              测试中心
+            <button
+              className={quality && !pendant ? "on" : ""}
+              aria-pressed={quality && !pendant}
+              onClick={() => {
+                setQuality(pendant || !quality);
+                leaveMini();
+                setLab(false);
+              }}
+            >
+              {quality && !pendant ? "关闭试验" : "质量试验"}
             </button>
             <button
-              disabled={updating || !results.length}
-              onClick={() => open("vote")}
+              aria-pressed={pendant}
+              className={pendant ? "on" : ""}
+              onClick={() => {
+                if (!pendant) beforeMini.current = { w, h, frame, src };
+                if (!pendant && (Math.min(w, h) < 16 || Math.max(w, h) > 36)) {
+                  W(24);
+                  H(24);
+                }
+                setLab(false);
+                setQuality(!pendant);
+                if (pendant) leaveMini();
+                else setPendant(true);
+              }}
             >
-              盲选评分
+              {pendant ? "退出小挂件" : "小挂件"}
             </button>
-            <button
-              disabled={updating || !current.length}
-              onClick={() => open("edit")}
-            >
-              逐颗修图
-            </button>
-            <button
-              className="on"
-              disabled={updating || !current.length}
-              onClick={() => open("tune")}
-            >
-              智能精修
-            </button>
-            <small>
-              {updating ? "生成中…" : results.length ? ms + " ms" : "暂无结果"}
-            </small>
+            {quality ? (
+              <small>本机试验 · 不影响实验室原稿</small>
+            ) : (
+              <>
+                <button className="on" onClick={() => open("history")}>
+                  测试中心
+                </button>
+                <button
+                  disabled={updating || !results.length}
+                  onClick={() => open("vote")}
+                >
+                  盲选评分
+                </button>
+                <button
+                  disabled={updating || !current.length}
+                  onClick={() => open("edit")}
+                >
+                  逐颗修图
+                </button>
+                <button
+                  className="on"
+                  disabled={updating || !current.length}
+                  onClick={() => open("tune")}
+                >
+                  智能精修
+                </button>
+                <small>
+                  {updating
+                    ? "生成中…"
+                    : results.length
+                      ? ms + " ms"
+                      : "暂无结果"}
+                </small>
+              </>
+            )}
           </div>
           <div className="storageLabel" role="status">
             {storageLabel}
           </div>
-          <div className="row top">
-            <h2>
-              {lab ? "算法对比" : "生成模式"}{" "}
-              <small>{lab ? "6 种方案" : w + " × " + h}</small>
-            </h2>
-            {!lab && (
-              <button
-                style={{ marginLeft: "auto" }}
-                aria-pressed={compare}
-                className={compare ? "on" : ""}
-                onClick={() => setCompare(!compare)}
-              >
-                {compare ? "单图查看" : "并排对比"}
+          {pendant && (
+            <div className="miniTools">
+              <button aria-pressed={frame.zoom === 1} onClick={() => F(full)}>
+                完整构图
               </button>
-            )}
-            <button
-              className={grid ? "on" : ""}
-              aria-pressed={grid}
-              onClick={() => G(!grid)}
-            >
-              <Grid3X3 />
-              网格
-            </button>
-          </div>
-          {!lab && (
-            <div className="tabs">
-              {[6, 7, 8].map((i) => (
-                <button
-                  key={i}
-                  aria-pressed={mode === i}
-                  onClick={() => setMode(i)}
-                >
-                  {modes[i]}
-                </button>
-              ))}
+              <button
+                disabled={
+                  !results[7] ||
+                  updating ||
+                  !mini ||
+                  frame.zoom !== 1 ||
+                  !!frame.angle
+                }
+                onClick={() => {
+                  const im = sourceImage.current!;
+                  if (im.naturalHeight)
+                    F(
+                      focusFrame(
+                        results[7],
+                        w,
+                        h,
+                        im.naturalWidth / im.naturalHeight,
+                      ),
+                    );
+                }}
+              >
+                主体特写
+              </button>
+              <button aria-pressed={join} onClick={() => setJoin(!join)}>
+                连接短间隙 {join ? "开" : "关"}
+              </button>
+              <small>
+                特写可能裁掉人物。开启连接会补 1–2 格短间隙，并尝试加固细连接。
+              </small>
             </div>
           )}
-          <div
-            ref={cards}
-            className={lab ? "cards" : compare ? "cards triple" : "cards solo"}
-          >
-            {(lab ? [5, 3, 4, 2, 0, 1] : compare ? [6, 7, 8] : [mode]).map(
-              (i) => {
-                const name = modes[i];
-                const g = results[i] || [],
-                  st = stats(g);
-                return (
-                  <article
-                    key={i}
-                    className={selected === i ? "active" : ""}
-                    onClick={() => S(i)}
+          {quality ? (
+            pendant && !mini ? (
+              <p>
+                小挂件支持宽高各 16–36
+                格。请选择左侧尺寸，或退出小挂件继续使用当前尺寸。
+              </p>
+            ) : updating || !results[7] || (mini && !results[9]) ? (
+              <p>{error || "生成中…"}</p>
+            ) : (
+              <Quality
+                key={JSON.stringify([src, config, category, join])}
+                join={join}
+                file={sourceFile}
+                onEdit={() => {
+                  uploadSeq.current++;
+                }}
+                category={category}
+                setCategory={setCategory}
+                config={config}
+                results={results}
+                src={src}
+                ms={ms}
+              />
+            )
+          ) : (
+            <>
+              <div className="row top">
+                <h2>
+                  {lab ? "算法对比" : "生成模式"}{" "}
+                  <small>{lab ? "6 种方案" : w + " × " + h}</small>
+                </h2>
+                {!lab && (
+                  <button
+                    style={{ marginLeft: "auto" }}
+                    aria-pressed={compare}
+                    className={compare ? "on" : ""}
+                    onClick={() => setCompare(!compare)}
                   >
-                    <div className="row">
-                      <button className="name" aria-pressed={selected === i}>
-                        {lab && <em>{"ABCDEF"[i]}</em>}
-                        {name}
-                        {selected === i && <Check />}
-                      </button>
-                      <button
-                        aria-label={"放大" + name}
-                        onClick={() => {
-                          S(i);
-                          D(i);
-                        }}
-                      >
-                        <Expand />
-                      </button>
-                    </div>
+                    {compare ? "单图查看" : "并排对比"}
+                  </button>
+                )}
+                <button
+                  className={grid ? "on" : ""}
+                  aria-pressed={grid}
+                  onClick={() => G(!grid)}
+                >
+                  <Grid3X3 />
+                  网格
+                </button>
+              </div>
+              {!lab && (
+                <div className="tabs">
+                  {[6, 7, 8].map((i) => (
                     <button
-                      className="preview checker"
-                      title={descriptions[i]}
-                      onDoubleClick={() => D(i)}
+                      key={i}
+                      aria-pressed={mode === i}
+                      onClick={() => setMode(i)}
                     >
-                      {g.length ? (
-                        <canvas
-                          style={{ aspectRatio: w + "/" + h }}
-                          ref={(c) => {
-                            if (c) paint(c, g, w, h, grid);
-                          }}
-                        />
-                      ) : (
-                        "正在转换…"
-                      )}
+                      {modes[i]}
                     </button>
-                    {!lab && <div className="caption">{descriptions[i]}</div>}
-                    <div className="row foot">
-                      <span>
-                        {st.length} 色 · {g.filter((x) => x >= 0).length} 颗
-                      </span>
-                      <div>
-                        {st.slice(0, 8).map(([id]) => (
-                          <i key={id} style={{ background: colors[id] }} />
-                        ))}
-                        {st.length > 8 ? "+" + (st.length - 8) : ""}
-                      </div>
-                    </div>
-                  </article>
-                );
-              },
-            )}
-          </div>
-          <div className="hint">
-            <Info />
-            当前导出「{modes[selected]}」 · 放大可查看每种豆子的用量。
-          </div>
+                  ))}
+                </div>
+              )}
+              <div
+                ref={cards}
+                className={
+                  lab ? "cards" : compare ? "cards triple" : "cards solo"
+                }
+              >
+                {(lab ? [5, 3, 4, 2, 0, 1] : compare ? [6, 7, 8] : [mode]).map(
+                  (i) => {
+                    const name = modes[i];
+                    const g = results[i] || [],
+                      st = stats(g);
+                    return (
+                      <article
+                        key={i}
+                        className={selected === i ? "active" : ""}
+                        onClick={() => S(i)}
+                      >
+                        <div className="row">
+                          <button
+                            className="name"
+                            aria-pressed={selected === i}
+                          >
+                            {lab && <em>{"ABCDEF"[i]}</em>}
+                            {name}
+                            {selected === i && <Check />}
+                          </button>
+                          <button
+                            aria-label={"放大" + name}
+                            onClick={() => {
+                              S(i);
+                              D(i);
+                            }}
+                          >
+                            <Expand />
+                          </button>
+                        </div>
+                        <button
+                          className="preview checker"
+                          title={descriptions[i]}
+                          onDoubleClick={() => D(i)}
+                        >
+                          {g.length ? (
+                            <canvas
+                              style={{ aspectRatio: w + "/" + h }}
+                              ref={(c) => {
+                                if (c) paint(c, g, w, h, grid);
+                              }}
+                            />
+                          ) : (
+                            "正在转换…"
+                          )}
+                        </button>
+                        {!lab && (
+                          <div className="caption">{descriptions[i]}</div>
+                        )}
+                        <div className="row foot">
+                          <span>
+                            {st.length} 色 · {g.filter((x) => x >= 0).length} 颗
+                          </span>
+                          <div>
+                            {st.slice(0, 8).map(([id]) => (
+                              <i key={id} style={{ background: colors[id] }} />
+                            ))}
+                            {st.length > 8 ? "+" + (st.length - 8) : ""}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  },
+                )}
+              </div>
+              <div className="hint">
+                <Info />
+                当前导出「{modes[selected]}」 · 放大可查看每种豆子的用量。
+              </div>
+            </>
+          )}
         </section>
       </main>
       {center && (
@@ -773,4 +927,6 @@ function App() {
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+import { Studio } from "./studio/Studio";
+const params = new URLSearchParams(window.location.search);
+createRoot(document.getElementById("root")!).render(params.has("lab") || params.has("smart") ? <App /> : <Studio />);

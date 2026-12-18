@@ -1,0 +1,727 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  House,
+  Plus,
+  FolderOpen,
+  Boxes,
+  FlaskConical,
+  Settings,
+  ImagePlus,
+  ArrowRight,
+  PenLine,
+  Layers,
+  Sparkles,
+  KeyRound,
+  FileUp,
+  Star,
+  Ellipsis,
+  ArrowLeft,
+  Download,
+  Check,
+  ChevronRight,
+} from "lucide-react";
+import { codes, stats } from "../render/render";
+import {
+  type Work,
+  type DB,
+  commit,
+  readDB,
+  empty,
+  exportWork,
+  uid,
+  layer,
+  beadCount,
+  status,
+  materials,
+  readWork,
+  fileOf,
+  download,
+} from "./model";
+import { pickFile, Popup, Preview } from "./common";
+import { NewWork, type Draft } from "./NewWork";
+import { Canvas } from "./Canvas";
+import { Output, Follow, Prepare, Store } from "./Make";
+import { AI } from "./AI";
+import { Lab } from "./Lab";
+import { scene } from "./art";
+import "./studio.css";
+
+const nav = [
+  ["首页", House],
+  ["创作", Plus],
+  ["作品库", FolderOpen],
+  ["豆仓", Boxes],
+  ["数据实验室", FlaskConical],
+  ["设置", Settings],
+] as const;
+const actions = [
+  ["图片转图", ImagePlus, "照片与插画"],
+  ["小挂件", KeyRound, "16–36 格"],
+  ["自由绘制", PenLine, "空白画布"],
+  ["垫图描绘", Layers, "对照原图"],
+  ["AI 创作", Sparkles, "灵感草稿"],
+] as const;
+function route() {
+  try {
+    return decodeURIComponent(window.location.hash.slice(1) || "首页");
+  } catch {
+    return "首页";
+  }
+}
+function Library({
+  works,
+  details,
+  open,
+  save,
+}: {
+  works: Work[];
+  details?: (p: Work) => void;
+  open: (p: Work) => void;
+  save: (p: Work) => void;
+}) {
+  return (
+    <div className="cards5">
+      {works.map((p) => (
+        <div className="card5" key={p.id}>
+          <button className="picture5 check5" onClick={() => open(p)}>
+            <Preview g={p.grid} w={p.cfg.w} />
+            <span>{status(p)}</span>
+          </button>
+          <div className="row5">
+            <button className="title5" onClick={() => open(p)}>
+              {p.name}
+            </button>
+            <button
+              aria-label="收藏"
+              aria-pressed={p.star}
+              onClick={() => save({ ...p, star: !p.star })}
+            >
+              <Star fill={p.star ? "currentColor" : "none"} />
+            </button>
+            {details && (
+              <button aria-label="管理作品" onClick={() => details(p)}>
+                <Ellipsis />
+              </button>
+            )}
+          </div>
+          <small>
+            {p.cfg.w} × {p.cfg.h} · {stats(p.grid).length} 色 · {p.origin}{" "}
+            {p.tags}
+          </small>
+        </div>
+      ))}
+    </div>
+  );
+}
+export function Studio() {
+  const [db, D] = useState(empty),
+    [ready, R] = useState(false),
+    [page, P] = useState(route),
+    [saving, S] = useState("读取中"),
+    [message, N] = useState(""),
+    [failed, F] = useState(false);
+  const ref = useRef(db),
+    queue = useRef(Promise.resolve()),
+    failure = useRef(false),
+    timer = useRef(0);
+  const [draft, A] = useState<Draft>(),
+    [ai, I] = useState<"设置" | "创作">(),
+    [edit, E] = useState<Work>(),
+    [deleted, X] = useState<Work>(),
+    [output, O] = useState(false);
+  const [q, Q] = useState(""),
+    [filter, H] = useState("全部"),
+    [size, Z] = useState(""),
+    [color, C] = useState("");
+  useEffect(() => {
+    readDB()
+      .then((d) => {
+        ref.current = d;
+        D(d);
+        S("已保存");
+      })
+      .catch(() => {
+        failure.current = true;
+        F(true);
+        S("无法访问本机存储");
+      })
+      .finally(() => R(true));
+    const change = () => {
+      P(route());
+      E(undefined);
+      O(false);
+      I(undefined);
+      A(undefined);
+    };
+    window.addEventListener("hashchange", change);
+    return () => window.removeEventListener("hashchange", change);
+  }, []);
+  useEffect(() => {
+    if (!deleted) return;
+    const t = setTimeout(() => X(undefined), 9000);
+    return () => clearTimeout(t);
+  }, [deleted]);
+  useEffect(() => {
+    if (saving === "已保存" || !ready) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [ready, saving]);
+  function notify(s: string) {
+    if (document.querySelector("dialog[open]")) return alert(s);
+    N(s);
+    clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => N(""), 3400);
+  }
+  function write(d: DB) {
+    if (d.rev !== ref.current.rev) return notify("内容已更新，请重新操作");
+    if (failure.current && d.works === ref.current.works)
+      return notify("存储不可用，操作未保存，请刷新");
+    const next = { ...d, rev: d.rev + 1 };
+    ref.current = next;
+    D(next);
+    if (failure.current) return;
+    S("正在保存…");
+    queue.current = queue.current.then(async () => {
+      if (failure.current) return;
+      try {
+        await commit(d.rev, next);
+        if (next === ref.current) S("已保存");
+      } catch (e) {
+        failure.current = true;
+        F(true);
+        S(
+          "保存失败 · " +
+            (e instanceof DOMException
+              ? "请检查本机空间和权限"
+              : (e as Error).message),
+        );
+        const disk = await readDB().catch(() => d);
+        const recovered = { ...disk, works: ref.current.works };
+        ref.current = recovered;
+        D(recovered);
+      }
+    });
+    return queue.current.then(() => !failure.current);
+  }
+  function go(name: string) {
+    window.location.hash = name;
+  }
+  const works = db.works,
+    p = works.find((v) => page === "work/" + v.id);
+  function open(p: Work) {
+    go("work/" + p.id);
+  }
+  function save(v: Work) {
+    const d = ref.current;
+    write({
+      ...d,
+      works: [
+        { ...v, time: Date.now() },
+        ...d.works.filter((x) => x.id !== v.id),
+      ],
+    });
+  }
+  function create(v: Work) {
+    save(v);
+    A(undefined);
+    open(v);
+  }
+  const shared = { db, write, notify, open: create };
+  function importFile() {
+    pickFile(
+      async (f) => {
+        if (f.size > 128 * 1024 * 1024)
+          throw Error("作品文件超过 128 MB，请分批导入");
+        const data = JSON.parse(await f.text());
+        if (data?.format === "douge-library/1" && Array.isArray(data.works)) {
+          const incoming = data.works.map(readWork);
+          if (confirm("另存 " + incoming.length + " 件作品到本机？"))
+            write({
+              ...ref.current,
+              works: [...incoming, ...ref.current.works],
+            });
+        } else create(readWork(data));
+      },
+      notify,
+      ".json",
+    );
+  }
+  const missing = (v: Work) => materials(v, db).some((r) => !!r.missing);
+  const shortages = works.filter(missing),
+    last = works.find((v) => status(v) === "制作中");
+  const found = works.filter(
+    (v) =>
+      (filter === "全部" ||
+        status(v) === filter ||
+        v.origin === filter ||
+        (filter === "缺豆" && missing(v)) ||
+        (filter === "收藏" && v.star)) &&
+      (v.name + " " + v.tags).toLowerCase().includes(q.toLowerCase()) &&
+      (!size || size === v.cfg.w + "×" + v.cfg.h) &&
+      (!color ||
+        stats(v.grid).some(([id]) => codes[id] === color.toUpperCase())),
+  );
+  const library = (f = "全部") => {
+    H(f);
+    Q("");
+    Z("");
+    C("");
+    go("作品库");
+  };
+  const home = page === "首页";
+  const upload = (
+    <button className="line5" onClick={importFile}>
+      <FileUp />
+      导入作品
+    </button>
+  );
+  const start = (kind: string) =>
+    kind === "AI 创作" ? I("创作") : A({ kind });
+  const desk = p && { ...shared, p, update: save };
+  if (!ready) return <div className="page5">正在打开工作室…</div>;
+  return (
+    <div className="studio5">
+      {failed && (
+        <div className="error5" role="alert">
+          {saving} · 修改仅留在此页，请先导出作品再刷新。库存以已保存记录为准。
+        </div>
+      )}
+      {p && desk ? (
+        <div className="desk5">
+          <div className="top5">
+            <button aria-label="返回作品库" onClick={() => library()}>
+              <ArrowLeft />
+            </button>
+            <button className="workName5" onClick={() => E(p)}>
+              <b>{p.name}</b>
+              <small>{saving}</small>
+            </button>
+            <div className="stages5">
+              {(["创作", "备料", "跟拼"] as const).map((stage) => (
+                <button
+                  key={stage}
+                  aria-pressed={stage === p.stage}
+                  disabled={stage === "跟拼" && !beadCount(p)}
+                  onClick={() => save({ ...p, stage })}
+                >
+                  {stage}
+                </button>
+              ))}
+            </div>
+            <button onClick={() => I("创作")}>
+              <Sparkles />
+              AI
+            </button>
+            <button className="solid5" onClick={() => O(true)}>
+              <Download />
+              导出
+            </button>
+          </div>
+          <div className="stage5" key={p.id}>
+            {p.stage === "创作" ? (
+              <Canvas
+                key={p.fingerprint}
+                {...desk}
+                retake={() =>
+                  A({
+                    kind: p.cfg.mini ? "小挂件" : "图片转图",
+                    url: p.source,
+                    name: p.name,
+                    old: p,
+                  })
+                }
+              />
+            ) : p.stage === "备料" ? (
+              <Prepare {...desk} />
+            ) : (
+              <Follow {...desk} />
+            )}
+          </div>
+          {output && <Output p={p} db={db} close={() => O(false)} />}
+        </div>
+      ) : (
+        <div className="shell5">
+          <div className="side5">
+            <b className="logo">
+              <i />
+              豆格
+            </b>
+            {nav.map(([n, Icon]) => (
+              <button
+                key={n}
+                aria-pressed={page === n}
+                onClick={() => (n === "作品库" ? library() : go(n))}
+              >
+                <Icon />
+                {n}
+              </button>
+            ))}
+            <small>
+              <Check />
+              {saving === "已保存" ? "数据保存在本机" : saving}
+            </small>
+          </div>
+          <div className="stage5" key={page}>
+            {page === "豆仓" ? (
+              <Store {...shared} />
+            ) : page === "数据实验室" ? (
+              <Lab {...shared} />
+            ) : (
+              <div className="page5">
+                {home || page === "创作" ? (
+                  <>
+                    <div className="row5">
+                      <h1>{home ? "我的工作室" : "新建作品"}</h1>
+                      <span className="wideUpload5">{upload}</span>
+                    </div>
+                    {home && (
+                      <div className="hero5">
+                        <div>
+                          <h2>
+                            把喜欢的画面
+                            <br />
+                            拼成手里的作品
+                          </h2>
+                          <button
+                            className="solid5"
+                            onClick={() => start("图片转图")}
+                          >
+                            <ImagePlus />
+                            选图开始
+                            <ArrowRight />
+                          </button>
+                        </div>
+                        <canvas
+                          ref={(c) => {
+                            if (c) scene(c);
+                          }}
+                          aria-label="海边灯塔拼豆画"
+                        />
+                      </div>
+                    )}
+                    <div className="actions5">
+                      {actions.map(([name, Icon, hint]) => (
+                        <button key={name} onClick={() => start(name)}>
+                          <i>
+                            <Icon />
+                          </i>
+                          <b>{name}</b>
+                          <small>{hint}</small>
+                        </button>
+                      ))}
+                      <button className="mobileUpload5" onClick={importFile}>
+                        <i>
+                          <FileUp />
+                        </i>
+                        <b>导入作品</b>
+                        <small>作品文件</small>
+                      </button>
+                    </div>
+                    {!home && (
+                      <div className="panel5">
+                        <h2>选多大的画布？</h2>
+                        <p>
+                          做挂件可以从 24 × 24 格开始，按 2.6 mm 豆估算约 6.2 cm
+                          见方。多人合照建议先试 64
+                          格以上，比较眼睛和轮廓再决定。
+                        </p>
+                      </div>
+                    )}
+                    {home && (
+                      <>
+                        <div className="flow5">
+                          {last && (
+                            <button
+                              className="line5"
+                              onClick={() => create({ ...last, stage: "跟拼" })}
+                            >
+                              继续跟拼 · {last.name}　{last.done.length}/
+                              {beadCount(last)} 颗<ChevronRight />
+                            </button>
+                          )}
+                          {!!shortages.length && (
+                            <button
+                              className="line5 warn5"
+                              onClick={() => library("缺豆")}
+                            >
+                              {shortages.length} 件作品缺豆
+                              <ChevronRight />
+                            </button>
+                          )}
+                        </div>
+                        <div className="row5">
+                          <h2>最近作品</h2>
+                          <button onClick={() => library()}>
+                            查看全部
+                            <ChevronRight />
+                          </button>
+                        </div>
+                        {works.length ? (
+                          <Library
+                            works={works.slice(0, 4)}
+                            open={open}
+                            save={save}
+                          />
+                        ) : (
+                          <div className="empty5">
+                            <FolderOpen />
+                            <div>
+                              <b>第一件作品从这里开始</b>
+                              <p>创作时自动保存，下次可以接着画、接着拼。</p>
+                            </div>
+                            <button
+                              className="line5"
+                              onClick={() => start("自由绘制")}
+                            >
+                              <Plus />
+                              新建画布
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </>
+                ) : page === "设置" ? (
+                  <>
+                    <h1>设置</h1>
+                    <div className="panel5">
+                      <h2>AI 创作</h2>
+                      <p>可选连接自己的图像服务。未配置时可使用离线演示。</p>
+                      <button className="solid5" onClick={() => I("设置")}>
+                        配置 AI 服务
+                      </button>
+                    </div>
+                    <div className="panel5">
+                      <h2>本机数据与隐私</h2>
+                      <p>
+                        清除站点数据会删除本机作品、豆仓和实验记录。作品备份包含图纸、历史与进度，排除图片、库存、实验记录和密钥。备份可通过导入作品另存。
+                      </p>
+                      <div className="flow5">
+                        <button
+                          className="line5"
+                          disabled={!works.length}
+                          onClick={() =>
+                            download(
+                              "豆格作品库.json",
+                              JSON.stringify({
+                                format: "douge-library/1",
+                                works: works.map(fileOf),
+                              }),
+                              "application/json",
+                            )
+                          }
+                        >
+                          备份作品库
+                        </button>
+                        {upload}
+                      </div>
+                    </div>
+                    <div className="panel5">
+                      <h2>色卡 · MARD {codes.length} 色</h2>
+                      <p>2.6 mm 与 5 mm 分开盘点，屏幕颜色仅供参考。</p>
+                      <button className="line5" onClick={() => go("豆仓")}>
+                        浏览色卡
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="row5">
+                      <h1>作品库</h1>
+                      <div className="flow5">
+                        {upload}
+                        <button className="solid5" onClick={() => go("创作")}>
+                          <Plus />
+                          新建
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flow5">
+                      <input
+                        placeholder="搜索作品名或标签"
+                        value={q}
+                        onChange={(e) => Q(e.target.value)}
+                      />
+                      <select
+                        value={size}
+                        aria-label="尺寸"
+                        onChange={(e) => Z(e.target.value)}
+                      >
+                        <option value="">全部尺寸</option>
+                        {[
+                          ...new Set(works.map((p) => p.cfg.w + "×" + p.cfg.h)),
+                        ].map((s) => (
+                          <option key={s}>{s}</option>
+                        ))}
+                      </select>
+                      <input
+                        placeholder="按色号筛选"
+                        value={color}
+                        onChange={(e) => C(e.target.value)}
+                      />
+                    </div>
+                    <div className="flow5">
+                      {[
+                        "全部",
+                        "收藏",
+                        "草稿",
+                        "制作中",
+                        "已完成",
+                        "导入",
+                        "缺豆",
+                      ].map((s) => (
+                        <button
+                          key={s}
+                          aria-pressed={filter === s}
+                          onClick={() => H(s)}
+                        >
+                          {s}
+                        </button>
+                      ))}
+                    </div>
+                    {found.length ? (
+                      <Library
+                        works={found}
+                        open={open}
+                        save={save}
+                        details={E}
+                      />
+                    ) : (
+                      <div className="empty5">
+                        {works.length ? "没有符合条件的作品" : "还没有本机作品"}
+                        <button
+                          className="line5"
+                          onClick={() =>
+                            works.length ? library() : go("创作")
+                          }
+                        >
+                          {works.length ? "清空筛选" : "开始创作"}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {edit && (
+        <Popup title="管理作品" close={() => E(undefined)}>
+          <div className="stack5">
+            <input
+              aria-label="作品名"
+              maxLength={80}
+              value={edit.name}
+              onChange={(e) => E({ ...edit, name: e.target.value })}
+            />
+            <input
+              placeholder="添加标签"
+              maxLength={160}
+              value={edit.tags}
+              onChange={(e) => E({ ...edit, tags: e.target.value })}
+            />
+            <button
+              className="solid5"
+              disabled={!edit.name.trim()}
+              onClick={() => {
+                save(edit);
+                E(undefined);
+              }}
+            >
+              保存信息
+            </button>
+            <div className="flow5">
+              <button
+                onClick={() => {
+                  create({
+                    ...edit,
+                    id: uid(),
+                    batch: uid(),
+                    done: [],
+                    ready: [],
+                    stage: "创作",
+                    name: edit.name + " 副本",
+                  });
+                  E(undefined);
+                }}
+              >
+                创建副本
+              </button>
+              <button onClick={() => exportWork(edit)}>导出作品文件</button>
+              <button
+                className="warn5"
+                onClick={() => {
+                  if (
+                    confirm("删除这件作品？库存流水与已纳入的实验样本将保留。")
+                  ) {
+                    write({
+                      ...db,
+                      works: works.filter((w) => w.id !== edit.id),
+                    });
+                    X(edit);
+                    E(undefined);
+                    library();
+                  }
+                }}
+              >
+                删除作品
+              </button>
+            </div>
+          </div>
+        </Popup>
+      )}
+      {draft && (
+        <NewWork
+          draft={draft}
+          close={() => A(undefined)}
+          create={(v) => create(draft.fromAI ? { ...v, origin: "AI 创作" } : v)}
+        />
+      )}
+      {ai && (
+        <AI
+          settings={ai === "设置"}
+          reference={p?.ref}
+          close={() => I(undefined)}
+          apply={(url, trace) => {
+            if (trace && p) {
+              if (p.ref && !confirm("更换当前垫图？豆稿保持不变。")) return;
+              save({
+                ...p,
+                stage: "创作",
+                ref: url,
+                layer: layer(),
+                keep: false,
+              });
+            } else
+              A({
+                kind: trace ? "垫图描绘" : "AI 创作",
+                url,
+                fromAI: true,
+                name: "AI 草稿",
+              });
+            I(undefined);
+          }}
+        />
+      )}
+      {(message || deleted) && (
+        <div role="status" className="toast5">
+          {message || (
+            <>
+              作品已删除
+              <button
+                onClick={() => {
+                  save(deleted!);
+                  X(undefined);
+                }}
+              >
+                撤销删除
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

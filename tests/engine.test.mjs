@@ -224,3 +224,75 @@ test("local refinement preserves holes, highlights, palette and other modes and 
   self.onmessage({ data });
   assert.deepEqual(self.result, before);
 });
+
+test("pendant uses a separate bounded grid and never changes normal modes on reuse", () => {
+  const w = 20,
+    h = 16,
+    max = 8,
+    ink = 65;
+  const detail = new Uint8ClampedArray(w * h * 1024);
+  for (let j = 0; j < detail.length; j += 4) {
+    const x = (j / 4) % (w * 16),
+      y = Math.floor(j / 4 / (w * 16));
+    const dark = (x - 128) ** 2 + (y - 110) ** 2 < 120;
+    detail.set(
+      x < 30 ? [0, 0, 0, 0] : dark ? [10, 10, 10, 255] : [255, 220, 190, 255],
+      j,
+    );
+  }
+  const input = {
+    w,
+    h,
+    max,
+    ink,
+    detail,
+    pixels: new Uint8ClampedArray(w * h * 144),
+  };
+  self.onmessage({ data: input });
+  const normal = self.result;
+  self.onmessage({ data: { ...input, mini: true } });
+  const after = self.result;
+  assert.equal(after.length, 10);
+  assert.deepEqual(after.slice(0, 9), normal);
+  assert.equal(after[9].length, w * h);
+  assert(
+    new Set([...after[9], ...normal[7]].filter((x) => x >= 0)).size <= max,
+  );
+  assert(after[9].every((x, i) => x < 0 === normal[7][i] < 0));
+  assert(after[9].includes(-1));
+  assert(new Set(after[9].filter((x) => x >= 0)).size >= 2);
+  self.onmessage({ data: { w, h, max, ink, reuse: true, mini: true } });
+  assert.deepEqual(self.result, after);
+  self.onmessage({ data: { w, h, max, ink, reuse: true } });
+  assert.deepEqual(self.result, normal);
+});
+
+test("a narrow ink feature touching a larger dark region survives on a light field", () => {
+  const w = 16,
+    h = 16,
+    detail = new Uint8ClampedArray(w * h * 1024);
+  for (let y = 0; y < h * 16; y++)
+    for (let x = 0; x < w * 16; x++) {
+      const dark = y < 112 || (x >= 118 && x < 123 && y < 121);
+      detail.set(
+        dark ? [8, 8, 8, 255] : [255, 255, 255, 255],
+        (y * w * 16 + x) * 4,
+      );
+    }
+  self.onmessage({
+    data: {
+      w,
+      h,
+      max: 8,
+      ink: 65,
+      remove: false,
+      mini: true,
+      detail,
+      pixels: new Uint8ClampedArray(w * h * 144),
+    },
+  });
+  const grid = self.result[9];
+  assert.equal(grid[7 * w + 7], grid[0]);
+  assert.equal(grid[7 * w + 6], grid.at(-1));
+  assert.notEqual(grid[7 * w + 7], grid.at(-1));
+});

@@ -12,11 +12,13 @@ import { retouch, selection, type Adjustment } from "../algorithm/retouch";
 import type { Trial } from "../storage/records";
 
 export function Tune({
+  locked,
   row,
   index,
   grid,
   finish,
 }: {
+  locked?: Set<number>;
   row: Trial;
   index: number;
   grid: number[];
@@ -71,6 +73,7 @@ export function Tune({
       const x = i % w,
         y = Math.floor(i / w);
       return (
+        !locked?.has(i) &&
         x >= area.x &&
         x < area.x + area.width &&
         y >= area.y &&
@@ -79,7 +82,7 @@ export function Tune({
       );
     }),
   );
-  const result =
+  const raw =
     (() => {
       if (kind === "自动精修") {
         const out = grid.slice();
@@ -90,6 +93,9 @@ export function Tune({
       }
       return null;
     })() ?? manualResult();
+  const result = locked
+    ? raw.map((v, i) => (locked.has(i) ? grid[i] : v))
+    : raw;
   function manualResult() {
     if (kind === "自动精修") return grid;
     const op: Adjustment =
