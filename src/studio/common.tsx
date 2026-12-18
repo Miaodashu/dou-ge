@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useId, useRef } from "react";
 import { X } from "lucide-react";
 import { paint, colors, codes } from "../render/render";
 import type { DB, Work } from "./model";
@@ -21,6 +21,7 @@ export function Popup({
   wide?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const heading = useId();
   useEffect(() => {
     const d = ref.current!;
     d.showModal();
@@ -30,13 +31,14 @@ export function Popup({
     <dialog
       className={"sheet5 " + (wide ? "wide5" : "")}
       ref={ref}
+      aria-labelledby={heading}
       onCancel={(e) => {
         e.preventDefault();
         close();
       }}
     >
       <div className="row5">
-        <h2>{title}</h2>
+        <h2 id={heading}>{title}</h2>
         <button aria-label="关闭" onClick={close}>
           <X />
         </button>

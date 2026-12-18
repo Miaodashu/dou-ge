@@ -6,3 +6,22 @@ playwright-report/
 
 data/
 __pycache__/
+
+# Local secrets, licensed/private fixtures and detached data copies
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+backups/
+fixtures-private/
+test-fixtures-local/

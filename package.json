@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test:studio": "playwright test tests/pendant.spec.js tests/studio.spec.js",
+    "test:acceptance": "node scripts/acceptance.mjs",
     "test:ui": "playwright test tests/lab.spec.js tests/quality.spec.js",
     "analysis": "python3 server/archive.py analysis",
     "backup": "python3 server/archive.py snapshot"

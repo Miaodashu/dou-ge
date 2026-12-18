@@ -412,22 +412,20 @@ export async function main(
   }
   const { samples, gaps } = validateManifest(doc, dirname(resolve(manifest)));
   const mini = args.includes("--mini");
-  if (mini) {
-    const { createHash } = await import("node:crypto");
-    const splitOf = new Map();
-    for (const sample of samples) {
-      let digest;
-      try {
-        digest = createHash("sha256")
-          .update(readFileSync(sample.path))
-          .digest("hex");
-      } catch {
-        continue;
-      }
-      if (splitOf.has(digest) && splitOf.get(digest) !== sample.split)
-        return { code: 2, message: "同一素材不能同时进入调试与封存组" };
-      splitOf.set(digest, sample.split);
+  const { createHash } = await import("node:crypto");
+  const splitOf = new Map();
+  for (const sample of samples) {
+    let digest;
+    try {
+      digest = createHash("sha256")
+        .update(readFileSync(sample.path))
+        .digest("hex");
+    } catch {
+      continue;
     }
+    if (splitOf.has(digest) && splitOf.get(digest) !== sample.split)
+      return { code: 2, message: "同一素材不能同时进入调试与封存组" };
+    splitOf.set(digest, sample.split);
   }
   const rows = conditions(samples, mini ? MINI_SIZES : SIZES);
   // Resolve the renderer lazily so a missing build fails before any write.

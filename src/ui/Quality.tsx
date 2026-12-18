@@ -23,6 +23,7 @@ import {
 } from "../storage/eval";
 import { version, type Trial } from "../storage/records";
 import { structure } from "../algorithm/structure";
+import { pendantPrint } from "../algorithm/pendant-print";
 import { connectShort } from "../algorithm/pendant";
 import { Editor } from "./Editor";
 import "../styles/quality.css";
@@ -398,6 +399,27 @@ export function Quality({
             }}
           >
             标出结构风险
+          </button>
+        )}
+        {mini && record?.snapshot && record.decision && (
+          <button
+            onClick={() => {
+              const snapshot = record.snapshot!;
+              const html = pendantPrint(
+                snapshot.base,
+                snapshot.proposed,
+                record.w,
+                record.h,
+                colors,
+              );
+              const url = URL.createObjectURL(
+                new Blob([html], { type: "text/html;charset=utf-8" }),
+              );
+              download(url, "挂件试拼检查单.html");
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }}
+          >
+            下载挂件试拼检查单
           </button>
         )}
         <button

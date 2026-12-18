@@ -2,11 +2,13 @@ import { useEffect, useState, useRef } from "react";
 import { Runner, reference, type Config } from "../algorithm/runner";
 import { connectShort, focusFrame } from "../algorithm/pendant";
 import { structure } from "../algorithm/structure";
-import { modes, stats, full } from "../render/render";
+import { pendantPrint } from "../algorithm/pendant-print";
+import { modes, stats, full, colors } from "../render/render";
 import {
   config,
   createWork,
   digest,
+  download,
   imageFile,
   layer,
   revise,
@@ -121,6 +123,14 @@ export function NewWork({
         : raw
       : Array(w * h).fill(-1);
   const check = mini && g ? structure(g, w) : null;
+  const rawPendant = mini ? current?.grids[9] : undefined;
+  const printPair =
+    rawPendant && current?.grids[7]
+      ? {
+          base: current.grids[7],
+          candidate: join ? connectShort(rawPendant, w, []) : rawPendant,
+        }
+      : null;
   const possible = valid && (blank || !!current) && !!g && !busy;
   function apply(replace = false) {
     if (!possible || !g) return;
@@ -188,6 +198,26 @@ export function NewWork({
               共 {check.parts.length} 块 · {check.weak.length}{" "}
               处细连接，请检查后再制作
             </p>
+          )}
+          {printPair && (
+            <button
+              className="line5"
+              onClick={() =>
+                download(
+                  "挂件试拼检查单.html",
+                  pendantPrint(
+                    printPair.base,
+                    printPair.candidate,
+                    w,
+                    h,
+                    colors,
+                  ),
+                  "text/html;charset=utf-8",
+                )
+              }
+            >
+              下载挂件试拼检查单
+            </button>
           )}
           {convert && current && (
             <details>

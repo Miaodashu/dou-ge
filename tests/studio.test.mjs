@@ -53,6 +53,14 @@ test("stock gap, spec separation, invalid batch, duplicate use and reversal", ()
     m.ledger(back, "重复", { [key]: 86 }, undefined, used.logs[0].id),
   );
 });
+test("multi-color stock shortage keeps every balance and ledger entry intact", () => {
+  const a = m.stockKey(m.specs[0], 0);
+  const b = m.stockKey(m.specs[0], 1);
+  const db = m.ledger(m.empty(), "初始", { [a]: 8, [b]: 1 });
+  const before = structuredClone(db);
+  assert.throws(() => m.ledger(db, "消耗", { [a]: -4, [b]: -2 }, "multi"));
+  assert.deepEqual(db, before);
+});
 test("draw tools preserve boundaries and support clipping preview", async () => {
   const code = buildSync({
     entryPoints: ["src/studio/draw.ts"],

@@ -5,7 +5,13 @@ import { digest, imageFile } from "./model";
 import { pickFile } from "./common";
 import { type Category, CATEGORIES, hashGrid } from "../algorithm/quality";
 import { structure } from "../algorithm/structure";
-import { anonymousRows, load, report, type Entry } from "../storage/eval";
+import {
+  anonymousRows,
+  load,
+  report,
+  sealedCoverage,
+  type Entry,
+} from "../storage/eval";
 import { codes } from "../render/render";
 import { version } from "../storage/records";
 import { type Shared, Popup, Preview } from "./common";
@@ -206,7 +212,7 @@ export function Lab({ db, write, open, notify }: Shared) {
     [split, S] = useState("调试"),
     [type, Y] = useState("");
   const p = db.works.find((v) => v.id === work);
-  function add(v: Work) {
+  async function add(v: Work) {
     const source = v.fingerprint;
     if (
       db.samples.some(
@@ -246,7 +252,10 @@ export function Lab({ db, write, open, notify }: Shared) {
         name: "样本",
       },
     };
-    write({ ...db, samples: [sample, ...db.samples] });
+    if (!(await write({ ...db, samples: [sample, ...db.samples] }))) {
+      notify("纳入未保存，已保留填入的信息");
+      return;
+    }
     B(false);
     D("");
   }
@@ -257,6 +266,7 @@ export function Lab({ db, write, open, notify }: Shared) {
     subset(s.category, s.work.cfg.w, s.work.cfg.h),
   );
   const active = samples.filter((s) => !s.excluded);
+  const coverage = sealedCoverage(db.samples.filter((s) => !s.work.cfg.mini));
   const allTrials = [
     ...(splitFilter ? [] : entries),
     ...db.samples.flatMap((s) =>
@@ -438,6 +448,26 @@ export function Lab({ db, write, open, notify }: Shared) {
             数据来自本机质量试验。按样本代号去重，同图请沿用相同代号。第二稿仅作配对，顺序为基线
             → 候选。样本量和封存验证不足时只作观察。
           </p>
+          <section className="panel5" aria-label="P0 封存评测覆盖">
+            <h2>P0 封存评测覆盖</h2>
+            <p>
+              每类至少 5 张封存图，每图同一条件至少 3
+              个不同、已完成且不冲突的评价者代号。
+              小挂件、调试样本、跨组重复素材、匿名和未完成记录不计。
+              代号不能证明真实身份或授权；覆盖达标也不代表质量达标，不会自动切换算法。
+            </p>
+            <ul>
+              {coverage.map(
+                ({ category, enrolled, covered, target, ready }) => (
+                  <li key={category}>
+                    {category}：{covered}/{target} 张满足覆盖（已纳入 {enrolled}{" "}
+                    张）
+                    {ready ? " · 覆盖达标" : " · 覆盖不足"}
+                  </li>
+                ),
+              )}
+            </ul>
+          </section>
           <div className="metrics5">
             {Object.entries(metrics(trial)).map(([k, v]) => (
               <div key={k}>

@@ -1,9 +1,9 @@
+import { browserOptions, origin } from "./e2e-support.mjs";
 import { test, expect } from "@playwright/test";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { readFileSync } from "node:fs";
 test.use({
-  channel: "chrome",
-  baseURL: "http://127.0.0.1:5173",
+  ...browserOptions,
   hasTouch: true,
 });
 test("quality comparison locks cells and exports the saved grid", async ({
@@ -14,8 +14,7 @@ test("quality comparison locks cells and exports the saved grid", async ({
   page.on("request", (r) => {
     if (
       /archive\/(put|import)/.test(r.url()) ||
-      (/^https?:/.test(r.url()) &&
-        !r.url().startsWith("http://127.0.0.1:5173/"))
+      (/^https?:/.test(r.url()) && !r.url().startsWith(origin + "/"))
     )
       uploads.push(r.url());
   });

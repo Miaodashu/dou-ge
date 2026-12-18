@@ -5,14 +5,15 @@ import { fileURLToPath } from "node:url";
 
 const { outputFiles } = buildSync({
   stdin: {
-    contents: "export * from './structure';export * from './pendant'",
+    contents:
+      "export * from './structure';export * from './pendant';export * from './pendant-print'",
     resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
   },
   bundle: true,
   write: false,
   format: "esm",
 });
-const { structure, connectShort, focusFrame } = await import(
+const { structure, connectShort, focusFrame, pendantPrint } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
 );
@@ -208,4 +209,23 @@ test("short connections preserve original colours, locks and wide gaps", () => {
     1,
   );
   assert(crop.zoom > 1 && crop.x < 0.5 && crop.y < 0.5);
+});
+
+test("printable pendant pairs exact grids, marks both risks, and rejects invalid input", () => {
+  const base = Array(16 * 16).fill(-1);
+  for (let i = 0; i < 5; i++) base[i] = 0;
+  base[22] = 0;
+  const candidate = base.slice();
+  candidate[22] = -1;
+  const report = pendantPrint(base, candidate, 16, 16, ["#123abc"]);
+  assert.match(report, /基线（精细像素化）/);
+  assert.match(report, /候选（小挂件）/);
+  assert.equal((report.match(/viewBox="0 0 16 16"/g) ?? []).length, 2);
+  assert.match(report, /分离豆：R2C7/);
+  assert.match(report, /细连接：R1C3/);
+  assert.match(report, /分离豆：无/);
+  assert.match(report, /不是 1:1 模板/);
+  assert.throws(() =>
+    pendantPrint(base, candidate.slice(1), 16, 16, ["#123abc"]),
+  );
 });

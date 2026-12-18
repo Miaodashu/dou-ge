@@ -43,19 +43,29 @@ export function Store({ db, write, notify }: Shared) {
     [log, L] = useState(false);
   const [edit, E] = useState<number>(),
     [amount, A] = useState(""),
-    [preview, P] = useState<Record<string, number>>();
+    [preview, P] = useState<Record<string, number>>(),
+    [pending, W] = useState(false),
+    [saveError, SE] = useState(false);
   const val = (i: number) => db.stock[stockKey(spec, i)];
   const owned = codes.map((_, i) => val(i)).filter((x) => x !== undefined);
-  function apply(label: string, d: Record<string, number>, rev?: string) {
+  async function apply(label: string, d: Record<string, number>, rev?: string) {
+    if (pending) return;
+    W(true);
+    SE(false);
     try {
       const next = ledger(db, label, d, undefined, rev);
-      write(next);
+      if (!(await write(next))) {
+        SE(true);
+        return;
+      }
       E(undefined);
       P(undefined);
       B(false);
       C("");
     } catch (e) {
       notify((e as Error).message);
+    } finally {
+      W(false);
     }
   }
   return (
@@ -70,6 +80,7 @@ export function Store({ db, write, notify }: Shared) {
             className="solid5"
             onClick={() => {
               B(true);
+              SE(false);
               P(undefined);
             }}
           >
@@ -97,6 +108,7 @@ export function Store({ db, write, notify }: Shared) {
                   "已冲销"
                 ) : (
                   <button
+                    disabled={pending}
                     onClick={() => {
                       if (confirm("按原数量反向调整库存？"))
                         apply(
@@ -170,6 +182,7 @@ export function Store({ db, write, notify }: Shared) {
                   key={i}
                   onClick={() => {
                     E(i);
+                    SE(false);
                     A(v === undefined ? "" : String(v));
                   }}
                 >
@@ -204,8 +217,11 @@ export function Store({ db, write, notify }: Shared) {
               <Plus />
             </button>
           </div>
+          {saveError && <p role="status">盘点未保存，已保留输入。</p>}
           <button
-            disabled={!/^\d+$/.test(amount) || !Number.isSafeInteger(+amount)}
+            disabled={
+              pending || !/^\d+$/.test(amount) || !Number.isSafeInteger(+amount)
+            }
             className="solid5"
             onClick={() =>
               apply("盘点 " + codes[edit], {
@@ -252,6 +268,7 @@ export function Store({ db, write, notify }: Shared) {
               P(undefined);
             }}
           />
+          {saveError && <p role="status">入库未保存，已保留 CSV 内容。</p>}
           {preview ? (
             <>
               {Object.entries(preview).map(([k, n]) => (
@@ -261,6 +278,7 @@ export function Store({ db, write, notify }: Shared) {
               ))}
               <button
                 className="solid5"
+                disabled={pending}
                 onClick={() => apply("批量入库", preview)}
               >
                 确认入库
@@ -307,7 +325,9 @@ function list(p: Work, db: DB, missing = false) {
 export function Prepare({ db, p, update, write, notify }: Desk) {
   const rows = materials(p, db),
     [query, Q] = useState(""),
-    [use, U] = useState<Record<string, number>>();
+    [use, U] = useState<Record<string, number>>(),
+    [pending, W] = useState(false),
+    [saveError, SE] = useState(false);
   const spent = db.logs.some(
     (l) => l.batch === p.batch && !db.logs.some((a) => a.reversal === l.id),
   );
@@ -345,7 +365,10 @@ export function Prepare({ db, p, update, write, notify }: Desk) {
           <button
             className="solid5"
             disabled={!finished}
-            onClick={() => U(Object.fromEntries(rows.map((r) => [r.key, r.n])))}
+            onClick={() => {
+              SE(false);
+              U(Object.fromEntries(rows.map((r) => [r.key, r.n])));
+            }}
           >
             完工扣库存
           </button>
@@ -415,19 +438,26 @@ export function Prepare({ db, p, update, write, notify }: Desk) {
               />
             </div>
           ))}
+          {saveError && <p role="status">扣减未保存，已保留实际用量。</p>}
           <button
             className="solid5"
-            onClick={() => {
+            disabled={pending}
+            onClick={async () => {
+              W(true);
+              SE(false);
               try {
                 const delta = Object.fromEntries(
                   Object.entries(use)
                     .filter(([, n]) => n)
                     .map(([k, n]) => [k, -n]),
                 );
-                write(ledger(db, p.name + " · 完工", delta, p.batch));
-                U(undefined);
+                if (await write(ledger(db, p.name + " · 完工", delta, p.batch)))
+                  U(undefined);
+                else SE(true);
               } catch {
                 notify("库存不足、用量为空或已扣减，未写入");
+              } finally {
+                W(false);
               }
             }}
           >

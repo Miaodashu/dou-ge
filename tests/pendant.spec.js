@@ -1,9 +1,9 @@
+import { browserOptions, origin } from "./e2e-support.mjs";
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 
 test.use({
-  channel: "chrome",
-  baseURL: "http://127.0.0.1:5173",
+  ...browserOptions,
   hasTouch: true,
 });
 // The samples are local, untracked and supplied explicitly by the operator.
@@ -19,7 +19,7 @@ for (const [file, width] of [
     await page.route("**/*", (r) => {
       const url = new URL(r.request().url());
       if (
-        url.origin !== "http://127.0.0.1:5173" ||
+        url.origin !== origin ||
         r.request().method() !== "GET" ||
         url.pathname.includes("/archive")
       )

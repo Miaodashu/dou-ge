@@ -1,3 +1,4 @@
+import { browserOptions, origin } from "./e2e-support.mjs";
 import { test, expect } from "@playwright/test";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { readFileSync } from "node:fs";
@@ -5,8 +6,7 @@ const palette = JSON.parse(readFileSync("src/assets/palette.json"));
 const colors = Object.values(palette),
   black = Object.keys(palette).indexOf("H7");
 test.use({
-  channel: "chrome",
-  baseURL: "http://127.0.0.1:5173",
+  ...browserOptions,
   hasTouch: true,
   viewport: { width: 1024, height: 768 },
 });
@@ -37,7 +37,7 @@ async function saved(p) {
 test.beforeEach(async ({ context, page }) => {
   await context.route("**/*", (r) => {
     const url = new URL(r.request().url());
-    return url.origin !== "http://127.0.0.1:5173" ||
+    return url.origin !== origin ||
       url.pathname.startsWith("/api/archive") ||
       url.pathname.includes("cat.svg") ||
       url.pathname.endsWith("/generate")
@@ -58,7 +58,7 @@ for (const [file, width, height] of [
       test.skip(!file, "Local user-provided image required");
       await p.setViewportSize({ width, height });
       await p.goto("/");
-      await click(p, "选图开始");
+      await click(p, "图片转图");
       await choose(p, "选择本机图片", file);
       await click(p, "进入创作台");
       await saved(p);
@@ -134,6 +134,9 @@ for (const [file, width, height] of [
       await click(p, "样本");
       await click(p, "排除");
       await click(p, "实验结果");
+      const coverage = p.getByRole("region", { name: "封存评测覆盖" });
+      await expect(coverage).toContainText("人像：0/5");
+      await expect(coverage).toContainText("覆盖达标也不代表质量达标");
       await expect(p.getByText("试验记录 · 0")).toBeVisible();
       await click(p, "样本");
       await expect(p.getByText(/0 个来源/)).toBeVisible();
@@ -211,7 +214,7 @@ test("stock, resume board, concurrent deduction and reversal", async ({
   await click(p, "预览入库");
   await click(p, "确认入库");
   await click(p, "首页");
-  await click(p, "新建画布");
+  await click(p, "自由绘制");
   await click(p, "进入创作台");
   await at(p);
   await click(p, "备料");
@@ -232,7 +235,14 @@ test("stock, resume board, concurrent deduction and reversal", async ({
     await click(t, "确认扣减");
     if (t === p) await saved(p);
   }
-  await expect(other.getByRole("alert")).toContainText("其他窗口");
+  await expect(other.locator(".error5")).toContainText("其他窗口");
+  const retained = other
+    .locator("dialog[open]")
+    .filter({ hasText: "确认本批实际消耗" });
+  await expect(retained.getByRole("status")).toHaveText(
+    "扣减未保存，已保留实际用量。",
+  );
+  await expect(retained.getByLabel("H7 消耗")).toHaveValue("1");
   expect(Object.values((await db(p)).stock)).toEqual([85]);
   await click(p, "返回作品库");
   await click(p, "豆仓");
@@ -255,7 +265,7 @@ test("disabled storage and quota still allow file export", async ({
         };
     }, disabled);
     await p.goto("/");
-    await click(p, "新建画布");
+    await click(p, "自由绘制");
     await click(p, "进入创作台");
     await expect(p.getByRole("alert")).toBeVisible();
     await click(p, "导出");
@@ -318,7 +328,7 @@ test("desktop library, revision, deletion undo, copy and damaged import", async 
 }) => {
   await p.setViewportSize({ width: 1512, height: 982 });
   await p.goto("/");
-  await click(p, "新建画布");
+  await click(p, "自由绘制");
   await click(p, "进入创作台");
   await at(p);
   await saved(p);
@@ -352,4 +362,184 @@ test("desktop library, revision, deletion undo, copy and damaged import", async 
   });
   await expect(p.getByRole("status")).toContainText("不兼容");
   await expect(p.locator(".card5")).toHaveCount(2);
+});
+
+test("color panel defaults closed at 710px and open at 711px", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 710, height: 820 });
+  await p.goto("/");
+  await click(p, "自由绘制");
+  await click(p, "进入创作台");
+  await saved(p);
+  await expect(p.locator(".inspector5")).toHaveCount(0);
+  const toggle = btn(p, "切换侧栏");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  const panel = p.getByRole("complementary", { name: "画布工具面板" });
+  await expect(panel).toBeVisible();
+  const width = await panel.evaluate((el) => {
+    const content = el.querySelector(":scope > .stack5");
+    return (
+      content.getBoundingClientRect().width / el.getBoundingClientRect().width
+    );
+  });
+  expect(width).toBeGreaterThan(0.85);
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await p.keyboard.press("Escape");
+  await expect(p.locator(".inspector5")).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+  await at(p, 0.5, 0.5);
+  await saved(p);
+  expect((await db(p)).works[0].grid.filter((v) => v >= 0)).toHaveLength(1);
+
+  await p.setViewportSize({ width: 711, height: 820 });
+  await p.reload();
+  await saved(p);
+  await expect(p.locator(".inspector5")).toBeVisible();
+  expect((await db(p)).works[0].grid.filter((v) => v >= 0)).toHaveLength(1);
+});
+
+test("pendant draft downloads both print views without including the reference image", async ({
+  page: p,
+}) => {
+  const file = process.env.DOUGE_PNG;
+  test.skip(!file, "Local image required");
+  await p.goto("/");
+  await p.getByRole("button", { name: /小挂件/ }).click();
+  const dialog = p.getByRole("dialog", { name: "小挂件" });
+  await expect(dialog).toBeVisible();
+  await choose(p, "选择本机图片", file);
+  const html = (await data(p, "下载挂件试拼检查单")).toString("utf8");
+  expect(html).toContain("基线（精细像素化）");
+  expect(html).toContain("候选（小挂件）");
+  expect(html).toContain("不是 1:1 模板");
+  expect(html).not.toMatch(/data:image|(?:src|href)="https?:/);
+});
+
+for (const viewport of [
+  { width: 1440, height: 900 },
+  { width: 390, height: 844 },
+]) {
+  test(
+    "workbench keeps tools and recent work in the first view at " +
+      viewport.width,
+    async ({ page: p }) => {
+      await p.setViewportSize(viewport);
+      await p.goto("/");
+      const main = p.getByRole("heading", { name: "工作台", exact: true });
+      await expect(main).toBeInViewport();
+      await expect(p.getByText("一个宇宙。")).toHaveCount(0);
+      await expect(p.getByRole("heading", { name: "最近作品" })).toBeInViewport(
+        { ratio: 1 },
+      );
+      const tools = p.getByRole("group", { name: "创作方式" });
+      await expect(tools.getByRole("button")).toHaveCount(5);
+      for (const name of [
+        "图片转图",
+        "小挂件",
+        "自由绘制",
+        "垫图描绘",
+        "AI 创作",
+      ]) {
+        await expect(btn(tools, name)).toBeInViewport({ ratio: 1 });
+        await btn(tools, name).focus();
+        await btn(tools, name).press("Enter");
+        const dialog = p.getByRole("dialog", { name, exact: true });
+        await expect(dialog).toBeVisible();
+        await click(dialog, "关闭");
+      }
+      await expect(btn(p, "导入作品")).toBeInViewport({ ratio: 1 });
+      expect(
+        await p.evaluate(() => document.querySelector(".stage5").scrollWidth),
+      ).toBeLessThanOrEqual(
+        (await p.locator(".stage5").boundingBox()).width + 1,
+      );
+    },
+  );
+}
+
+test("empty-state example opens a real editable draft and only saves on confirmation", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await click(p, "用示例试一试");
+  await expect(btn(p, "进入创作台")).toBeEnabled();
+  await click(p, "关闭");
+  expect((await db(p)).works).toHaveLength(0);
+  await click(p, "用示例试一试");
+  await click(p, "进入创作台");
+  await saved(p);
+  const work = (await db(p)).works[0];
+  expect(work.name).toBe("星环示例");
+  expect(work.grid.some((n) => n >= 0)).toBeTruthy();
+  await p.evaluate(() => {
+    location.hash = "首页";
+  });
+  await expect(btn(p, "用示例试一试")).toHaveCount(0);
+  await p.reload();
+  await click(p, "继续上次作品：星环示例");
+  await expect(p).toHaveURL(new RegExp("/" + work.id + "$"));
+});
+
+test("workbench sorts saved works by update time and reopens the selected project", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await expect(p.getByRole("heading", { name: "工作台" })).toBeVisible();
+  const id = await p.evaluate(async () => {
+    const { readDB, commit, createWork, config } =
+      await import("/src/studio/model.ts");
+    const current = await readDB();
+    const make = (name, time) => ({
+      ...createWork(name, config(4), Array(16).fill(-1), "自由绘制"),
+      time,
+    });
+    const old = make("旧稿", 1),
+      newest = make("新稿", 3),
+      between = make("中间稿", 2);
+    await commit(current.rev, {
+      ...current,
+      rev: current.rev + 1,
+      works: [old, newest, between],
+    });
+    return newest.id;
+  });
+  await p.reload();
+  await expect(p.locator(".benchRecent5 .title5")).toHaveText([
+    "新稿",
+    "中间稿",
+    "旧稿",
+  ]);
+  await click(p, "继续上次作品：新稿");
+  await expect(p).toHaveURL(new RegExp("/" + id + "$"));
+});
+
+test("same-material menus remain readable with depth disabled", async ({
+  page: p,
+}) => {
+  await p.emulateMedia({ contrast: "more", reducedMotion: "reduce" });
+  await p.goto("/");
+  const nav = p.getByRole("navigation", { name: "工作室导航" });
+  const selected = nav.getByRole("button", { name: "首页", exact: true });
+  const idle = nav.getByRole("button", { name: "创作", exact: true });
+  for (const button of [selected, idle]) {
+    await expect(button).toHaveCSS("box-shadow", "none");
+    await expect(button).toHaveCSS("background-color", "rgb(230, 233, 239)");
+  }
+  await expect(selected).toHaveAttribute("aria-current", "page");
+  await expect(idle).not.toHaveAttribute("aria-current", "page");
+  const marker = await selected.evaluate(
+    (el) => getComputedStyle(el, "::after").backgroundColor,
+  );
+  expect(marker).toBe("rgb(34, 92, 204)");
+  expect(
+    await idle.evaluate((el) => getComputedStyle(el, "::after").content),
+  ).toBe("none");
+  await idle.focus();
+  await expect(idle).toHaveCSS("outline-style", "solid");
+  await idle.press("Enter");
+  await expect(
+    p.getByRole("heading", { name: "新建作品", exact: true }),
+  ).toBeVisible();
 });

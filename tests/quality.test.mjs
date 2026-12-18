@@ -312,13 +312,27 @@ test("mini evaluation fixes five sizes, records gaps, rejects cross-split duplic
     [16, 20, 24, 29, 36],
   );
   const { samples } = JSON.parse(readFileSync(manifest));
+  writeFileSync(join(dir, "renamed.png"), readFileSync(join(dir, "ok-a.png")));
   writeFileSync(
     manifest,
     JSON.stringify({
-      samples: [samples[0], { ...samples[0], id: "S99", split: "封存" }],
+      samples: [
+        samples[0],
+        { ...samples[0], id: "S99", path: "renamed.png", split: "封存" },
+      ],
     }),
   );
-  args[3] = join(dir, "duplicate.html");
-  assert.equal((await main(args, { render })).code, 2);
-  assert(!existsSync(args[3]));
+  for (const flags of [[], ["--mini"]]) {
+    const out = join(
+      dir,
+      flags.length ? "mini-duplicate.html" : "normal-duplicate.html",
+    );
+    const result = await main(["node", "quality", manifest, out, ...flags], {
+      render,
+    });
+    assert.equal(result.code, 2);
+    assert.match(result.message, /不能同时进入调试与封存组/);
+    assert(!existsSync(out));
+    assert(!existsSync(out + ".baseline.json"));
+  }
 });

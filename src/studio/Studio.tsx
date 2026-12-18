@@ -43,8 +43,9 @@ import { Canvas } from "./Canvas";
 import { Output, Follow, Prepare, Store } from "./Make";
 import { AI } from "./AI";
 import { Lab } from "./Lab";
-import { scene } from "./art";
+import orbitExample from "../assets/workbench-orbit.png?inline";
 import "./studio.css";
+import "./reference-neo.css";
 
 const nav = [
   ["首页", House],
@@ -248,8 +249,10 @@ export function Studio() {
     );
   }
   const missing = (v: Work) => materials(v, db).some((r) => !!r.missing);
+  const home = page === "首页";
   const shortages = works.filter(missing),
-    last = works.find((v) => status(v) === "制作中");
+    recent = home ? [...works].sort((a, b) => b.time - a.time) : [],
+    last = recent.find((v) => status(v) === "制作中");
   const found = works.filter(
     (v) =>
       (filter === "全部" ||
@@ -269,7 +272,6 @@ export function Studio() {
     C("");
     go("作品库");
   };
-  const home = page === "首页";
   const upload = (
     <button className="line5" onClick={importFile}>
       <FileUp />
@@ -281,7 +283,7 @@ export function Studio() {
   const desk = p && { ...shared, p, update: save };
   if (!ready) return <div className="page5">正在打开工作室…</div>;
   return (
-    <div className="studio5">
+    <div className="studio5" data-palette="reference-neo">
       {failed && (
         <div className="error5" role="alert">
           {saving} · 修改仅留在此页，请先导出作品再刷新。库存以已保存记录为准。
@@ -293,11 +295,21 @@ export function Studio() {
             <button aria-label="返回作品库" onClick={() => library()}>
               <ArrowLeft />
             </button>
-            <button className="workName5" onClick={() => E(p)}>
+            <button
+              className="workName5"
+              aria-label={p.name + "，编辑作品信息"}
+              onClick={() => E(p)}
+            >
               <b>{p.name}</b>
-              <small>{saving}</small>
+              <small
+                className="saveState5"
+                data-saved={saving === "已保存"}
+                aria-live="polite"
+              >
+                {saving}
+              </small>
             </button>
-            <div className="stages5">
+            <div className="stages5" role="group" aria-label="作品流程">
               {(["创作", "备料", "跟拼"] as const).map((stage) => (
                 <button
                   key={stage}
@@ -342,7 +354,7 @@ export function Studio() {
         </div>
       ) : (
         <div className="shell5">
-          <div className="side5">
+          <nav className="side5" aria-label="工作室导航">
             <b className="logo">
               <i />
               豆格
@@ -351,72 +363,97 @@ export function Studio() {
               <button
                 key={n}
                 aria-pressed={page === n}
+                aria-current={page === n ? "page" : undefined}
+                aria-label={n}
                 onClick={() => (n === "作品库" ? library() : go(n))}
               >
                 <Icon />
-                {n}
+                {n === "数据实验室" && home ? (
+                  <>
+                    <span className="navFull5">{n}</span>
+                    <span className="navShort5">实验室</span>
+                  </>
+                ) : (
+                  n
+                )}
               </button>
             ))}
             <small>
               <Check />
               {saving === "已保存" ? "数据保存在本机" : saving}
             </small>
-          </div>
+          </nav>
           <div className="stage5" key={page}>
             {page === "豆仓" ? (
               <Store {...shared} />
             ) : page === "数据实验室" ? (
               <Lab {...shared} />
             ) : (
-              <div className="page5">
+              <div className={home ? "page5 workbench5" : "page5"}>
                 {home || page === "创作" ? (
                   <>
-                    <div className="row5">
-                      <h1>{home ? "我的工作室" : "新建作品"}</h1>
-                      <span className="wideUpload5">{upload}</span>
-                    </div>
-                    {home && (
-                      <div className="hero5">
-                        <div>
-                          <h2>
-                            把喜欢的画面
-                            <br />
-                            拼成手里的作品
-                          </h2>
-                          <button
-                            className="solid5"
-                            onClick={() => start("图片转图")}
-                          >
-                            <ImagePlus />
-                            选图开始
-                            <ArrowRight />
-                          </button>
-                        </div>
-                        <canvas
-                          ref={(c) => {
-                            if (c) scene(c);
-                          }}
-                          aria-label="海边灯塔拼豆画"
-                        />
+                    <div className={home ? "row5 benchHeading5" : "row5"}>
+                      <div className="pageHeading5">
+                        <h1>{home ? "工作台" : "新建作品"}</h1>
+                        <p>
+                          {home
+                            ? "新建作品，或继续上次的创作。"
+                            : "选择你想开始的方式。"}
+                        </p>
                       </div>
-                    )}
-                    <div className="actions5">
-                      {actions.map(([name, Icon, hint]) => (
-                        <button key={name} onClick={() => start(name)}>
+                      {home ? (
+                        upload
+                      ) : (
+                        <span className="wideUpload5">{upload}</span>
+                      )}
+                    </div>
+                    <div
+                      className={home ? "actions5 benchActions5" : "actions5"}
+                      role="group"
+                      aria-label="创作方式"
+                    >
+                      {actions.map(([name, Icon, hint], index) => (
+                        <button
+                          key={name}
+                          className={
+                            home && name === "图片转图"
+                              ? "solid5 benchPrimary5"
+                              : undefined
+                          }
+                          aria-label={home ? name : undefined}
+                          aria-describedby={
+                            home ? "bench-action-" + index : undefined
+                          }
+                          onClick={() => start(name)}
+                        >
                           <i>
                             <Icon />
                           </i>
-                          <b>{name}</b>
-                          <small>{hint}</small>
+                          <span className="actionCopy5">
+                            <b>{name}</b>
+                            <small
+                              id={home ? "bench-action-" + index : undefined}
+                            >
+                              {hint}
+                            </small>
+                          </span>
+                          {home && name === "图片转图" && (
+                            <ArrowRight
+                              className="benchArrow5"
+                              aria-hidden="true"
+                            />
+                          )}
                         </button>
                       ))}
-                      <button className="mobileUpload5" onClick={importFile}>
-                        <i>
-                          <FileUp />
-                        </i>
-                        <b>导入作品</b>
-                        <small>作品文件</small>
-                      </button>
+                      {!home && (
+                        <button className="mobileUpload5" onClick={importFile}>
+                          <i>
+                            <FileUp />
+                          </i>
+                          <b>导入作品</b>
+                          <small>作品文件</small>
+                        </button>
+                      )}
                     </div>
                     {!home && (
                       <div className="panel5">
@@ -429,57 +466,86 @@ export function Studio() {
                       </div>
                     )}
                     {home && (
-                      <>
-                        <div className="flow5">
-                          {last && (
+                      <section
+                        className="benchRecent5"
+                        aria-labelledby="recentWorks"
+                      >
+                        <div className="row5 recentHeading5">
+                          <h2 id="recentWorks">最近作品</h2>
+                          {recent[0] && (
                             <button
-                              className="line5"
-                              onClick={() => create({ ...last, stage: "跟拼" })}
+                              className="resume5"
+                              onClick={() => open(recent[0])}
+                              aria-label={"继续上次作品：" + recent[0].name}
                             >
-                              继续跟拼 · {last.name}　{last.done.length}/
-                              {beadCount(last)} 颗<ChevronRight />
+                              <ArrowRight /> 继续上次
                             </button>
                           )}
-                          {!!shortages.length && (
-                            <button
-                              className="line5 warn5"
-                              onClick={() => library("缺豆")}
-                            >
-                              {shortages.length} 件作品缺豆
-                              <ChevronRight />
-                            </button>
-                          )}
-                        </div>
-                        <div className="row5">
-                          <h2>最近作品</h2>
                           <button onClick={() => library()}>
                             查看全部
                             <ChevronRight />
                           </button>
                         </div>
-                        {works.length ? (
+                        {recent.length ? (
                           <Library
-                            works={works.slice(0, 4)}
+                            works={recent.slice(0, 4)}
                             open={open}
                             save={save}
                           />
                         ) : (
-                          <div className="empty5">
-                            <FolderOpen />
-                            <div>
-                              <b>第一件作品从这里开始</b>
-                              <p>创作时自动保存，下次可以接着画、接着拼。</p>
+                          <div className="benchEmpty5">
+                            <div className="benchSample5">
+                              <img
+                                src={orbitExample}
+                                alt=""
+                                width="96"
+                                height="96"
+                              />
+                            </div>
+                            <div className="benchEmptyCopy5">
+                              <h3>还没有作品</h3>
+                              <p>用星环示例体验转图，无需上传。</p>
                             </div>
                             <button
                               className="line5"
-                              onClick={() => start("自由绘制")}
+                              onClick={() =>
+                                A({
+                                  kind: "图片转图",
+                                  name: "星环示例",
+                                  url: orbitExample,
+                                })
+                              }
                             >
-                              <Plus />
-                              新建画布
+                              用示例试一试 <ChevronRight />
                             </button>
                           </div>
                         )}
-                      </>
+                        {(last || !!shortages.length) && (
+                          <div className="flow5 benchFollowups5">
+                            {last && (
+                              <button
+                                className="line5"
+                                onClick={() =>
+                                  create({ ...last, stage: "跟拼" })
+                                }
+                              >
+                                继续跟拼 · {last.name} · {last.done.length}/
+                                {beadCount(last)} 颗
+                                <ChevronRight />
+                              </button>
+                            )}
+                            {!!shortages.length && (
+                              <button
+                                className="line5 warn5"
+                                onClick={() => library("缺豆")}
+                              >
+                                {shortages.length} 件作品缺豆
+                                <ChevronRight />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </section>
                     )}
                   </>
                 ) : page === "设置" ? (
@@ -495,7 +561,11 @@ export function Studio() {
                     <div className="panel5">
                       <h2>本机数据与隐私</h2>
                       <p>
-                        清除站点数据会删除本机作品、豆仓和实验记录。作品备份包含图纸、历史与进度，排除图片、库存、实验记录和密钥。备份可通过导入作品另存。
+                        清除当前站点的浏览器数据会删除创作台的作品、豆仓及浏览器中的实验记录，但不会删除旧算法实验室写入本机
+                        SQLite 的原图、记录或备份。
+                      </p>
+                      <p>
+                        创作台作品备份只包含图纸、历史与进度，不包含图片、库存、实验记录或密钥；可通过导入作品另存。旧算法实验室的完整备份可能包含原图，请勿公开分享。
                       </p>
                       <div className="flow5">
                         <button

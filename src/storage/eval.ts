@@ -49,6 +49,86 @@ const DECISIONS: Decision[] = ["直接用", "还要修", "都不满意"];
 export function validSample(code: unknown): code is string {
   return typeof code === "string" && /^[A-Za-z0-9_-]{2,24}$/.test(code);
 }
+
+type CoverageSample = {
+  source: string;
+  split: string;
+  category: string;
+  excluded: boolean;
+  trials?: Entry[];
+};
+
+// Coverage is an enrolment sanity check, not a quality gate. A source can
+// count only once and must have three labelled, completed votes under one
+// condition, not votes assembled across different configurations.
+export function sealedCoverage(samples: CoverageSample[]) {
+  const placements = new Map<string, Set<string>>();
+  for (const sample of samples) {
+    if (sample.excluded) continue;
+    if (!placements.has(sample.source))
+      placements.set(sample.source, new Set());
+    placements.get(sample.source)!.add(sample.category + "/" + sample.split);
+  }
+  return CATEGORIES.map((category) => {
+    const sources = new Map<string, Map<string, Map<string, Set<string>>>>();
+    for (const sample of samples) {
+      if (
+        sample.excluded ||
+        sample.split !== "封存" ||
+        sample.category !== category ||
+        !validSample(sample.source) ||
+        placements.get(sample.source)?.size !== 1
+      )
+        continue;
+      if (!sources.has(sample.source)) sources.set(sample.source, new Map());
+      const conditions = sources.get(sample.source)!;
+      for (const row of sample.trials ?? []) {
+        if (
+          row.algo !== "quality/1" ||
+          row.sample !== sample.source ||
+          row.category !== category ||
+          !validSample(row.rater) ||
+          row.complete !== true ||
+          !["直接用", "还要修"].includes(row.decision ?? "") ||
+          !["基线", "候选", "平手"].includes(row.choice ?? "") ||
+          !row.snapshot?.config ||
+          !row.snapshot.paletteId ||
+          !row.baseline ||
+          !row.candidate
+        )
+          continue;
+        const condition = JSON.stringify([
+          row.algo,
+          row.version,
+          row.snapshot.config,
+          row.snapshot.paletteId,
+          row.snapshot.lock,
+          row.baseline,
+          row.candidate,
+        ]);
+        if (!conditions.has(condition)) conditions.set(condition, new Map());
+        const raters = conditions.get(condition)!;
+        const rater = row.rater.toLowerCase();
+        if (!raters.has(rater)) raters.set(rater, new Set());
+        raters.get(rater)!.add(row.choice! + "/" + row.decision);
+      }
+    }
+    const covered = [...sources.values()].filter((conditions) =>
+      [...conditions.values()].some(
+        (raters) =>
+          [...raters.values()].filter((votes) => votes.size === 1).length >= 3,
+      ),
+    ).length;
+    return {
+      category,
+      enrolled: sources.size,
+      covered,
+      target: 5,
+      ready: covered >= 5,
+    };
+  });
+}
+
 export function createEntry(input: Partial<Entry> & { sample?: unknown }) {
   if (!validSample(input.sample))
     throw Error("样本代号须为 2–24 位字母、数字、下划线或连字符，不含路径");

@@ -295,6 +295,14 @@ export function Canvas({
       if (e.key === "Escape") {
         S(undefined);
         B(false);
+        if (window.innerWidth <= 710 && panel) {
+          P("");
+          document
+            .querySelector<HTMLButtonElement>(
+              '[aria-controls="canvas-inspector5"]',
+            )
+            ?.focus();
+        }
       }
     }
     window.addEventListener("keydown", key);
@@ -493,7 +501,12 @@ export function Canvas({
           <button aria-pressed={lines} onClick={() => L(!lines)}>
             网格
           </button>
-          <button onClick={() => P(panel ? "" : "色板")} aria-label="切换侧栏">
+          <button
+            onClick={() => P(panel ? "" : "色板")}
+            aria-label="切换侧栏"
+            aria-expanded={!!panel}
+            aria-controls={panel ? "canvas-inspector5" : undefined}
+          >
             <PanelRight />
           </button>
         </div>
@@ -687,7 +700,12 @@ export function Canvas({
         </div>
       </div>
       {panel && (
-        <div className="inspector5">
+        <div
+          role="complementary"
+          className="inspector5"
+          id="canvas-inspector5"
+          aria-label="画布工具面板"
+        >
           <div className="strip5">
             {panels.map(([n, I]) => (
               <button

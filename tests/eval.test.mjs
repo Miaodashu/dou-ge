@@ -13,11 +13,87 @@ const { outputFiles } = buildSync({
   write: false,
   format: "esm",
 });
-const { createEntry, summary, report, validSample, KEY, load, save, clear } =
-  await import(
-    "data:text/javascript;base64," +
-      Buffer.from(outputFiles[0].contents).toString("base64")
+const {
+  createEntry,
+  summary,
+  report,
+  validSample,
+  sealedCoverage,
+  KEY,
+  load,
+  save,
+  clear,
+} = await import(
+  "data:text/javascript;base64," +
+    Buffer.from(outputFiles[0].contents).toString("base64")
+);
+
+function coverageVote(sample, rater, extra = {}) {
+  return createEntry({
+    sample,
+    rater,
+    category: "人像",
+    decision: "直接用",
+    choice: "候选",
+    complete: true,
+    algo: "quality/1",
+    baseline: "base",
+    candidate: "candidate",
+    snapshot: { config: { w: 29, h: 29 }, paletteId: "test", lock: [] },
+    ...extra,
+  });
+}
+
+function coverageSample(source, trials, extra = {}) {
+  return {
+    source,
+    category: "人像",
+    split: "封存",
+    excluded: false,
+    trials,
+    ...extra,
+  };
+}
+
+test("sealed coverage deduplicates sources and raters and excludes non-qualifying records", () => {
+  const votes = (source) =>
+    ["R01", "R02", "R03"].map((rater) => coverageVote(source, rater));
+  const clean = Array.from({ length: 4 }, (_, i) =>
+    coverageSample("S0" + i, votes("S0" + i)),
   );
+  const report = sealedCoverage([
+    ...clean,
+    clean[0],
+    coverageSample("DEBUG", votes("DEBUG"), { split: "调试" }),
+    coverageSample("EXCLUDED", votes("EXCLUDED"), { excluded: true }),
+    coverageSample("CONFLICT", votes("CONFLICT")),
+    coverageSample("CONFLICT", votes("CONFLICT"), { category: "宠物" }),
+    coverageSample("OVERLAP", votes("OVERLAP")),
+    coverageSample("OVERLAP", votes("OVERLAP"), { split: "调试" }),
+    coverageSample("S09", [
+      coverageVote("S09", "R01"),
+      coverageVote("S09", "r01"),
+      coverageVote("S09", "R02"),
+      coverageVote("S09", "R02", { choice: "基线" }),
+      coverageVote("S09", ""),
+      coverageVote("S09", "R03", { complete: false }),
+      coverageVote("S09", "R04", { algo: "mini/1" }),
+      coverageVote("OTHER", "R05"),
+    ]),
+  ]);
+  assert.deepEqual(report[0], {
+    category: "人像",
+    enrolled: 5,
+    covered: 4,
+    target: 5,
+    ready: false,
+  });
+  assert.ok(report.slice(1).every((row) => row.covered === 0 && !row.ready));
+  assert.equal(
+    sealedCoverage([...clean, coverageSample("S09", votes("S09"))])[0].ready,
+    true,
+  );
+});
 
 class Memory {
   constructor() {
