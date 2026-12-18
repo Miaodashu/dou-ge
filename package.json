@@ -1,12 +1,14 @@
 {
   "name": "pindou",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "main": "index.js",
   "scripts": {
-    "test": "npm run build && node --test tests/engine.test.mjs tests/retouch.test.mjs tests/workflow.test.mjs tests/frame.test.mjs && python3 -m unittest discover -s tests -p 'test_*.py'",
+    "test": "npm run build && node --test tests/engine.test.mjs tests/structure.test.mjs tests/retouch.test.mjs tests/workflow.test.mjs tests/frame.test.mjs tests/quality.test.mjs tests/quality-ui.test.mjs tests/eval.test.mjs tests/boards.test.mjs tests/studio.test.mjs && python3 -m unittest discover -s tests -p 'test_*.py'",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test:ui": "playwright test tests/lab.spec.js",
+    "test:studio": "playwright test tests/pendant.spec.js tests/studio.spec.js",
+    "test:acceptance": "node scripts/acceptance.mjs",
+    "test:ui": "playwright test tests/lab.spec.js tests/quality.spec.js",
     "analysis": "python3 server/archive.py analysis",
     "backup": "python3 server/archive.py snapshot"
   },

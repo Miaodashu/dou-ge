@@ -1,0 +1,408 @@
+/* Reference 02/03: four exact swatches, matte material, one top-left light. */
+.studio5[data-palette="reference-neo"] {
+  --neo-base: #e6e9ef;
+  --neo-shadow: #c3c7d0;
+  --neo-light: #ffffff;
+  --ink: #253047;
+  --neo-accent: #225ccc;
+  --green: var(--neo-accent);
+  --paper: var(--neo-base);
+  --edge: #a9b4c8;
+  --neo-raised: -5px -5px 9px var(--neo-light), 6px 6px 10px var(--neo-shadow);
+  --neo-inset:
+    inset 4px 4px 8px var(--neo-shadow), inset -4px -4px 8px var(--neo-light);
+  --neo-lift-small:
+    -3px -3px 6px var(--neo-light), 3px 3px 6px var(--neo-shadow);
+  --neo-inset-small:
+    inset 2px 2px 5px var(--neo-shadow), inset -2px -2px 5px var(--neo-light);
+  color: var(--ink);
+  background: var(--neo-base);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+}
+.studio5[data-palette="reference-neo"] :is(p, small) {
+  color: #47566f;
+}
+.studio5[data-palette="reference-neo"]
+  :is(.side5, .top5, .tools5, .inspector5, .strip5, .sheet5, .stage5) {
+  background: var(--neo-base);
+  border-color: #c5cbd6;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.studio5[data-palette="reference-neo"] .side5 {
+  box-shadow: 3px 0 12px #c3c7d060;
+}
+.studio5[data-palette="reference-neo"] .logo i {
+  background: var(--neo-accent);
+  box-shadow:
+    17px 0 #617baf,
+    0 17px #8999ba,
+    17px 17px #b9c6e0;
+}
+.studio5[data-palette="reference-neo"] .pageHeading5 p {
+  margin: 3px 0 0;
+}
+.studio5[data-palette="reference-neo"]
+  :is(
+    .side5 > button,
+    .tools5 > button,
+    .strip5 > button,
+    .stages5 > button,
+    .line5,
+    .resume5,
+    .solid5
+  ) {
+  position: relative;
+  box-shadow: var(--neo-lift-small);
+  border: 1px solid transparent;
+  background: var(--neo-base);
+  color: var(--ink);
+  font-weight: 630;
+  border-radius: 13px;
+}
+.studio5[data-palette="reference-neo"]
+  :is(
+    .side5 > button,
+    .tools5 > button,
+    .strip5 > button,
+    .stages5 > button,
+    .line5,
+    .resume5,
+    .solid5
+  ):enabled:hover {
+  color: var(--ink);
+  background: var(--neo-base);
+  border-color: var(--edge);
+}
+.studio5[data-palette="reference-neo"]
+  :is(
+    .side5 > button,
+    .tools5 > button,
+    .strip5 > button,
+    .stages5 > button
+  ):is(
+    [aria-current="page"],
+    [aria-pressed="true"],
+    [aria-expanded="true"],
+    :active
+  ) {
+  color: var(--neo-accent);
+  background: var(--neo-base);
+  box-shadow: var(--neo-inset-small);
+  border-color: #b2bfd3;
+}
+.studio5[data-palette="reference-neo"] .solid5:not(:disabled) {
+  border-color: var(--neo-accent);
+  color: #fff;
+  background: var(--neo-accent);
+}
+.studio5[data-palette="reference-neo"] .solid5:enabled:hover {
+  background: #1849a8;
+  color: #fff;
+  border-color: #1849a8;
+}
+.studio5[data-palette="reference-neo"]
+  :is(
+    .side5 > button,
+    .tools5 > button,
+    .strip5 > button,
+    .stages5 > button
+  ):is(
+    [aria-current="page"],
+    [aria-pressed="true"],
+    [aria-expanded="true"]
+  )::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: calc(50% - 7px);
+  width: 14px;
+  height: 2px;
+  border-radius: 5px;
+  background: var(--neo-accent);
+  pointer-events: none;
+}
+.studio5[data-palette="reference-neo"] button:disabled {
+  color: #59677c;
+  background: var(--neo-base);
+  box-shadow: none;
+  border-color: transparent;
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+.studio5[data-palette="reference-neo"] :focus-visible {
+  outline: 3px solid var(--neo-accent);
+  outline-offset: 2px;
+}
+.studio5[data-palette="reference-neo"] :is(.stages5) {
+  background: var(--neo-base);
+  border-color: transparent;
+  box-shadow: var(--neo-inset);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.studio5[data-palette="reference-neo"] .stages5 {
+  gap: 6px;
+  padding: 5px;
+}
+.studio5[data-palette="reference-neo"]
+  :is(.actions5 button, .card5, .panel5, .metrics5 > div, .empty5) {
+  background: var(--neo-base);
+  border-color: transparent;
+  box-shadow: var(--neo-raised);
+  border-radius: 19px;
+}
+.studio5[data-palette="reference-neo"] .actions5 button:hover {
+  background: var(--neo-base);
+  border-color: var(--edge);
+}
+.studio5[data-palette="reference-neo"] .actions5 i {
+  background: var(--neo-base);
+  color: var(--neo-accent);
+  border: 0;
+  box-shadow: var(--neo-inset-small);
+}
+.studio5[data-palette="reference-neo"]
+  :is(.sheet5, .inspector5)
+  :is(input:not([type="checkbox"], [type="range"]), textarea, select) {
+  background: var(--neo-base);
+  box-shadow: var(--neo-inset-small);
+  border-color: #a5b2c5;
+}
+.studio5[data-palette="reference-neo"] .sheet5 {
+  border-radius: 22px;
+  box-shadow:
+    -4px -4px 10px #ffffff9c,
+    14px 17px 38px #25304750;
+}
+.studio5[data-palette="reference-neo"] .sheet5::backdrop {
+  background: #25304755;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.studio5[data-palette="reference-neo"] .viewport5 {
+  background: var(--neo-base);
+  box-shadow: var(--neo-inset);
+}
+.studio5[data-palette="reference-neo"] .saveState5[data-saved="true"]::before {
+  background: var(--neo-accent);
+}
+.studio5[data-palette="reference-neo"] .inspector5 .colors5 {
+  background: #f7f8fa;
+  padding: 5px;
+  border-radius: 12px;
+}
+.studio5[data-palette="reference-neo"] .recentHeading5 h2 {
+  margin-right: auto;
+}
+@media (min-width: 711px) {
+  .studio5[data-palette="reference-neo"]
+    .side5
+    > button[aria-current="page"]::after {
+    left: 5px;
+    bottom: calc(50% - 7px);
+    width: 3px;
+    height: 14px;
+  }
+}
+.studio5[data-palette="reference-neo"] .navShort5 {
+  display: none;
+}
+@media (max-width: 710px) {
+  .studio5[data-palette="reference-neo"] .side5 {
+    padding-inline: 5px;
+    gap: 4px;
+  }
+  .studio5[data-palette="reference-neo"] .side5 button {
+    padding-inline: 2px;
+    min-width: 0;
+  }
+  .studio5[data-palette="reference-neo"] .navFull5 {
+    display: none;
+  }
+  .studio5[data-palette="reference-neo"] .navShort5 {
+    display: inline;
+  }
+  .studio5[data-palette="reference-neo"] .canvas5 .inspector5 {
+    z-index: 4;
+    right: 6px;
+    top: 56px;
+    bottom: 54px;
+    width: min(76%, 310px);
+    border: 1px solid #b6c0d0;
+    border-radius: 16px;
+    box-shadow: 4px 6px 18px #2530473b;
+  }
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .studio5[data-palette="reference-neo"]
+    :is(
+      .side5 > button,
+      .tools5 > button,
+      .strip5 > button,
+      .stages5 > button
+    ) {
+    box-shadow: none !important;
+    border-color: currentColor;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio5[data-palette="reference-neo"] button {
+    animation: none;
+    transition: none;
+  }
+}
+
+/* The home workbench prioritizes actions and saved work over decoration. */
+.studio5 .actionCopy5 {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.studio5 .workbench5 > * + * {
+  margin-top: 26px;
+}
+.studio5 .benchHeading5 {
+  align-items: flex-start;
+}
+.studio5 .benchHeading5 p {
+  margin-bottom: 0;
+}
+.studio5 .benchHeading5 button,
+.studio5 .benchRecent5 button.line5 {
+  min-height: 44px;
+}
+.studio5 .benchActions5 button {
+  min-height: 112px;
+  align-content: center;
+  gap: 6px;
+  padding: 14px;
+}
+.studio5 .benchActions5 i {
+  margin: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+}
+.studio5 .benchActions5 button.benchPrimary5 {
+  position: relative;
+}
+.studio5[data-palette="reference-neo"] .benchActions5 .benchPrimary5 i {
+  background: #ffffff26;
+  color: white;
+  box-shadow: inset 1px 1px 2px #122d635c;
+}
+.studio5[data-palette="reference-neo"] .benchPrimary5 small {
+  color: white;
+}
+.studio5 .benchPrimary5 .benchArrow5 {
+  position: absolute;
+  top: 18px;
+  right: 15px;
+  width: 18px;
+  height: 18px;
+}
+.studio5 .benchRecent5 .recentHeading5 {
+  margin-bottom: 13px;
+}
+.studio5 .benchRecent5 .recentHeading5 button {
+  min-height: 40px;
+}
+.studio5 .benchEmpty5 {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 18px;
+  padding: 15px 20px;
+  border: 1px solid #c5cbd6;
+  border-radius: 18px;
+  box-shadow: var(--neo-inset-small);
+}
+.studio5 .benchSample5 {
+  display: grid;
+  place-items: center;
+  width: 92px;
+  height: 72px;
+  background: var(--neo-base);
+  box-shadow: var(--neo-lift-small);
+  border-radius: 13px;
+}
+.studio5 .benchSample5 img {
+  width: 68px;
+  height: 68px;
+  object-fit: contain;
+  image-rendering: pixelated;
+}
+.studio5 .benchEmptyCopy5 h3,
+.studio5 .benchEmptyCopy5 p {
+  margin: 0;
+}
+.studio5 .benchEmptyCopy5 p {
+  margin-top: 4px;
+}
+.studio5 .benchFollowups5 {
+  margin-top: 15px;
+}
+@media (max-width: 840px) and (min-width: 711px) {
+  .studio5 .benchActions5 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 710px) {
+  .studio5 .workbench5 > * + * {
+    margin-top: 19px;
+  }
+  .studio5 .benchHeading5 {
+    gap: 6px;
+  }
+  .studio5 .benchHeading5 button {
+    padding-inline: 9px;
+    font-size: 13px;
+  }
+  .studio5 .benchActions5 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .studio5 .benchActions5 button {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 64px;
+    padding: 9px;
+    border-radius: 14px;
+  }
+  .studio5 .benchActions5 i {
+    flex: 0 0 30px;
+    width: 30px;
+    height: 30px;
+  }
+  .studio5 .benchActions5 button.benchPrimary5 {
+    grid-column: 1 / -1;
+    min-height: 64px;
+    padding-inline: 12px 42px;
+  }
+  .studio5 .benchPrimary5 .benchArrow5 {
+    top: calc(50% - 9px);
+  }
+  .studio5 .benchEmpty5 {
+    grid-template-columns: 58px minmax(0, 1fr);
+    gap: 10px;
+    padding: 11px;
+  }
+  .studio5 .benchSample5,
+  .studio5 .benchSample5 img {
+    width: 58px;
+    height: 53px;
+  }
+  .studio5 .benchEmpty5 button {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .studio5[data-palette="reference-neo"] .benchActions5 button {
+    box-shadow: none;
+    border-color: currentColor;
+  }
+}

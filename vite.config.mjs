@@ -1,3 +1,4 @@
+import { aiService } from "./server/ai.mjs";
 import { defineConfig } from "vite";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -31,6 +32,7 @@ function call(action, body) {
   });
 }
 function setup(server) {
+  server.middlewares.use(aiService());
   server.middlewares.use((req, res, next) => {
     const action = req.url?.match(/^\/api\/archive\/([a-z]+)$/)?.[1];
     if (!action) return next();

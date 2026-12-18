@@ -1,3 +1,4 @@
+import { miniature } from "./mini";
 import palette from "../assets/palette.json";
 type RGB = number[];
 // OKLab coordinates for perceptual matching
@@ -291,6 +292,7 @@ function cartoon(
     visit(i - W);
     visit(i + W);
   }
+  if (Math.max(w, h) <= 36) sourceMini = { data, mask };
   const black = match(1, 1, 1);
   const cells = Array.from({ length: w * h }, (_, k) => {
     let blush = 0,
@@ -740,6 +742,7 @@ function designModes(
   };
 }
 
+let sourceMini: { data: Uint8ClampedArray; mask: Uint8Array } | undefined;
 let evidence: Evidence[] = [];
 let whiteMask = false;
 let previous: number[][] | undefined;
@@ -760,6 +763,7 @@ self.onmessage = ({
     outline = true,
     shadows = true,
     local = false,
+    mini = false,
   },
 }) => {
   function finish(raw: number[][]) {
@@ -780,6 +784,21 @@ self.onmessage = ({
     const all = recolor ? [...raw, ...recolor(max)] : raw;
     const result = all.map((g) => limit(g, max));
     if (local && result[7]) result[7] = refineLocal(result[7], w, evidence);
+    if (mini && sourceMini && result[7])
+      result.push(
+        miniature(
+          sourceMini.data,
+          sourceMini.mask,
+          w,
+          h,
+          result[7],
+          max,
+          previousInk,
+          colors,
+          distances,
+          match,
+        ),
+      );
     self.postMessage(result);
   }
   if (reuse && previous) {
@@ -835,6 +854,7 @@ self.onmessage = ({
       grids[2].push(main);
       grids[3].push(line?.[0] ?? main);
     }
+  sourceMini = undefined;
   recolor = undefined;
   resolveInk = undefined;
   if (detail) {

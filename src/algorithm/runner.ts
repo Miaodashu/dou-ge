@@ -8,6 +8,7 @@ export type Config = {
   outline?: boolean;
   shadows?: boolean;
   local?: boolean;
+  mini?: boolean;
   frame: Frame;
 };
 export async function load(src: string) {
@@ -55,9 +56,9 @@ export class Runner {
   }
   private async compute(
     src: string,
-    { w, h, max, ink, remove, frame, outline, shadows, local }: Config,
+    { w, h, max, ink, remove, frame, outline, shadows, local, mini }: Config,
   ) {
-    const key = JSON.stringify([src, w, h, remove, frame]);
+    const key = JSON.stringify([src, w, h, remove, frame, !!mini]);
     const start = performance.now();
     const reuse = this.last === key && !this.busy;
     this.busy = true;
@@ -75,10 +76,13 @@ export class Runner {
       outline,
       shadows,
       local,
+      mini,
     };
     const transfer: ArrayBuffer[] = [];
     if (img) {
       const c = document.createElement("canvas");
+      // Keep cold and repeated miniature reads on the same canvas backend.
+      if (mini) c.getContext("2d", { willReadFrequently: true });
       for (const size of [6, 16]) {
         c.width = w * size;
         c.height = h * size;

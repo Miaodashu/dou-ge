@@ -4,12 +4,16 @@ import { codes, colors, modes, paint, stats } from "../render/render";
 import { type Trial, diff, stroke } from "../storage/records";
 export function Editor({
   tune = false,
+  paired = false,
+  locked,
   row,
   index,
   save,
   back,
 }: {
   tune?: boolean;
+  paired?: boolean;
+  locked?: Set<number>;
   row: Trial;
   index: number;
   save: (g: number[]) => Promise<void>;
@@ -31,6 +35,7 @@ export function Editor({
     last = useRef(-1),
     latest = useRef(grid);
   function show(g: number[]) {
+    if (locked) g = g.map((id, i) => (locked.has(i) ? saved[i] : id));
     latest.current = g;
     set(g);
     M("");
@@ -43,13 +48,19 @@ export function Editor({
   }
   const changed = diff(original, grid, w),
     dirty = grid.some((v, i) => v !== saved[i]);
-  const usage = stats(grid);
+  const visible = locked && view === "原稿" ? original : grid;
+  const usage = stats(visible);
   function download() {
     const c = document.createElement("canvas");
-    paint(c, grid, w, h, true, true);
+    paint(c, visible, w, h, true, true);
     const a = document.createElement("a");
     a.href = c.toDataURL();
-    a.download = "豆格-" + modes[index] + "-修图.png";
+    a.download =
+      "豆格-" +
+      (locked ? "质量试验" : modes[index]) +
+      "-" +
+      (locked ? view : "修图") +
+      ".png";
     a.click();
   }
   function point(e: React.PointerEvent<HTMLCanvasElement>) {
@@ -84,11 +95,16 @@ export function Editor({
         </button>
         <h3>
           {tuning && "智能精修 · "}
-          {modes[index]} · {w} × {h}
+          {paired
+            ? "配对试修 · 另一稿"
+            : locked
+              ? "质量试验 · 当前稿"
+              : modes[index]}{" "}
+          · {w} × {h}
         </h3>
         <button
           className="primary"
-          disabled={tuning || !dirty || status === "保存中"}
+          disabled={tuning || (!dirty && !paired) || status === "保存中"}
           onClick={async () => {
             M("保存中");
             try {
@@ -99,11 +115,12 @@ export function Editor({
             }
           }}
         >
-          {status || "保存修图"}
+          {status || (paired && !dirty ? "确认无需再修" : "保存修图")}
         </button>
       </div>
       {tuning ? (
         <Tune
+          locked={locked}
           row={row}
           grid={grid}
           index={index}
@@ -215,8 +232,12 @@ export function Editor({
                   </button>
                 ))}
                 <small>
-                  改动 {changed.length} 格 · {usage.length} 色 ·{" "}
-                  {grid.filter((i) => i >= 0).length} 颗
+                  {locked &&
+                    locked.size > 0 &&
+                    "锁定 " + locked.size + " 格 · "}{" "}
+                  {usage.length > row.config.max && "超出自动色数上限 · "}改动{" "}
+                  {changed.length} 格 · {usage.length} 色 ·{" "}
+                  {visible.filter((i) => i >= 0).length} 颗
                 </small>
               </div>
               {changed.length > 0 && (
@@ -238,7 +259,7 @@ export function Editor({
                   <i style={{ background: colors[color] }} /> {codes[color]}
                 </h3>
                 <button disabled={!usage.length} onClick={download}>
-                  导出修图 PNG
+                  {locked && view === "原稿" ? "导出原稿 PNG" : "导出修图 PNG"}
                 </button>
               </div>
               <p>

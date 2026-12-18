@@ -1,0 +1,792 @@
+import { Fragment, useState } from "react";
+import {
+  Check,
+  Lock,
+  Unlock,
+  Undo2,
+  Plus,
+  Minus,
+  Download,
+} from "lucide-react";
+import { hashGrid } from "../algorithm/quality";
+import { boards } from "../storage/boards";
+import { codes, colors, stats, paint } from "../render/render";
+import {
+  type Shared,
+  type Desk,
+  Popup,
+  NumberBox,
+  Chip,
+  pickFile,
+  Preview,
+} from "./common";
+import {
+  uid,
+  ledger,
+  download,
+  parseStock,
+  specs,
+  stockKey,
+  materials,
+  beadCount,
+  exportWork,
+  type Work,
+  type DB,
+} from "./model";
+
+export function Store({ db, write, notify }: Shared) {
+  const [spec, S] = useState(specs[0]),
+    [query, Q] = useState(""),
+    [filter, F] = useState("全部"),
+    [csv, C] = useState(""),
+    [bulk, B] = useState(false),
+    [log, L] = useState(false);
+  const [edit, E] = useState<number>(),
+    [amount, A] = useState(""),
+    [preview, P] = useState<Record<string, number>>(),
+    [pending, W] = useState(false),
+    [saveError, SE] = useState(false);
+  const val = (i: number) => db.stock[stockKey(spec, i)];
+  const owned = codes.map((_, i) => val(i)).filter((x) => x !== undefined);
+  async function apply(label: string, d: Record<string, number>, rev?: string) {
+    if (pending) return;
+    W(true);
+    SE(false);
+    try {
+      const next = ledger(db, label, d, undefined, rev);
+      if (!(await write(next))) {
+        SE(true);
+        return;
+      }
+      E(undefined);
+      P(undefined);
+      B(false);
+      C("");
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      W(false);
+    }
+  }
+  return (
+    <div className="page5">
+      <div className="row5">
+        <h1>豆仓</h1>
+        <div className="flow5">
+          <button className="line5" onClick={() => L(!log)}>
+            {log ? "返回库存" : "出入库流水"}
+          </button>
+          <button
+            className="solid5"
+            onClick={() => {
+              B(true);
+              SE(false);
+              P(undefined);
+            }}
+          >
+            <Plus />
+            批量入库
+          </button>
+        </div>
+      </div>
+      {log ? (
+        <div className="panel5">
+          <h2>全部规格 · 出入库流水</h2>
+          {!db.logs.length && <p>盘点或入库后会在这里留下记录。</p>}
+          {db.logs.map((l) => (
+            <div key={l.id} className="row5 entry5">
+              <div>
+                <b>{l.label}</b> · {new Date(l.at).toLocaleString()}
+                <div>
+                  {Object.entries(l.delta)
+                    .map(([k, n]) => k + " " + (n >= 0 ? "+" : "") + n)
+                    .join("　")}
+                </div>
+              </div>
+              {!l.reversal &&
+                (db.logs.some((t) => t.reversal === l.id) ? (
+                  "已冲销"
+                ) : (
+                  <button
+                    disabled={pending}
+                    onClick={() => {
+                      if (confirm("按原数量反向调整库存？"))
+                        apply(
+                          "冲销 · " + l.label,
+                          Object.fromEntries(
+                            Object.entries(l.delta).map(([k, n]) => [k, -n]),
+                          ),
+                          l.id,
+                        );
+                    }}
+                  >
+                    冲销
+                  </button>
+                ))}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <>
+          <div className="metrics5">
+            {[
+              ["已盘点色号", owned.length + " / " + codes.length],
+              ["库存总量", owned.reduce((a, b) => a + b, 0) + " 颗"],
+              ["低库存", owned.filter((v) => v <= db.limit).length + " 色"],
+            ].map(([k, n]) => (
+              <div key={k}>
+                {k}
+                <strong>{n}</strong>
+              </div>
+            ))}
+          </div>
+          <div className="flow5">
+            <select value={spec} onChange={(e) => S(e.target.value)}>
+              {specs.map((s) => (
+                <option key={s}>{s}</option>
+              ))}
+            </select>
+            <input
+              placeholder="搜索色号或十六进制颜色"
+              value={query}
+              onChange={(e) => Q(e.target.value)}
+            />
+            <NumberBox
+              label="预警线"
+              min={0}
+              max={999999}
+              value={db.limit}
+              on={(limit) => write({ ...db, limit })}
+            />
+            {["全部", "已有", "低库存", "未盘点"].map((t) => (
+              <button key={t} aria-pressed={filter === t} onClick={() => F(t)}>
+                {t}
+              </button>
+            ))}
+          </div>
+          <p>点选色号进行盘点或调整。未盘点的颜色不参与缺口计算。</p>
+          <div className="stock5">
+            {codes.map((code, i) => {
+              const v = val(i);
+              if (
+                !(code + colors[i])
+                  .toLowerCase()
+                  .includes(query.trim().toLowerCase()) ||
+                (filter === "已有" && !(v > 0)) ||
+                (filter === "低库存" && !(v <= db.limit)) ||
+                (filter === "未盘点" && v !== undefined)
+              )
+                return null;
+              return (
+                <button
+                  key={i}
+                  onClick={() => {
+                    E(i);
+                    SE(false);
+                    A(v === undefined ? "" : String(v));
+                  }}
+                >
+                  <Chip id={i} />
+                  <small className={v <= db.limit ? "warn5" : ""}>
+                    {v === undefined ? "未盘点" : v + " 颗"}
+                  </small>
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+      {edit !== undefined && (
+        <Popup title="盘点库存" close={() => E(undefined)}>
+          <p>
+            <Chip id={edit} />　{spec}　当前 {val(edit) ?? "未盘点"}
+          </p>
+          <div className="flow5">
+            <button onClick={() => A(String(Math.max(0, +amount - 1)))}>
+              <Minus />
+            </button>
+            <input
+              aria-label="盘点数量"
+              placeholder="实际总数"
+              type="number"
+              min={0}
+              value={amount}
+              onChange={(e) => A(e.target.value)}
+            />
+            <button onClick={() => A(String(+amount + 1))}>
+              <Plus />
+            </button>
+          </div>
+          {saveError && <p role="status">盘点未保存，已保留输入。</p>}
+          <button
+            disabled={
+              pending || !/^\d+$/.test(amount) || !Number.isSafeInteger(+amount)
+            }
+            className="solid5"
+            onClick={() =>
+              apply("盘点 " + codes[edit], {
+                [stockKey(spec, edit)]: +amount - (val(edit) ?? 0),
+              })
+            }
+          >
+            保存盘点
+          </button>
+        </Popup>
+      )}
+      {bulk && (
+        <Popup title={"批量入库 · " + spec} close={() => B(false)}>
+          <p>每行填写色号和新增数量，确认后累加到当前库存。</p>
+          <div className="flow5">
+            <button
+              onClick={() =>
+                download("入库模板.csv", "\ufeff色号,数量\nA1,100", "text/csv")
+              }
+            >
+              下载模板
+            </button>
+            <button
+              onClick={() =>
+                pickFile(
+                  async (f) => {
+                    C(await f.text());
+                    P(undefined);
+                  },
+                  notify,
+                  ".csv,.txt",
+                )
+              }
+            >
+              选择 CSV
+            </button>
+          </div>
+          <textarea
+            rows={5}
+            placeholder={"A1,100\nH7,200"}
+            value={csv}
+            onChange={(e) => {
+              C(e.target.value);
+              P(undefined);
+            }}
+          />
+          {saveError && <p role="status">入库未保存，已保留 CSV 内容。</p>}
+          {preview ? (
+            <>
+              {Object.entries(preview).map(([k, n]) => (
+                <p key={k}>
+                  {k}　{db.stock[k] ?? "未盘点"} → {(db.stock[k] || 0) + n}
+                </p>
+              ))}
+              <button
+                className="solid5"
+                disabled={pending}
+                onClick={() => apply("批量入库", preview)}
+              >
+                确认入库
+              </button>
+            </>
+          ) : (
+            <button
+              className="solid5"
+              onClick={() => {
+                try {
+                  P(parseStock(csv, spec));
+                } catch (e) {
+                  notify((e as Error).message);
+                }
+              }}
+            >
+              预览入库
+            </button>
+          )}
+        </Popup>
+      )}
+    </div>
+  );
+}
+function list(p: Work, db: DB, missing = false) {
+  const rows = materials(p, db)
+    .filter((x) => !missing || x.missing === null || x.missing > 0)
+    .map(({ id, n, have, missing }) =>
+      [
+        p.spec,
+        codes[id],
+        n,
+        have ?? "未盘点",
+        missing ?? "待确认",
+        p.ready.includes(id) ? "是" : "否",
+      ].join(","),
+    );
+  download(
+    p.name + (missing ? "-补货" : "-材料") + ".csv",
+    "\ufeff规格,色号,需求,库存,缺口,已备\n" + rows.join("\n"),
+    "text/csv",
+  );
+}
+export function Prepare({ db, p, update, write, notify }: Desk) {
+  const rows = materials(p, db),
+    [query, Q] = useState(""),
+    [use, U] = useState<Record<string, number>>(),
+    [pending, W] = useState(false),
+    [saveError, SE] = useState(false);
+  const spent = db.logs.some(
+    (l) => l.batch === p.batch && !db.logs.some((a) => a.reversal === l.id),
+  );
+  const finished = beadCount(p) > 0 && p.done.length === beadCount(p);
+  return (
+    <div className="page5">
+      <div className="row5">
+        <h2>
+          备料清单 · {p.ready.length} / {rows.length} 色已备
+        </h2>
+        <select
+          disabled={spent}
+          value={p.spec}
+          onChange={(e) => update({ ...p, spec: e.target.value, ready: [] })}
+        >
+          {specs.map((s) => (
+            <option key={s}>{s}</option>
+          ))}
+        </select>
+      </div>
+      <p>
+        还缺 {rows.reduce((a, b) => a + (b.missing || 0), 0)} 颗，另有{" "}
+        {rows.filter((r) => r.have === undefined).length}{" "}
+        色待盘点。勾选只标记备齐，不扣库存。
+      </p>
+      <div className="flow5">
+        <input
+          placeholder="搜索色号"
+          value={query}
+          onChange={(e) => Q(e.target.value)}
+        />
+        <button onClick={() => list(p, db)}>导出材料</button>
+        <button onClick={() => list(p, db, true)}>补货清单</button>
+        {!spent && (
+          <button
+            className="solid5"
+            disabled={!finished}
+            onClick={() => {
+              SE(false);
+              U(Object.fromEntries(rows.map((r) => [r.key, r.n])));
+            }}
+          >
+            完工扣库存
+          </button>
+        )}
+        {(spent || finished) && (
+          <button
+            onClick={() => {
+              if (confirm("新建制作批次并清空当前跟拼进度？"))
+                update({
+                  ...p,
+                  batch: uid(),
+                  done: [],
+                  ready: [],
+                  board: 0,
+                  focus: -1,
+                });
+            }}
+          >
+            {spent ? "已扣库存 · 再做一次" : "新建批次"}
+          </button>
+        )}
+      </div>
+      <div className="panel5">
+        <div className="supply5">
+          {["色号", "需要", "库存", "缺口", "已备"].map((v) => (
+            <b key={v}>{v}</b>
+          ))}
+        </div>
+        {rows
+          .filter((r) => codes[r.id].includes(query.trim().toUpperCase()))
+          .map(({ id, n, have, missing }) => (
+            <button
+              key={id}
+              className="supply5"
+              aria-pressed={p.ready.includes(id)}
+              onClick={() =>
+                update({
+                  ...p,
+                  ready: p.ready.includes(id)
+                    ? p.ready.filter((i) => i !== id)
+                    : [...p.ready, id],
+                })
+              }
+            >
+              <Chip id={id} />
+              <span>{n}</span>
+              <span>{have ?? "未盘点"}</span>
+              <span className={missing ? "warn5" : ""}>
+                {missing ?? "待确认"}
+              </span>
+              <span>{p.ready.includes(id) ? "✓" : "○"}</span>
+            </button>
+          ))}
+      </div>
+      {use && (
+        <Popup title="确认本批实际消耗" close={() => U(undefined)}>
+          <p>可修改实际用量或将未使用色设为 0。库存不足时请先去豆仓补录。</p>
+          {rows.map(({ id, key, have }) => (
+            <div className="row5" key={id}>
+              <Chip id={id} /> 库存 {have ?? "未盘点"}
+              <NumberBox
+                label={codes[id] + " 消耗"}
+                value={use[key]}
+                min={0}
+                max={999999}
+                on={(n) => U((v) => ({ ...v, [key]: n }))}
+              />
+            </div>
+          ))}
+          {saveError && <p role="status">扣减未保存，已保留实际用量。</p>}
+          <button
+            className="solid5"
+            disabled={pending}
+            onClick={async () => {
+              W(true);
+              SE(false);
+              try {
+                const delta = Object.fromEntries(
+                  Object.entries(use)
+                    .filter(([, n]) => n)
+                    .map(([k, n]) => [k, -n]),
+                );
+                if (await write(ledger(db, p.name + " · 完工", delta, p.batch)))
+                  U(undefined);
+                else SE(true);
+              } catch {
+                notify("库存不足、用量为空或已扣减，未写入");
+              } finally {
+                W(false);
+              }
+            }}
+          >
+            确认扣减
+          </button>
+        </Popup>
+      )}
+    </div>
+  );
+}
+export function Follow({ p, update }: Desk) {
+  const [locked, L] = useState(false),
+    [last, A] = useState<number[]>(),
+    [zoom, Z] = useState(1);
+  const { w, h } = p.cfg,
+    plates = boards(w, h, p.bw, p.bh),
+    part = plates[p.board],
+    cols = Math.min(p.bw, w - (part[0] % w));
+  const items = stats(part.map((i) => p.grid[i])),
+    focus = items.some(([id]) => id === p.focus) ? p.focus : items[0]?.[0];
+  const done = new Set(p.done),
+    remaining = part.filter((i) => p.grid[i] === focus && !done.has(i));
+  function mark(next: number[]) {
+    A(p.done);
+    update({ ...p, focus, done: next });
+  }
+  const count = beadCount(p),
+    all = count === p.done.length;
+  return (
+    <div className="follow5">
+      <div className="stack5">
+        <div className="strip5">
+          <button onClick={() => L(!locked)}>
+            {locked ? <Lock /> : <Unlock />}
+            {locked ? "已锁定" : "锁画布"}
+          </button>
+          <button onClick={() => Z(Math.max(0.5, zoom - 0.5))}>
+            <Minus />
+          </button>
+          {zoom}×
+          <button onClick={() => Z(Math.min(5, zoom + 0.5))}>
+            <Plus />
+          </button>
+          <button
+            disabled={locked || !last}
+            onClick={() => {
+              update({ ...p, done: last! });
+              A(undefined);
+            }}
+          >
+            <Undo2 />
+            回退
+          </button>
+          <b>
+            {all
+              ? "全部完成"
+              : p.done.length +
+                " / " +
+                count +
+                " 颗 · " +
+                Math.floor((100 * p.done.length) / count) +
+                "%"}
+          </b>
+        </div>
+        <div key={p.board} className="scroll5">
+          <div
+            className="board5"
+            style={{
+              gridTemplateColumns: "32px repeat(" + cols + ", 1fr)",
+              width: 32 + cols * 44 * zoom,
+            }}
+          >
+            <b className="axis5 corner5">行/列</b>
+            {part.slice(0, cols).map((i) => (
+              <b className="axis5" key={"c" + i}>
+                {(i % w) + 1}
+              </b>
+            ))}
+            {part.map((i, k) => {
+              const id = p.grid[i];
+              return (
+                <Fragment key={i}>
+                  {k % cols === 0 && (
+                    <b className="axis5 rowAxis5">{Math.floor(i / w) + 1}</b>
+                  )}
+                  <button
+                    title={
+                      "第 " +
+                      (Math.floor(i / w) + 1) +
+                      " 行 第 " +
+                      ((i % w) + 1) +
+                      " 列"
+                    }
+                    disabled={locked || id < 0 || id !== focus}
+                    style={{
+                      background: colors[id],
+                      opacity: id === focus ? 1 : 0.23,
+                    }}
+                    onClick={() =>
+                      mark(
+                        done.has(i)
+                          ? p.done.filter((j) => j !== i)
+                          : [...p.done, i],
+                      )
+                    }
+                  >
+                    {id >= 0 && <span>{done.has(i) ? "✓" : codes[id]}</span>}
+                  </button>
+                </Fragment>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+      <div className="inspector5 stack5">
+        <div className="flow5">
+          <NumberBox
+            label="板宽"
+            value={p.bw}
+            on={(bw) => update({ ...p, bw, board: 0 })}
+          />
+          <NumberBox
+            label="板高"
+            value={p.bh}
+            on={(bh) => update({ ...p, bh, board: 0 })}
+          />
+        </div>
+        <select
+          aria-label="切换板"
+          value={p.board}
+          onChange={(e) => update({ ...p, board: +e.target.value })}
+        >
+          {plates.map((_, i) => (
+            <option key={i} value={i}>
+              第 {i + 1} 板 / {plates.length}
+            </option>
+          ))}
+        </select>
+        <small>
+          起点 · 第 {Math.floor(part[0] / w) + 1} 行，第 {(part[0] % w) + 1} 列
+        </small>
+        {focus !== undefined ? (
+          <>
+            <b>
+              <Chip id={focus} /> · 余 {remaining.length} 颗
+            </b>
+            <button
+              disabled={locked || !remaining.length}
+              className="solid5"
+              onClick={() => mark([...p.done, ...remaining])}
+            >
+              <Check />
+              本板此色完成
+            </button>
+            {items.map(([id, n]) => (
+              <button
+                key={id}
+                aria-pressed={id === focus}
+                onClick={() => update({ ...p, focus: id })}
+              >
+                <Chip id={id} />
+                {
+                  part.filter((i) => p.grid[i] === id && done.has(i)).length
+                } / {n}
+              </button>
+            ))}
+            {part.every((i) => p.grid[i] < 0 || done.has(i)) && (
+              <b>本板已完成</b>
+            )}
+          </>
+        ) : (
+          <p>本板为空</p>
+        )}
+        {all && (
+          <button
+            className="solid5"
+            onClick={() => update({ ...p, stage: "备料" })}
+          >
+            完工 · 核对用量
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+export function Output({
+  p,
+  db,
+  close,
+}: {
+  p: Work;
+  db: DB;
+  close: () => void;
+}) {
+  const [mirror, M] = useState(false),
+    [original, O] = useState(false),
+    [index, I] = useState(0);
+  const { w, h } = p.cfg,
+    parts = boards(w, h, p.bw, p.bh),
+    src = original ? p.original : p.grid;
+  const g = mirror ? src.map((_, i) => src[i + w - 1 - 2 * (i % w)]) : src;
+  const title =
+    p.name +
+    "-" +
+    hashGrid(src) +
+    (original ? "-原稿" : "-当前稿") +
+    (mirror ? "-镜像" : "") +
+    "-" +
+    w +
+    "x" +
+    h;
+  function render(k = -1, print = true) {
+    const c = document.createElement("canvas"),
+      part = parts[k],
+      cols = part ? Math.min(p.bw, w - (part[0] % w)) : w;
+    const data = part ? part.map((i) => g[i]) : g;
+    paint(c, data, cols, data.length / cols, print, print);
+    return c;
+  }
+  const has = g.some((v) => v >= 0);
+  function printSheets() {
+    if (parts.length > 100)
+      return alert("分页超过 100 页，请增大板宽或板高，或选择单板导出。");
+    const win = window.open("", "_blank");
+    if (!win) return alert("请允许打印窗口");
+    const d = win.document;
+    d.title = title;
+    const style = d.createElement("style");
+    style.textContent =
+      "@page{size:A4 portrait;margin:10mm}body{margin:0;font:14px sans-serif}div{break-after:page}div:last-child{break-after:auto}canvas{display:block;max-width:185mm;max-height:253mm;margin:auto}";
+    d.head.append(style);
+    parts.forEach((part, k) => {
+      const el = d.createElement("div");
+      el.textContent =
+        title +
+        " · 第 " +
+        (k + 1) +
+        " / " +
+        parts.length +
+        " 板 · 起点行 " +
+        (Math.floor(part[0] / w) + 1) +
+        " 列 " +
+        ((part[0] % w) + 1);
+      el.append(render(k));
+      d.body.append(el);
+    });
+    win.focus();
+    win.print();
+  }
+  return (
+    <Popup title="导出作品" close={close}>
+      <div className="flow5">
+        <button aria-pressed={!original} onClick={() => O(false)}>
+          当前稿
+        </button>
+        <button aria-pressed={original} onClick={() => O(true)}>
+          原稿
+        </button>
+        <label>
+          <input type="checkbox" checked={mirror} onChange={() => M(!mirror)} />{" "}
+          左右镜像
+        </label>
+      </div>
+      <Preview
+        g={parts[index].map((i) => g[i])}
+        w={Math.min(p.bw, w - (parts[index][0] % w))}
+        grid
+      />
+      <p>
+        {title}　{parts.length} 页 · 从左到右、从上到下，按页缩放，非实物比例。
+      </p>
+      <select
+        aria-label="预览板"
+        value={index}
+        onChange={(e) => I(+e.target.value)}
+      >
+        {parts.map((_, k) => (
+          <option value={k} key={k}>
+            第 {k + 1} 板
+          </option>
+        ))}
+      </select>
+      <div className="flow5">
+        <button
+          disabled={!has}
+          className="solid5"
+          onClick={() => download(title + ".png", render().toDataURL())}
+        >
+          <Download />
+          色号图纸 PNG
+        </button>
+        <button
+          disabled={!has}
+          onClick={() =>
+            download(title + "-成品.png", render(-1, false).toDataURL())
+          }
+        >
+          成品 PNG
+        </button>
+        <button
+          disabled={!has}
+          onClick={() =>
+            download(
+              title + "-板" + (index + 1) + ".png",
+              render(index).toDataURL(),
+            )
+          }
+        >
+          单板 PNG
+        </button>
+        <button disabled={!has} onClick={printSheets}>
+          打印 / 存为 PDF
+        </button>
+        <button
+          disabled={!has}
+          onClick={() =>
+            list(
+              { ...p, grid: g, name: title, ready: original ? [] : p.ready },
+              db,
+            )
+          }
+        >
+          材料清单
+        </button>
+        <button onClick={() => exportWork(p)}>完整作品文件</button>
+      </div>
+      <small>
+        作品文件保留当前稿、原稿和进度，不含参考图。镜像仅作用于输出图片与打印。
+      </small>
+    </Popup>
+  );
+}
