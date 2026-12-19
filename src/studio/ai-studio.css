@@ -1,0 +1,658 @@
+.studio5 .aiDesk5 {
+  --ai-deep: #dfe4ec;
+  width: 100%;
+  max-width: 1590px;
+  margin: 0 auto;
+  padding: clamp(18px, 3vw, 42px);
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  scroll-padding-block: 12px;
+}
+.studio5 .aiDeskHead5 {
+  display: flex;
+  justify-content: space-between;
+  align-items: end;
+  gap: 14px;
+  margin-bottom: 20px;
+}
+.studio5 .aiDeskHead5 h1 {
+  font-size: clamp(30px, 4vw, 47px);
+  margin: 4px 0;
+  letter-spacing: -0.04em;
+  line-height: 1.12;
+}
+.studio5 .aiDeskHead5 p {
+  margin: 0;
+}
+.studio5 .aiKicker5 {
+  color: var(--neo-accent);
+  font-size: 12px;
+  font-weight: 760;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.studio5 .aiHeadTools5,
+.studio5 .aiTitleActions5 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.studio5 .aiMobile5 {
+  display: none;
+}
+.studio5 .aiLayout5 {
+  display: grid;
+  grid-template-columns: minmax(155px, 0.86fr) minmax(320px, 3.4fr) minmax(
+      175px,
+      1fr
+    );
+  align-items: start;
+  gap: 14px;
+}
+.studio5 :is(.aiRail5, .aiMain5, .aiInspector5) {
+  min-width: 0;
+  background: var(--neo-base);
+  border: 1px solid #cbd3e0;
+  border-radius: 19px;
+  box-shadow: var(--neo-raised);
+}
+.studio5 :is(.aiRail5, .aiInspector5) {
+  padding: 15px;
+}
+.studio5 .aiRail5 {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 32px;
+  min-height: 420px;
+}
+.studio5 .aiRailHead5 {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 7px;
+}
+.studio5 .aiRailHead5 h2 {
+  font-size: 15px;
+}
+.studio5 .aiNew5 {
+  margin-block: 12px;
+  width: 100%;
+}
+.studio5 .aiSessionList5 {
+  display: grid;
+  gap: 6px;
+  max-height: 450px;
+  overflow: auto;
+}
+.studio5 .aiSessionList5 p {
+  font-size: 13px;
+  line-height: 1.55;
+}
+.studio5 .aiSessionList5 button {
+  display: grid;
+  text-align: start;
+  justify-content: stretch;
+  gap: 3px;
+  min-width: 0;
+}
+.studio5 .aiSessionList5 b,
+.studio5 .aiTitleBar5 h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio5 .aiSessionList5 b {
+  font-size: 13px;
+}
+.studio5 .aiSessionList5 button[aria-current] {
+  color: var(--neo-accent);
+  border-color: #b5c7e6;
+  box-shadow: var(--neo-inset-small);
+}
+.studio5 .aiLocal5 {
+  font-size: 11px;
+  line-height: 1.7;
+  color: #47566f;
+  padding-top: 11px;
+  border-top: 1px solid #c5cbd6;
+}
+.studio5 .aiTitleBar5 {
+  min-height: 57px;
+  padding: 11px 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 1px solid #cbd3e0;
+}
+.studio5 .aiTitleBar5 > div:first-child {
+  min-width: 0;
+}
+.studio5 .aiTitleBar5 h2 {
+  font-size: 17px;
+  margin: 0;
+}
+.studio5 .aiTitleActions5 {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+.studio5 .aiTitleActions5 button {
+  min-width: 38px;
+}
+.studio5 .aiResults5 {
+  min-height: 290px;
+  max-height: max(420px, calc(100dvh - 340px));
+  overflow: auto;
+  padding: 13px;
+  scrollbar-gutter: stable;
+}
+.studio5 .aiEmpty5 {
+  padding: clamp(22px, 4vw, 46px) 12px;
+  min-height: 265px;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  text-align: center;
+  gap: 12px;
+  border: 1px dashed #aebad0;
+  border-radius: 15px;
+}
+.studio5 .aiEmpty5 h3,
+.studio5 .aiEmpty5 p {
+  margin: 0;
+}
+.studio5 .aiEmpty5 > div {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.studio5 .aiEmpty5 button {
+  font-size: 12px;
+}
+.studio5 .aiOrb5 {
+  display: grid;
+  place-items: center;
+  width: 61px;
+  height: 61px;
+  border-radius: 20px;
+  color: var(--neo-accent);
+  background: var(--neo-base);
+  box-shadow: var(--neo-raised);
+}
+.studio5 .aiViewer5 {
+  margin: 0 0 12px;
+  padding: 10px;
+  display: grid;
+  gap: 7px;
+  border: 1px solid #bdc8da;
+  border-radius: 15px;
+}
+.studio5 .aiViewToggle5 {
+  display: flex;
+  justify-content: center;
+  gap: 4px;
+}
+.studio5 .aiViewToggle5 button,
+.studio5 .aiCrop5 button {
+  font-size: 12px;
+  min-height: 36px;
+}
+.studio5 .aiViewport5 {
+  min-height: 180px;
+  height: clamp(190px, 25vh, 270px);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--ai-deep);
+  box-shadow: var(--neo-inset-small);
+}
+.studio5 .aiViewport5 > [role="img"] {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+}
+.studio5 .aiViewport5 :is(img, canvas) {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: calc(100% - 20px);
+  max-height: calc(100% - 16px);
+  object-fit: contain;
+}
+.studio5 .aiViewer5 figcaption {
+  text-align: center;
+  font-size: 12px;
+  color: #47566f;
+}
+.studio5 .aiRounds5 {
+  display: grid;
+  gap: 10px;
+}
+.studio5 .aiRound5 {
+  display: grid;
+  grid-template-columns: minmax(70px, 1fr) auto;
+  gap: 9px;
+  border: 1px solid #bec9da;
+  border-radius: 12px;
+  padding: 8px;
+  align-items: center;
+}
+.studio5 .aiRound5 small {
+  display: block;
+  overflow-wrap: anywhere;
+  max-height: 3em;
+  overflow: hidden;
+}
+.studio5 .aiCandidates5 {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.studio5 .aiCandidates5 button {
+  display: grid;
+  gap: 3px;
+  padding: 4px;
+  font-size: 11px;
+  min-width: 57px;
+  border: 1px solid transparent;
+}
+.studio5 .aiCandidates5 button[aria-pressed="true"],
+.studio5 .aiDesk5 .aiMain5 button[aria-pressed="true"],
+.studio5 .aiCrop5 button[aria-pressed="true"] {
+  color: #1849a8;
+  border-color: #97aed3;
+  box-shadow: var(--neo-inset-small);
+  font-weight: 750;
+}
+.studio5 .aiCandidates5 img {
+  width: 42px;
+  height: 42px;
+  border-radius: 5px;
+  background: var(--ai-deep);
+  object-fit: contain;
+}
+.studio5 .aiComposer5 {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-top: 1px solid #cbd3e0;
+}
+.studio5 :is(.aiInputHead5, .aiComposerFoot5, .aiCrop5) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.studio5 .aiInputHead5 {
+  justify-content: space-between;
+}
+.studio5 .aiInputHead5 > div {
+  display: flex;
+  gap: 4px;
+}
+.studio5 .aiInputHead5 label {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  color: #47566f;
+  font-size: 12px;
+}
+.studio5 .aiComposer5 textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 62px;
+  max-height: 180px;
+  box-shadow: var(--neo-inset-small);
+  background: var(--neo-base);
+  border-color: #aab7cb;
+}
+.studio5 .aiComposerFoot5 small {
+  margin-right: auto;
+}
+.studio5 .aiRef5 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  max-width: 100%;
+}
+.studio5 .aiRef5 img {
+  width: 28px;
+  height: 28px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+.studio5 .aiRef5 span {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.studio5 .aiInspector5 {
+  display: grid;
+  gap: 10px;
+}
+.studio5 .aiInspector5 p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.studio5 .aiInspector5 .num5 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.studio5 .aiInspector5 input[type="number"] {
+  width: min(65px, 50%);
+  background: var(--neo-base);
+  box-shadow: var(--neo-inset-small);
+  border-color: #aab7cb;
+}
+.studio5 .aiFacts5 {
+  display: grid;
+  padding: 11px 8px;
+  gap: 6px;
+  border: 1px solid #bac7da;
+  border-radius: 11px;
+  font-size: 13px;
+}
+.studio5 .aiFacts5 b {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.studio5 .aiOpen5 {
+  width: 100%;
+  padding-inline: 6px;
+  font-size: 13px;
+}
+.studio5 .aiOpen5 svg {
+  width: 14px;
+  flex-shrink: 0;
+}
+.studio5 .aiNotice5 {
+  border-left: 3px solid #ad4d44;
+  padding: 6px 9px;
+  margin: 0;
+  color: #702820;
+  font-size: 13px;
+}
+.studio5 .aiMessage5 {
+  color: #335487;
+}
+@media (max-width: 1090px) {
+  .studio5 .aiLayout5 {
+    grid-template-columns: minmax(140px, 0.85fr) minmax(300px, 3fr);
+  }
+  .studio5 .aiInspector5 {
+    grid-column: 2;
+  }
+  .studio5 .aiMobile5 {
+    display: inline-flex;
+  }
+  .studio5 .aiHeadTools5 button:first-child {
+    display: none;
+  }
+  .studio5 .aiInspector5 {
+    display: none;
+  }
+  .studio5 .aiInspector5[data-open="true"] {
+    display: grid;
+  }
+  .studio5 .aiMain5:has(+ .aiInspector5[data-open="true"]) {
+    grid-column: 2;
+  }
+  .studio5 .aiLayout5:has(.aiInspector5[data-open="true"]) .aiInspector5 {
+    grid-row: 1;
+  }
+  .studio5 .aiLayout5:has(.aiInspector5[data-open="true"]) .aiMain5 {
+    grid-row: 2;
+  }
+}
+@media (max-width: 710px) {
+  .studio5 .aiDesk5 {
+    padding: 14px;
+  }
+  .studio5 .aiDeskHead5 {
+    align-items: start;
+    flex-direction: column;
+    margin-bottom: 11px;
+  }
+  .studio5 .aiLayout5 {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .studio5 .aiLayout5 > * {
+    width: 100%;
+  }
+  .studio5 .aiHeadTools5 button:first-child {
+    display: inline-flex;
+  }
+  .studio5 .aiRail5 {
+    display: none;
+    min-height: 0;
+    gap: 12px;
+  }
+  .studio5 .aiRail5[data-open="true"] {
+    display: flex;
+    order: -2;
+  }
+  .studio5 .aiInspector5[data-open="true"] {
+    order: -1;
+  }
+  .studio5 .aiResults5 {
+    max-height: 64vh;
+    min-height: 0;
+    padding: 8px;
+  }
+  .studio5 .aiTitleBar5,
+  .studio5 .aiComposer5 {
+    padding: 9px;
+  }
+  .studio5 .aiRound5 {
+    grid-template-columns: 1fr;
+  }
+  .studio5 .aiComposerFoot5 small {
+    flex: 1 0 100%;
+    order: 2;
+  }
+  .studio5 .aiComposerFoot5 button:last-child {
+    margin-left: auto;
+  }
+  .studio5 .aiDesk5 .line5,
+  .studio5 .aiDesk5 .solid5 {
+    min-height: 42px;
+  }
+}
+
+.studio5 .aiClosePanel5 {
+  display: none;
+}
+@media (max-width: 1090px) {
+  .studio5 .aiInspector5[data-open="true"] {
+    position: fixed;
+    z-index: 4;
+    right: 16px;
+    top: 84px;
+    width: min(350px, calc(100% - 32px));
+    max-height: calc(100dvh - 110px);
+    overflow: auto;
+    box-shadow: 0 14px 38px #25304742;
+  }
+  .studio5 .aiInspector5[data-open="true"] .aiClosePanel5 {
+    display: flex;
+  }
+  .studio5 .aiLayout5:has(.aiInspector5[data-open="true"]) .aiMain5 {
+    grid-row: auto;
+  }
+}
+@media (max-width: 710px) {
+  .studio5 :is(.aiInspector5, .aiRail5)[data-open="true"] {
+    position: fixed;
+    z-index: 5;
+    width: auto;
+    left: 12px;
+    right: 12px;
+    top: auto;
+    bottom: calc(66px + env(safe-area-inset-bottom));
+    max-height: 70dvh;
+    overflow: auto;
+    box-shadow: 0 14px 38px #25304742;
+  }
+  .studio5 .aiRail5[data-open="true"] .aiClosePanel5 {
+    display: flex;
+  }
+}
+
+.studio5 .aiQuickEdit5 {
+  display: none;
+}
+@media (max-width: 1090px) {
+  .studio5 .aiLayout5:has(.aiInspector5:not([data-open="true"])) .aiQuickEdit5 {
+    display: flex;
+    justify-self: center;
+    min-height: 42px;
+  }
+}
+
+/* Keep generic legacy header/aside styles out of the new workspace. */
+.studio5 .aiDeskHead5 {
+  background: transparent;
+  border: 0;
+}
+.studio5 :is(.aiRail5, .aiInspector5) {
+  width: auto;
+}
+.studio5 .aiDesk5 button[aria-pressed="true"]:not(:disabled) {
+  background: var(--neo-base);
+}
+.studio5 .aiViewport5 {
+  position: relative;
+}
+.studio5 .aiViewport5 > [role="img"] {
+  position: absolute;
+  inset: 9px;
+  width: auto;
+  height: auto;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.studio5 .aiViewport5 > img {
+  position: absolute;
+  inset: 9px;
+  width: calc(100% - 18px);
+  height: calc(100% - 18px);
+  max-width: none;
+  max-height: none;
+}
+.studio5 .aiViewport5 canvas {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+}
+@media (min-width: 711px) {
+  .studio5 .aiMain5 {
+    display: flex;
+    flex-direction: column;
+    max-height: max(540px, calc(100dvh - 190px));
+  }
+  .studio5 .aiResults5 {
+    min-height: 0;
+    flex: 1;
+  }
+}
+@media (min-width: 711px) and (max-width: 1090px) {
+  .studio5 .aiInspector5[data-open="true"] {
+    width: min(350px, calc(100% - 32px));
+  }
+}
+
+/* The current drawing never shares a scroll container with round history. */
+.studio5 .aiMain5 {
+  max-height: none;
+}
+.studio5 .aiResults5 {
+  flex: none;
+  max-height: none;
+  overflow: visible;
+  scrollbar-gutter: auto;
+}
+.studio5 .aiPreviewBar5 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.studio5 .aiExpand5 {
+  min-height: 36px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+.studio5 .aiExpand5 svg {
+  width: 15px;
+}
+.studio5 .aiHistoryHead5 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 1px 0 6px;
+}
+.studio5 .aiHistoryHead5 h3 {
+  font-size: 13px;
+}
+.studio5 .aiRounds5 {
+  max-height: 138px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 2px;
+}
+.studio5 .aiRounds5:focus-visible {
+  outline: 2px solid var(--neo-accent);
+}
+.studio5 .aiEnlarged5 {
+  display: grid;
+  gap: 12px;
+  margin-top: 9px;
+}
+.studio5 .aiEnlarged5 .aiZoomCanvas5 {
+  height: min(65dvh, 700px);
+  max-height: none;
+}
+.studio5 .aiEnlarged5 small {
+  text-align: center;
+}
+@media (max-width: 710px) {
+  .studio5 .aiRounds5 {
+    max-height: 154px;
+  }
+  .studio5 .aiResults5 .aiViewport5 {
+    height: clamp(175px, 24vh, 225px);
+  }
+}
+.studio5 .aiEnlarged5 .aiViewToggle5 button[aria-pressed="true"] {
+  color: var(--neo-accent);
+  background: var(--neo-base);
+  border: 1px solid #aabbd6;
+  box-shadow: var(--neo-inset-small);
+}
+@media (max-width: 710px) {
+  .studio5 .aiExpand5 {
+    min-height: 42px;
+  }
+  .studio5 .aiEnlarged5 .aiZoomCanvas5 {
+    height: min(56dvh, calc(100vw - 62px));
+  }
+}

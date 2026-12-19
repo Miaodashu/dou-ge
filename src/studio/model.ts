@@ -1,3 +1,4 @@
+import { WORK_FORMAT, packWorkLibrary, unpackWorkDocument } from "./work-contract";
 import { codes, colors, stats, full } from "../render/render";
 import type { Config } from "../algorithm/runner";
 import { adjust, retain } from "../storage/boards";
@@ -204,7 +205,7 @@ export function materials(p: Work, db: DB) {
 }
 export const fileOf = (p: Work) => ({
   ...p,
-  format: "douge/1",
+  format: WORK_FORMAT,
   palette,
   source: undefined,
   ref: undefined,
@@ -222,7 +223,7 @@ export function readWork(o: ReturnType<typeof fileOf>) {
       g.length === c.w * c.h &&
       g.every((x) => int(x, codes.length - 1, -1));
   if (
-    o?.format !== "douge/1" ||
+    o?.format !== WORK_FORMAT ||
     o.palette !== palette ||
     !int(c?.w) ||
     !int(c.h) ||
@@ -435,3 +436,16 @@ export function parseStock(csv: string, spec: string) {
   if (!Object.keys(result).length) throw Error("未找到可入库的行");
   return result;
 }
+
+// Parse the entire backup before Studio writes anything: one invalid item
+// rejects the document instead of partially importing it.
+export function readWorkDocument(value: unknown) {
+  const doc = unpackWorkDocument(value);
+  const read = (item: unknown) => readWork(item as ReturnType<typeof fileOf>);
+  return doc.kind === "library"
+    ? { kind: doc.kind, works: doc.items.map(read) }
+    : { kind: doc.kind, work: read(doc.item) };
+}
+
+export const workLibraryOf = (works: Work[]) =>
+  packWorkLibrary(works.map(fileOf));

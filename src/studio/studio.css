@@ -158,7 +158,7 @@
   padding: 13px 17px;
   gap: 14px;
 }
-.side5 button:nth-child(6) {
+.side5 button.sidePeripheral5 {
   margin-top: auto;
 }
 .side5 small {

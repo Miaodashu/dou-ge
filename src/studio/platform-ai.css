@@ -1,0 +1,78 @@
+.platformAI5 {
+  margin: 0 0 0.9rem;
+  min-width: 0;
+  padding: 0.8rem;
+  border: 1px solid #b8c5d9;
+  border-radius: 1rem;
+}
+.platformAI5 :is(p, h3, dl, ul) {
+  margin: 0.6rem 0;
+}
+.platformAI5 form,
+.platformPreview5 {
+  display: grid;
+  align-content: start;
+  gap: 0.55rem;
+}
+.platformAI5 textarea {
+  box-sizing: border-box;
+  color: inherit;
+  background: inherit;
+  border: 1px solid #9ca9bd;
+  padding: 0.7rem;
+  border-radius: 0.6rem;
+  resize: vertical;
+  width: 100%;
+}
+.platformActions5,
+.platformQuota5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem 1rem;
+  align-items: center;
+}
+.platformQuota5 > div {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+}
+.platformQuota5 dd {
+  margin: 0;
+  font-weight: 700;
+}
+.platformJobs5 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.8rem;
+}
+.platformJobs5 ul {
+  padding: 0.3rem;
+  list-style: none;
+  max-height: 14rem;
+  overflow-y: auto;
+}
+.platformJobs5 li + li {
+  margin-top: 0.35rem;
+}
+.platformJobs5 li button {
+  width: 100%;
+  display: grid;
+  text-align: start;
+  justify-content: start;
+  overflow-wrap: anywhere;
+}
+.platformJobs5 li button[aria-pressed="true"] {
+  outline: 1px solid currentColor;
+  font-weight: 600;
+}
+.platformPreview5 img {
+  display: block;
+  width: min(100%, 16rem);
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+@media (max-width: 640px) {
+  .platformJobs5 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
