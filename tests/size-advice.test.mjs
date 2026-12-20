@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
-import { transform } from "esbuild";
-const { code } = await transform(
-  readFileSync("src/algorithm/size-advice.ts", "utf8"),
-  { loader: "ts", format: "esm" },
-);
+import { build } from "esbuild";
+const {
+  outputFiles: [{ text: code }],
+} = await build({
+  entryPoints: ["src/algorithm/size-advice.ts"],
+  bundle: true,
+  write: false,
+  format: "esm",
+});
 const { sizeTrials, chartComparison, chooseSize } = await import(
   "data:text/javascript;base64," + Buffer.from(code).toString("base64")
 );
@@ -70,4 +73,53 @@ test("blank references and weak candidates never display a passing recommendatio
   );
   assert.equal(chooseSize(guesses).meetsFloor, false);
   assert.equal(chooseSize(guesses).recommended.metrics.silhouette, 0.25);
+});
+
+function lobes(w, join) {
+  return chart(w, w, (col, row) => {
+    const x = ((col + 0.5) * 48) / w,
+      y = ((row + 0.5) * 48) / w;
+    return (y >= 6 && y < 42 && (x < 18 || x >= 24)) ||
+      (join && x >= 18 && x < 24 && y >= 21 && y < 27)
+      ? 0
+      : -1;
+  });
+}
+test("single-piece recommendation rules out a visually similar chart with a lost bridge", () => {
+  const trials = scored(
+    compare(lobes(48, true)),
+    lobes(16, false),
+    lobes(24, true),
+  );
+  assert.equal(chooseSize(trials).recommended.w, 16);
+  const choices = chooseSize(trials, { singlePiece: true });
+  assert.equal(choices.recommended.w, 24);
+  assert.equal(choices.compact.w, 16);
+  assert.equal(choices.meetsFloor, true);
+});
+test("intentional two-piece designs keep their visual recommendation unless single-piece is requested", () => {
+  const trials = scored(
+    compare(lobes(48, false)),
+    lobes(16, false),
+    lobes(24, false),
+  );
+  const multipart = chooseSize(trials);
+  assert.equal(multipart.recommended.w, 16);
+  assert.equal(multipart.meetsFloor, true);
+  const single = chooseSize(trials, { singlePiece: true });
+  assert.equal(single.recommended, null);
+  assert.equal(single.meetsFloor, false);
+  assert.equal(single.compact.w, 16);
+});
+test("single-piece eligibility counts a loose bead and preserves the visual floor", () => {
+  const ref = lobes(48, true);
+  const detached = lobes(16, true);
+  detached.grid[0] = 0;
+  const lowQuality = chart(24, 24, (x, y) => (x < 4 && y < 4 ? 0 : -1));
+  const choices = chooseSize(scored(compare(ref), detached, lowQuality), {
+    singlePiece: true,
+  });
+  assert.equal(choices.recommended.w, 24);
+  assert.equal(choices.meetsFloor, false);
+  assert.equal(choices.compact.w, 16);
 });

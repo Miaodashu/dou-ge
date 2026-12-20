@@ -34,6 +34,8 @@ export function SizeAdvice({
     analysis?: Analysis;
     progress?: number;
   } | null>(null);
+  const [wantSinglePiece, setWantSinglePiece] = useState(false);
+  const singlePiece = !!cfg.mini && wantSinglePiece;
   const runner = useRef<Runner | null>(null);
   useEffect(() => {
     setJob(null);
@@ -41,7 +43,7 @@ export function SizeAdvice({
       runner.current?.dispose();
       runner.current = null;
     };
-  }, [src, cfg, mode, join]);
+  }, [src, cfg, mode, join, singlePiece]);
   function cancel() {
     const active = runner.current;
     runner.current = null;
@@ -76,7 +78,7 @@ export function SizeAdvice({
         scored.push({ ...chart, metrics: measure(chart) });
         setJob({ kind: "busy", progress: i + 1 });
       }
-      setJob({ kind: "result", analysis: chooseSize(scored) });
+      setJob({ kind: "result", analysis: chooseSize(scored, { singlePiece }) });
     } catch {
       if (runner.current === engine) setJob({ kind: "error" });
     } finally {
@@ -90,7 +92,14 @@ export function SizeAdvice({
   let options: { label: string; trial: SizedChart }[] = [];
   if (a) {
     options = [
-      { label: a.meetsFloor ? "推荐平衡" : "相对最好", trial: a.recommended },
+      ...(a.recommended
+        ? [
+            {
+              label: a.meetsFloor ? "推荐平衡" : "相对最好",
+              trial: a.recommended,
+            },
+          ]
+        : []),
       ...(a.compact === a.recommended
         ? []
         : [{ label: "更紧凑", trial: a.compact }]),
@@ -101,6 +110,16 @@ export function SizeAdvice({
   }
   return (
     <section className="sizeAdvice5" aria-label="尺寸推荐">
+      {cfg.mini && (
+        <label>
+          <input
+            type="checkbox"
+            checked={singlePiece}
+            onChange={(e) => setWantSinglePiece(e.target.checked)}
+          />{" "}
+          只推荐一体挂件尺寸
+        </label>
+      )}
       <button
         type="button"
         aria-busy={job?.kind === "busy"}
@@ -134,9 +153,11 @@ export function SizeAdvice({
       {a && (
         <>
           <p role="status">
-            {a.meetsFloor
-              ? "尺寸对比完成"
-              : "没有尺寸达到预设保留阈值，建议并排核对或调整取景。"}
+            {!a.recommended
+              ? "没有保持一体的尺寸，需手动修补或按多片制作；以下仅供比较。"
+              : a.meetsFloor
+                ? "尺寸对比完成。"
+                : "没有尺寸达到预设保留阈值，建议并排核对或调整取景。"}
             以同取景、同色数的较大图纸为参考。
           </p>
           {options.map(({ label, trial }) => {
@@ -159,8 +180,10 @@ export function SizeAdvice({
                 </small>
                 {risk && (
                   <small>
-                    {risk.parts.length} 块 · {risk.weak.length}{" "}
-                    处细连接（需试拼）
+                    {risk.parts.length} 块
+                    {singlePiece && risk.parts.length > 1 ? "（需修补）" : ""}
+                    {" · "}
+                    {risk.weak.length} 处细连接（需试拼）
                   </small>
                 )}
                 <button

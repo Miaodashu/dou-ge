@@ -658,3 +658,28 @@ test("pendant size comparison previews measured options without silently changin
   await saved(p);
   expect((await db(p)).works[0].grid).toHaveLength(256);
 });
+
+test("single-piece hanger size advice flags genuine gaps without changing the chart", async ({ page: p }) => {
+  const canvas = createCanvas(192, 192);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#222222";
+  ctx.fillRect(12, 36, 51, 120);
+  ctx.fillRect(127, 36, 51, 120);
+  await p.goto("/");
+  await click(p, "小挂件");
+  await choose(p, "选择本机图片", { name: "双片挂件.png", mimeType: "image/png", buffer: canvas.toBuffer("image/png") });
+  await p.getByRole("checkbox", { name: "连接短间隙并加固", exact: true }).uncheck();
+  const region = p.getByRole("region", { name: "尺寸推荐" });
+  const one = region.getByRole("checkbox", { name: "只推荐一体挂件尺寸" });
+  await expect(one).not.toBeChecked();
+  await click(region, "比较推荐尺寸");
+  await expect(region.getByText(/推荐平衡/)).toBeVisible();
+  await one.check();
+  await expect(region.getByText(/推荐平衡/)).toHaveCount(0);
+  await click(region, "比较推荐尺寸");
+  await expect(region.getByRole("status")).toContainText("没有保持一体的尺寸");
+  await expect(region.getByText(/2 块（需修补）/).first()).toBeVisible();
+  await expect(region.getByText(/推荐平衡/)).toHaveCount(0);
+  await expect(p.getByRole("spinbutton", { name: "宽", exact: true })).toHaveValue("24");
+  expect((await db(p)).works).toHaveLength(0);
+});

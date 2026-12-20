@@ -1,3 +1,5 @@
+import { structure } from "./structure";
+
 export type Dimensions = { w: number; h: number };
 export type Chart = Dimensions & { grid: number[] };
 export type Measure = {
@@ -100,17 +102,24 @@ export function chartComparison(hex: readonly string[]) {
     };
   };
 }
-export function chooseSize(trials: readonly SizedChart[]) {
+export function chooseSize(
+  trials: readonly SizedChart[],
+  { singlePiece = false }: { singlePiece?: boolean } = {},
+) {
   const valid = trials.filter((x) => x.metrics.beads > 0);
   if (!valid.length) return null;
-  const best = [...valid].sort(
+  const eligible = singlePiece
+    ? valid.filter(({ grid, w }) => structure(grid, w).parts.length === 1)
+    : valid;
+  const best = [...eligible].sort(
     (a, b) => b.metrics.score - a.metrics.score || a.w * a.h - b.w * b.h,
   )[0];
   // Pick the smallest option that reaches the estimated quality floor and
   // stays near the best option. If none does, expose that compromise.
-  const near = valid
+  const near = eligible
     .filter(
       ({ metrics: m }) =>
+        best &&
         m.silhouette >= 0.9 &&
         (m.details === null || m.details >= 0.78) &&
         m.score >= best.metrics.score - 0.04,
@@ -125,7 +134,7 @@ export function chooseSize(trials: readonly SizedChart[]) {
       a.w * a.h - b.w * b.h,
   )[0];
   return {
-    recommended: near[0] ?? best,
+    recommended: near[0] ?? best ?? null,
     compact,
     detail,
     meetsFloor: !!near.length,
