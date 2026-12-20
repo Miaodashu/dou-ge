@@ -615,3 +615,46 @@ test("the import entry point reopens a douge/1 file as a fresh editable work", a
   expect(work.id).not.toBe("old-id");
   expect(work.source).toBeUndefined();
 });
+
+test("browser conversion preserves the white trim and transparent cutout in a real PNG", async ({page:p})=>{
+  const canvas=createCanvas(1024,1024), ctx=canvas.getContext("2d");
+  ctx.fillStyle="#ffffff";
+  ctx.fillRect(0,0,1024,1024);
+  ctx.fillStyle="#1c1b1a";
+  ctx.fillRect(16*16,16*16,32*16,32*16);
+  ctx.fillStyle="#ffffff";
+  ctx.fillRect(21*16,21*16,22*16,22*16);
+  ctx.clearRect(27*16,27*16,10*16,10*16);
+  await p.goto("/");
+  await click(p,"图片转图");
+  await choose(p,"选择本机图片",{name:"白色挂绳环.png",mimeType:"image/png",buffer:canvas.toBuffer("image/png")});
+  await p.getByLabel("去白底",{exact:true}).check();
+  await click(p,"进入创作台");
+  await saved(p);
+  const work=(await db(p)).works[0], at=(x,y)=>work.grid[y*64+x];
+  expect(at(31,31)).toBe(-1);
+  expect(at(4,4)).toBe(-1);
+  expect(at(30,24)).toBe(Object.keys(palette).indexOf("H1"));
+  expect(at(30,18)).toBeGreaterThanOrEqual(0);
+});
+
+test("pendant size comparison previews measured options without silently changing or saving the chart",async({page:p})=>{
+  const canvas=createCanvas(192,192), ctx=canvas.getContext("2d");
+  ctx.fillStyle="#ff8260";
+  ctx.fillRect(0,0,192,192);
+  await p.goto("/");
+  await click(p,"小挂件");
+  await choose(p,"选择本机图片",{name:"纯色挂件.png",mimeType:"image/png",buffer:canvas.toBuffer("image/png")});
+  const region=p.getByRole("region",{name:"尺寸推荐"});
+  await expect(p.getByRole("spinbutton",{name:"宽",exact:true})).toHaveValue("24");
+  await region.getByRole("button",{name:"比较推荐尺寸",exact:true}).click();
+  await expect(region.getByText("推荐平衡 · 16 × 16 格",{exact:true})).toBeVisible({timeout:20000});
+  await expect(region.locator("canvas")).toHaveCount(1);
+  expect((await db(p)).works).toHaveLength(0);
+  await expect(p.getByRole("spinbutton",{name:"宽",exact:true})).toHaveValue("24");
+  await region.getByRole("button",{name:"使用 16 × 16",exact:true}).click();
+  await expect(p.getByRole("spinbutton",{name:"宽",exact:true})).toHaveValue("16");
+  await click(p,"进入创作台");
+  await saved(p);
+  expect((await db(p)).works[0].grid).toHaveLength(256);
+});

@@ -354,15 +354,22 @@ function access(expected?: number, value?: DB) {
           tx.abort();
           return;
         }
-        s.put(
-          {
-            ...value,
-            works: value.works.map((p) =>
-              p.keep ? p : { ...p, source: undefined, ref: undefined },
-            ),
-          },
-          "v1",
-        );
+        try {
+          s.put(
+            {
+              ...value,
+              works: value.works.map((p) =>
+                p.keep ? p : { ...p, source: undefined, ref: undefined },
+              ),
+            },
+            "v1",
+          );
+        } catch (e) {
+          // Preserve the original synchronous write error rather than
+          // reporting the transaction’s generic AbortError.
+          reason = e instanceof Error ? e : Error("本机存储写入失败");
+          tx.abort();
+        }
       };
     };
   });

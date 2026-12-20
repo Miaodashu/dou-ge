@@ -176,3 +176,7 @@ npm test 构建并运行 Worker 测试和基于 jsdom、原生 Canvas、模拟 I
 验证：指定独立本机 `DOUGE_PLATFORM_TEST_DB_URL` 后执行 `npm run test:platform`；它创建并删除专用 schema。浏览器联调可将 `DOUGE_PLATFORM_WEB_PORT=5193` 用于 `npm run dev:platform`，再执行 `npx playwright test --config=tests/playwright.platform-live.config.mjs`（需要安装 Chromium）。不能用于生产：下一轮还需真实用户认证、生产对象存储、模型适配与账户预算，不把本机测试入口发布到公网。
 
 更多架构边界、测试入口和待完成事项见 [平台 AI 内测文档](docs/platform-ai.md)。
+
+转图算法复核、竞品对照与复跑方法见 [算法质量记录](docs/algorithm-audit.md)。
+
+尺寸推荐、挂件细节取舍及出图可靠性验收见 [尺寸与质量说明](docs/size-quality.md)。

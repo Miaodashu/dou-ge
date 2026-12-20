@@ -178,3 +178,15 @@ test("old standalone work and library backup import without overwriting identity
   assert.notEqual(restored.id, w.id);
   assert.throws(() => m.readWorkDocument({ ...backup, works: [old, { ...old, palette: "wrong" }] }));
 });
+
+test("a synchronous IndexedDB write failure preserves its cause and rolls back", async () => {
+  const before = await m.readDB();
+  const work = m.createWork("未保存", m.config(1), [0], "自由绘制");
+  work.name = () => "not structured-cloneable";
+  await assert.rejects(m.commit(before.rev, {
+    ...before, rev: before.rev + 1, works: [...before.works, work],
+  }), { name: "DataCloneError" });
+  const after = await m.readDB();
+  assert.equal(after.rev, before.rev);
+  assert.deepEqual(after.works, before.works);
+});

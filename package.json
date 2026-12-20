@@ -3,7 +3,7 @@
   "version": "0.5.0",
   "main": "index.js",
   "scripts": {
-    "test": "npm run build && node --test tests/engine.test.mjs tests/structure.test.mjs tests/retouch.test.mjs tests/workflow.test.mjs tests/frame.test.mjs tests/quality.test.mjs tests/quality-ui.test.mjs tests/eval.test.mjs tests/boards.test.mjs tests/studio.test.mjs && python3 -m unittest discover -s tests -p 'test_*.py'",
+    "test": "npm run build && node --test tests/engine.test.mjs tests/size-advice.test.mjs tests/structure.test.mjs tests/retouch.test.mjs tests/workflow.test.mjs tests/frame.test.mjs tests/quality.test.mjs tests/quality-ui.test.mjs tests/eval.test.mjs tests/boards.test.mjs tests/studio.test.mjs && python3 -m unittest discover -s tests -p 'test_*.py'",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test:studio": "playwright test tests/pendant.spec.js tests/studio.spec.js",

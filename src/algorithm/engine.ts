@@ -264,7 +264,9 @@ function cartoon(
       r = data[p],
       g = data[p + 1],
       b = data[p + 2];
-    if (data[p + 3] < 128) mask[i] = 2;
+    // 3 = transparent but not yet connected to the exterior. An interior
+    // transparent hole must not seed removal of white foreground touching it.
+    if (data[p + 3] < 128) mask[i] = remove ? 3 : 2;
     else if (
       remove &&
       Math.min(r, g, b) >= 245 &&
@@ -272,15 +274,16 @@ function cartoon(
     )
       mask[i] = 1;
     if (
-      mask[i] === 2 ||
-      (mask[i] && (i < W || i >= N - W || i % W === 0 || i % W === W - 1))
+      remove &&
+      mask[i] &&
+      (i < W || i >= N - W || i % W === 0 || i % W === W - 1)
     ) {
       mask[i] = 2;
       queue[end++] = i;
     }
   }
   function visit(i: number) {
-    if (mask[i] === 1) {
+    if (mask[i] === 1 || mask[i] === 3) {
       mask[i] = 2;
       queue[end++] = i;
     }
@@ -292,9 +295,11 @@ function cartoon(
     visit(i - W);
     visit(i + W);
   }
+  if (remove) for (let i = 0; i < N; i++) if (mask[i] === 3) mask[i] = 2;
   if (Math.max(w, h) <= 36) sourceMini = { data, mask };
   const black = match(1, 1, 1);
   const cells = Array.from({ length: w * h }, (_, k) => {
+    let visible = false;
     let blush = 0,
       dark = 0,
       solid = 0,
@@ -310,9 +315,10 @@ function cartoon(
     for (let j = 0; j < s; j++)
       for (let i = 0; i < s; i++) {
         const idx = (Math.floor(k / w) * s + j) * W + (k % w) * s + i;
+        const p = idx * 4;
+        visible ||= data[p + 3] !== 0;
         if (mask[idx] === 2) continue;
-        const p = idx * 4,
-          R = data[p],
+        const R = data[p],
           G = data[p + 1],
           B = data[p + 2],
           l = (R + G * 2 + B) / 4;
@@ -349,7 +355,7 @@ function cartoon(
           Math.round(db / solid),
         )
       : black;
-    return { blush, base, shade, fg, white, dark, solid, weight };
+    return { blush, base, shade, fg, white, dark, solid, weight, visible };
   });
   const neighbors = (k: number) =>
     [k % w ? k - 1 : -1, k % w < w - 1 ? k + 1 : -1, k - w, k + w].map(
@@ -447,6 +453,7 @@ function cartoon(
 // Work on the unquantized grid so one group's corrections do not consume
 // another group's color budget. Never use image coordinates or saved edits.
 type Evidence = {
+  visible: boolean;
   base: number;
   shade: number;
   blush: number;
@@ -782,7 +789,16 @@ self.onmessage = ({
       previousStyle = style;
     }
     const all = recolor ? [...raw, ...recolor(max)] : raw;
-    const result = all.map((g) => limit(g, max));
+    // Do not let redraw or an inferred outline fill fully transparent
+    // source tiles; apply this before limiting so phantom ink cannot use a color.
+    const protectBlanks =
+      raw.length === 7 && evidence.some((cell) => !cell.visible);
+    const result = all.map((g) =>
+      limit(
+        protectBlanks ? g.map((id, k) => (evidence[k].visible ? id : -1)) : g,
+        max,
+      ),
+    );
     if (local && result[7]) result[7] = refineLocal(result[7], w, evidence);
     if (mini && sourceMini && result[7])
       result.push(
