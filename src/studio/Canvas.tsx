@@ -21,9 +21,17 @@ import {
   Palette,
   History,
   Settings2,
+  Sparkles,
 } from "lucide-react";
 import { colors, codes, stats } from "../render/render";
 import { structure } from "../algorithm/structure";
+import {
+  CATEGORIES,
+  candidate,
+  changed as countChanged,
+  type Category,
+} from "../algorithm/quality";
+import { retouch } from "../algorithm/retouch";
 import {
   type Work,
   imageFile,
@@ -50,6 +58,7 @@ const tools = [
 const panels = [
   ["色板", Palette],
   ["垫图", Layers],
+  ["精修", Sparkles],
   ["历史", History],
   ["显示", Settings2],
 ] as const;
@@ -89,7 +98,9 @@ export function Canvas({
     [original, O] = useState(false),
     [peek, E] = useState(false),
     [compare, B] = useState(false),
-    [marks, M] = useState(false);
+    [marks, M] = useState(false),
+    [tuneCat, setTuneCat] = useState<Category>("动漫"),
+    [cleanStrength, setCleanStrength] = useState(55);
   const [draft, D] = useState<number[]>(),
     [selection, S] = useState<ReturnType<typeof box>>(),
     [pending, F] = useState<ReturnType<typeof move>>();
@@ -656,6 +667,26 @@ export function Canvas({
                 {t}
               </button>
             ))}
+            <button
+              onClick={() => {
+                const area = {
+                  x: selection.x,
+                  y: selection.y,
+                  width: selection.r - selection.x + 1,
+                  height: selection.d - selection.y + 1,
+                };
+                const next = retouch(p.grid, w, area, {
+                  kind: "净化杂色",
+                  strength: cleanStrength,
+                });
+                const n = countChanged(p.grid, next);
+                if (!n) return notify("选区内没有需要净化的孤立杂色");
+                paint(next);
+                notify(`已净化选区 ${n} 颗孤立杂色`);
+              }}
+            >
+              净化杂色
+            </button>
             <button onClick={() => S(undefined)}>取消框选</button>
           </div>
         )}
@@ -729,6 +760,97 @@ export function Canvas({
             </b>
             {panel === "垫图" ? (
               refPanel
+            ) : panel === "精修" ? (
+              <>
+                <small>
+                  本地算法整理近色碎点或补齐细线，保护高光与轮廓，修改后可随时撤销。
+                </small>
+                <div className="flow5" role="group" aria-label="题材精修">
+                  {CATEGORIES.map((c) => (
+                    <button
+                      key={c}
+                      aria-pressed={tuneCat === c}
+                      onClick={() => setTuneCat(c)}
+                    >
+                      {c}
+                    </button>
+                  ))}
+                </div>
+                {(() => {
+                  const lockedIndices = selection
+                    ? p.grid.flatMap((_, idx) => {
+                        const x = idx % w,
+                          y = Math.floor(idx / w);
+                        const inside =
+                          x >= selection.x &&
+                          x <= selection.r &&
+                          y >= selection.y &&
+                          y <= selection.d;
+                        return inside ? [] : [idx];
+                      })
+                    : undefined;
+                  const cand = candidate(
+                    p.grid,
+                    w,
+                    h,
+                    tuneCat,
+                    p.original,
+                    lockedIndices,
+                  );
+                  const area = selection
+                    ? {
+                        x: selection.x,
+                        y: selection.y,
+                        width: selection.r - selection.x + 1,
+                        height: selection.d - selection.y + 1,
+                      }
+                    : { x: 0, y: 0, width: w, height: h };
+                  const denoised = retouch(p.grid, w, area, {
+                    kind: "净化杂色",
+                    strength: cleanStrength,
+                  });
+                  const denoiseCount = countChanged(p.grid, denoised);
+                  return (
+                    <>
+                      <button
+                        className="solid5"
+                        disabled={!cand.changed}
+                        onClick={() => {
+                          paint(cand.grid);
+                          notify(
+                            `已应用「${tuneCat}」精修（优化 ${cand.changed} 格）`,
+                          );
+                        }}
+                      >
+                        {cand.changed
+                          ? `应用「${tuneCat}」精修 · ${cand.changed} 格`
+                          : `「${tuneCat}」当前无需调整`}
+                      </button>
+                      <Range
+                        label="净化杂色强度"
+                        min={10}
+                        max={100}
+                        v={cleanStrength}
+                        on={setCleanStrength}
+                      />
+                      <button
+                        className="line5"
+                        disabled={!denoiseCount}
+                        onClick={() => {
+                          paint(denoised);
+                          notify(
+                            `已净化${selection ? "选区" : "全图"} ${denoiseCount} 颗孤立杂色`,
+                          );
+                        }}
+                      >
+                        {denoiseCount
+                          ? `净化${selection ? "选区" : "全图"}杂色 · ${denoiseCount} 格`
+                          : `${selection ? "选区" : "全图"}无孤立杂色`}
+                      </button>
+                    </>
+                  );
+                })()}
+              </>
             ) : panel === "历史" ? (
               <>
                 <small>恢复后保留当前版本，最近 12 次修改可回看。</small>

@@ -1,6 +1,11 @@
-import { WORK_FORMAT, packWorkLibrary, unpackWorkDocument } from "./work-contract";
+import {
+  WORK_FORMAT,
+  packWorkLibrary,
+  unpackWorkDocument,
+} from "./work-contract";
 import { codes, colors, stats, full } from "../render/render";
 import type { Config } from "../algorithm/runner";
+import { nearestSubstitute } from "../algorithm/color";
 import { adjust, retain } from "../storage/boards";
 import { hashGrid } from "../algorithm/quality";
 export const uid = () => crypto.randomUUID();
@@ -190,6 +195,35 @@ export const ledger = (
     ],
   };
 };
+export function stockedPaletteIds(
+  stock: Record<string, number>,
+  spec = specs[0],
+): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < codes.length; i++) {
+    if ((stock[stockKey(spec, i)] ?? 0) > 0) out.push(i);
+  }
+  return out;
+}
+export function substituteForShortage(p: Work, db: DB, id: number) {
+  const used = new Map(stats(p.grid));
+  const need = used.get(id) ?? 0;
+  if (need <= 0) return null;
+  const candidates: number[] = [];
+  for (let cand = 0; cand < codes.length; cand++) {
+    if (cand === id) continue;
+    const have = db.stock[stockKey(p.spec, cand)] ?? 0;
+    const reserved = used.get(cand) ?? 0;
+    if (have >= reserved + need) candidates.push(cand);
+  }
+  const sub = nearestSubstitute(id, candidates);
+  if (!sub || sub.deltaE00 > 18) return null;
+  return {
+    id: sub.id,
+    deltaE00: sub.deltaE00,
+    have: db.stock[stockKey(p.spec, sub.id)] ?? 0,
+  };
+}
 export function materials(p: Work, db: DB) {
   return stats(p.grid).map(([id, n]) => {
     const key = stockKey(p.spec, id),
@@ -253,6 +287,12 @@ export function readWork(o: ReturnType<typeof fileOf>) {
     f.zoom > 10
   )
     throw Error("取景参数无效");
+  const allowed =
+    Array.isArray(c.allowed) &&
+    c.allowed.length > 0 &&
+    c.allowed.every((x: number) => int(x, codes.length - 1, 0))
+      ? [...new Set(c.allowed)]
+      : undefined;
   const p = createWork(
     o.name.slice(0, 80),
     {
@@ -260,6 +300,11 @@ export function readWork(o: ReturnType<typeof fileOf>) {
       ink: c.ink,
       max: c.max,
       remove: !!c.remove,
+      bgTolerance: int(c.bgTolerance ?? -1, 100, 0) ? c.bgTolerance : undefined,
+      snap: c.snap ? true : undefined,
+      minBeads: int(c.minBeads ?? -1, 20, 0) ? c.minBeads : undefined,
+      dither: int(c.dither ?? -1, 100, 0) ? c.dither : undefined,
+      allowed,
       outline: !!c.outline,
       shadows: !!c.shadows,
       mini: !!c.mini && Math.max(c.w, c.h) <= 36,

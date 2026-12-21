@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { problem } from './core.mjs';
+import { inspectImageBytes } from '../security.mjs';
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const isLoopbackHost=/^(127\.0\.0\.1|localhost)(:\d{1,5})?$/;
 const cookie='douge_platform_dev';
@@ -20,6 +21,8 @@ export function platformServer(app,{origin}) {
   return createServer({requestTimeout:10_000,headersTimeout:8_000},async(req,res)=>{
     res.setHeader('Cache-Control','no-store');
     res.setHeader('X-Content-Type-Options','nosniff');
+    res.setHeader('X-Frame-Options','DENY');
+    res.setHeader('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'");
     const json=(status,data)=>res.writeHead(status,{'Content-Type':'application/json'}).end(JSON.stringify(data));
     try {
       if(!['127.0.0.1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) || !isLoopbackHost.test(req.headers.host??'')) return json(403,{error:'loopback_only'});
@@ -29,8 +32,9 @@ export function platformServer(app,{origin}) {
       const token=req.headers.cookie?.split(';').map(x=>x.trim()).find(x=>x.startsWith(cookie+'='))?.slice(cookie.length+1);
       const owner=await app.owner(token);
       if(req.method==='POST' && path==='/api/platform/dev/session') {
+        if(process.env.NODE_ENV==='production' && process.env.DOUGE_ALLOW_DEV_SESSION!=='1') return json(403,{error:'dev_session_disabled'});
         if(!owner) res.setHeader('Set-Cookie',cookie+'='+await app.session()+'; Path=/api/platform; HttpOnly; SameSite=Strict; Max-Age=86400');
-        return json(201,{ok:true});
+        return json(201,{});
       }
       if(!owner)return json(401,{error:'session_required'});
       if(req.method==='GET' && path==='/api/platform/quota')return json(200,await app.quota(owner));
@@ -45,7 +49,10 @@ export function platformServer(app,{origin}) {
         if(kind==='jobs') {const j=await app.get(owner,id);if(j)return json(200,j);}
         if(kind==='assets') {
           const png=await app.asset(owner,id);
-          if(png)return res.writeHead(200,{'Content-Type':'image/png','Content-Length':png.length}).end(png);
+          if(png){
+            const info=inspectImageBytes(png);
+            return res.writeHead(200,{'Content-Type':info.ok?info.mime:'image/png','Content-Length':png.length}).end(png);
+          }
         }
       }
       return json(404,{error:'not_found'});

@@ -144,7 +144,7 @@ test("old standalone work and library backup import without overwriting identity
     format: "douge/1",
     palette: m.palette,
     name: "旧版挂件",
-    cfg: { w: 2, h: 2, max: 8, ink: 65, frame: { x: .5, y: .5, zoom: 1 } },
+    cfg: { w: 2, h: 2, max: 8, ink: 65, frame: { x: 0.5, y: 0.5, zoom: 1 } },
     grid: [0, 1, -1, 1],
     original: [0, 0, -1, 1],
     mode: 7,
@@ -176,17 +176,78 @@ test("old standalone work and library backup import without overwriting identity
   const restored = m.readWorkDocument(backup).works[0];
   assert.deepEqual(restored.grid, old.grid);
   assert.notEqual(restored.id, w.id);
-  assert.throws(() => m.readWorkDocument({ ...backup, works: [old, { ...old, palette: "wrong" }] }));
+  assert.throws(() =>
+    m.readWorkDocument({
+      ...backup,
+      works: [old, { ...old, palette: "wrong" }],
+    }),
+  );
 });
 
 test("a synchronous IndexedDB write failure preserves its cause and rolls back", async () => {
   const before = await m.readDB();
   const work = m.createWork("未保存", m.config(1), [0], "自由绘制");
   work.name = () => "not structured-cloneable";
-  await assert.rejects(m.commit(before.rev, {
-    ...before, rev: before.rev + 1, works: [...before.works, work],
-  }), { name: "DataCloneError" });
+  await assert.rejects(
+    m.commit(before.rev, {
+      ...before,
+      rev: before.rev + 1,
+      works: [...before.works, work],
+    }),
+    { name: "DataCloneError" },
+  );
   const after = await m.readDB();
   assert.equal(after.rev, before.rev);
   assert.deepEqual(after.works, before.works);
+});
+
+test("stockedPaletteIds, perceptual shortage substitute, and extended config persistence", () => {
+  const spec = m.specs[0];
+  // G1 (#ffe4d3) and G18 (#ffe3d5) are very close skin tones; F5 (#e10328) is vivid red
+  const db = m.ledger(m.empty(), "盘点", {
+    [spec + "/G1"]: 5,
+    [spec + "/G18"]: 100,
+    [spec + "/F5"]: 200,
+  });
+  const stocked = m.stockedPaletteIds(db.stock, spec);
+  assert.equal(stocked.length, 3);
+
+  // Palette order is A..E, F, G, H, M -> F5 is stocked[0], G1 is stocked[1], G18 is stocked[2]
+  const [f5Idx, g1Idx, g18Idx] = stocked;
+  // Work needs 20 of G1 (only 5 in stock -> shortage of 15)
+  const work = m.createWork(
+    "肤色测试",
+    {
+      ...m.config(5, 4),
+      bgTolerance: 30,
+      snap: true,
+      minBeads: 3,
+      dither: 40,
+      allowed: stocked,
+    },
+    Array(20).fill(g1Idx),
+    "图片转图",
+  );
+  const sub = m.substituteForShortage(work, db, g1Idx);
+  assert.ok(sub);
+  assert.equal(sub.id, g18Idx);
+  assert.ok(sub.deltaE00 < 3);
+
+  // Vivid red F5 with insufficient stock has no close perceptual substitute in {G1, G18}
+  const redWork = m.createWork(
+    "红色测试",
+    m.config(5, 4),
+    Array(250).fill(f5Idx),
+    "图片转图",
+  );
+  assert.equal(m.substituteForShortage(redWork, db, f5Idx), null);
+
+  // Round-trip extended Config fields through fileOf -> readWork
+  const exported = JSON.parse(JSON.stringify(m.fileOf(work)));
+  const imported = m.readWork(exported);
+  assert.equal(imported.cfg.bgTolerance, 30);
+  assert.equal(imported.cfg.snap, true);
+  assert.equal(imported.cfg.minBeads, 3);
+  assert.equal(imported.cfg.dither, 40);
+  assert.deepEqual(imported.cfg.allowed, stocked);
 });

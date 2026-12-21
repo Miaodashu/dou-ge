@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Quality } from "../ui/Quality";
+import { Quality } from "./Quality";
 import { Runner } from "../algorithm/runner";
 import { digest, imageFile } from "./model";
 import { pickFile } from "./common";
@@ -477,9 +477,6 @@ export function Lab({ db, write, open, notify }: Shared) {
             ))}
           </div>
           <div className="flow5">
-            <a className="solid5" href="/?lab=1&quality=1">
-              进入盲选与配对手修 ↗
-            </a>
             <button
               disabled={!trial.length}
               onClick={() =>

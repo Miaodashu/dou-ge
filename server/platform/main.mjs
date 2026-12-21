@@ -23,7 +23,21 @@ const shut=()=>{closed=true;api?.close();};
 process.once('SIGINT',shut); process.once('SIGTERM',shut);
 try {
   await install(pool);
-  const app=platform(pool,{directory:resolve(process.env.DOUGE_PLATFORM_PRIVATE_DIR??'data/platform-private')});
+  const providerConfig =
+    process.env.DOUGE_PLATFORM_PROVIDER && process.env.DOUGE_PLATFORM_API_KEY
+      ? {
+          service: process.env.DOUGE_PLATFORM_PROVIDER,
+          apiKey: process.env.DOUGE_PLATFORM_API_KEY,
+          model: process.env.DOUGE_PLATFORM_MODEL,
+          price: process.env.DOUGE_PLATFORM_PRICE
+            ? Number(process.env.DOUGE_PLATFORM_PRICE)
+            : undefined,
+        }
+      : null;
+  const app=platform(pool,{
+    directory:resolve(process.env.DOUGE_PLATFORM_PRIVATE_DIR??'data/platform-private'),
+    providerConfig,
+  });
   if(mode==='api') {
     api=platformServer(app,{origin:process.env.DOUGE_PLATFORM_ORIGIN??'http://127.0.0.1:5173'});
     await new Promise((ok,bad)=>{

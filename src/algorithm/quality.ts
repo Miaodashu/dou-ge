@@ -1,4 +1,4 @@
-import { colors } from "../render/render";
+import { paletteGap, paletteRgb } from "./color";
 // P0 S2: category-aware candidates derived from the existing three designs.
 // Pure and local. No detection, no new palette entries, no occupancy changes.
 export const CATEGORIES = ["人像", "宠物", "动漫"] as const;
@@ -9,18 +9,12 @@ export type Candidate = {
   changed: number;
 };
 
-const rgb = colors.map((hex) =>
-  [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)),
-);
+const rgb = paletteRgb;
 const lum = rgb.map((c) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]);
 const chroma = rgb.map((c) => Math.max(...c) - Math.min(...c));
 
 function gap(a: number, b: number) {
-  const [r, g, z] = rgb[a],
-    [R, G, Z] = rgb[b];
-  return Math.sqrt(
-    0.3 * (r - R) ** 2 + 0.59 * (g - G) ** 2 + 0.11 * (z - Z) ** 2,
-  );
+  return paletteGap[a][b];
 }
 // Strokes, highlights and saturated accents are evidence, never noise.
 const anchor = (id: number) => lum[id] < 70 || lum[id] > 246 || chroma[id] > 90;

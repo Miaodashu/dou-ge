@@ -43,12 +43,6 @@ import { Canvas } from "./Canvas";
 import { Output, Follow, Prepare, Store } from "./Make";
 import { AI, canConfigureAI } from "./AI";
 import { AIStudio } from "./AIStudio";
-import { EngineStudio } from "./EngineStudio";
-
-const useEngineStudio =
-  import.meta.env.VITE_DOUGE_AI_CORE === "1" &&
-  import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1" &&
-  ["127.0.0.1", "localhost"].includes(window.location.hostname);
 import { Lab } from "./Lab";
 import orbitExample from "../assets/workbench-orbit.png?inline";
 import "./studio.css";
@@ -400,11 +394,7 @@ export function Studio() {
           </nav>
           <div className="stage5" key={page}>
             {page === "AI 创作" ? (
-              useEngineStudio ? (
-                <EngineStudio onCreate={create} />
-              ) : (
-                <AIStudio onCreate={create} />
-              )
+              <AIStudio onCreate={create} />
             ) : page === "豆仓" ? (
               <Store {...shared} />
             ) : page === "数据实验室" ? (
@@ -585,20 +575,18 @@ export function Studio() {
                         </>
                       ) : (
                         <p>
-                          {useEngineStudio
-                            ? "当前为本机工程会话，使用离线测试图，不配置密钥或外部模型。"
-                            : "此处为静态预览，不接受 API Key，也不会外发提示词或参考图。要连接图像服务，请在本机运行完整项目。"}
+                          此处为静态预览，不接受 API
+                          Key，也不会外发提示词或参考图。要连接图像服务，请在本机运行完整项目。
                         </p>
                       )}
                     </div>
                     <div className="panel5">
                       <h2>本机数据与隐私</h2>
                       <p>
-                        清除当前站点的浏览器数据会删除创作台的作品、豆仓及浏览器中的实验记录，但不会删除旧算法实验室写入本机
-                        SQLite 的原图、记录或备份。
+                        清除当前站点的浏览器数据会删除创作台的作品、豆仓及浏览器中的实验记录。
                       </p>
                       <p>
-                        创作台作品备份只包含图纸、历史与进度，不包含图片、库存、实验记录或密钥；可通过导入作品另存。旧算法实验室的完整备份可能包含原图，请勿公开分享。
+                        创作台作品备份只包含图纸、历史与进度，不包含图片、库存、实验记录或密钥；可通过导入作品另存。
                       </p>
                       <div className="flow5">
                         <button
@@ -775,6 +763,7 @@ export function Studio() {
       {draft && (
         <NewWork
           draft={draft}
+          db={db}
           close={() => A(undefined)}
           create={(v) => create(draft.fromAI ? { ...v, origin: "AI 创作" } : v)}
         />

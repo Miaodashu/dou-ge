@@ -6,6 +6,7 @@ export type AIRun = {
   created: number;
   demo: boolean;
   images: string[];
+  parentKey?: string;
   target?: "pendant" | "pattern";
   size?: number;
   colors?: number;
@@ -22,6 +23,8 @@ export type AISnapshot = {
   size?: number;
   colors?: number;
   zoom?: number;
+  snap?: boolean;
+  memory?: string[];
   runs: AIRun[];
 };
 
@@ -83,11 +86,18 @@ function clean(p: AISnapshot): AISnapshot {
       created: run.created,
       demo: run.demo,
       images,
+      parentKey: validId(run.parentKey) ? run.parentKey : undefined,
       target: run.target,
       size: run.size,
       colors: run.colors,
     };
   });
+  const memory = Array.isArray(p.memory)
+    ? p.memory
+        .filter((m): m is string => validText(m, 120) && m.trim().length > 0)
+        .map((m) => m.trim())
+        .slice(0, 8)
+    : undefined;
   return {
     id: p.id,
     title: p.title,
@@ -102,6 +112,8 @@ function clean(p: AISnapshot): AISnapshot {
       typeof p.zoom === "number" && Number.isFinite(p.zoom)
         ? Math.min(2, Math.max(1, p.zoom))
         : 1,
+    snap: typeof p.snap === "boolean" ? p.snap : undefined,
+    memory: memory && memory.length ? memory : undefined,
     runs,
   };
 }

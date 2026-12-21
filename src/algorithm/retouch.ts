@@ -1,4 +1,4 @@
-import { colors } from "../render/render";
+import { paletteGap } from "./color";
 export type Box = { x: number; y: number; width: number; height: number };
 export function selection(a: number, b: number, w: number): Box {
   const x = a % w,
@@ -17,18 +17,8 @@ export type Adjustment =
   | { kind: "局部换色"; from: number; to: number }
   | { kind: "借用方案"; source: number[] }
   | { kind: "五官微移"; dx: number; dy: number };
-const rgb = colors.map((c) =>
-  c
-    .slice(1)
-    .match(/../g)!
-    .map((x) => parseInt(x, 16)),
-);
 function distance(a: number, b: number) {
-  const [r, g, z] = rgb[a],
-    [R, G, Z] = rgb[b];
-  return Math.sqrt(
-    0.3 * (r - R) ** 2 + 0.59 * (g - G) ** 2 + 0.11 * (z - Z) ** 2,
-  );
+  return paletteGap[a][b];
 }
 // Read exclusively from the pre-adjustment grid, even when moving a feature.
 export function retouch(

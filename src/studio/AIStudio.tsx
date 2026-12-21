@@ -21,6 +21,7 @@ import { structure } from "../algorithm/structure";
 import { stats } from "../render/render";
 import { AI, callAI, canConfigureAI, currentAIService } from "./AI";
 import { demoCandidates } from "./ai-demo";
+import { compileBeadPrompt } from "./ai-prompt";
 import { AIBusyArt, AIStatusSpark } from "./AIMotion";
 import {
   readAIProjects,
@@ -30,7 +31,7 @@ import {
   type AIRun,
 } from "./ai-projects";
 import { NumberBox, pickFile, Popup, Preview } from "./common";
-import { config, createWork, imageFile, uid, type Work } from "./model";
+import { config, createWork, imageFile, layer, uid, type Work } from "./model";
 import "./ai-studio.css";
 import "./ai-split.css";
 
@@ -114,6 +115,8 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   const [failure, setFailure] = useState("");
   const [referenceImage, setReferenceImage] = useState("");
   const [referenceName, setReferenceName] = useState("");
+  const [remixFrom, setRemixFrom] = useState<string>();
+  const [memoryInput, setMemoryInput] = useState("");
   const attachVersion = useRef(0);
   const [preview, setPreview] = useState<{
     key: string;
@@ -128,11 +131,18 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   const size = project.size ?? defaults.size;
   const maxColors = project.colors ?? defaults.colors;
   const zoom = project.zoom ?? 1;
+  const snap = project.snap ?? false;
   const rings = project.target === "pendant";
   const cfg = useMemo(() => {
     const c = config(size);
-    return { ...c, max: maxColors, mini: rings, frame: { ...c.frame, zoom } };
-  }, [size, maxColors, rings, zoom]);
+    return {
+      ...c,
+      max: maxColors,
+      mini: rings,
+      snap,
+      frame: { ...c.frame, zoom },
+    };
+  }, [size, maxColors, rings, zoom, snap]);
 
   function update(p: AISnapshot) {
     current.current = p;
@@ -147,6 +157,8 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
     setRevealing(undefined);
     setReferenceImage("");
     setReferenceName("");
+    setRemixFrom(undefined);
+    setMemoryInput("");
     setMessage("");
     setFailure("");
     setPanel(undefined);
@@ -201,6 +213,7 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
     if (
       !p.prompt.trim() &&
       !p.runs.length &&
+      !p.memory?.length &&
       p.title === "未命名会话" &&
       !projects.some((item) => item.id === p.id)
     )
@@ -228,7 +241,17 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   const unread = latest && project.seenRun !== latest.run.id;
   const src = selected?.src;
   const key = selected
-    ? selected.key + "-" + size + "-" + maxColors + "-" + zoom + "-" + rings
+    ? selected.key +
+      "-" +
+      size +
+      "-" +
+      maxColors +
+      "-" +
+      zoom +
+      "-" +
+      rings +
+      "-" +
+      snap
     : "";
   const valid = preview?.key === key ? preview : undefined;
   const beadStats = useMemo(() => (valid ? stats(valid.grid) : []), [valid]);
@@ -306,9 +329,9 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   }
   async function generate() {
     if (running || task.current || !project.prompt.trim() || !ready) return;
-    if (project.runs.length >= 6) {
+    if (project.runs.length >= 24) {
       setFailure(
-        "这个会话已保留六轮候选。为保留现有图片，请新建会话继续生成。",
+        "这个会话已保留二十四轮候选。为保证存储流畅，请新建会话继续生成。",
       );
       return;
     }
@@ -316,8 +339,8 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
       setFailure("请先连接服务，或切换到本机演示。");
       return;
     }
-    if (!demo && referenceImage && service.model.startsWith("dall-e-3")) {
-      setFailure("当前模型不支持参考图，请移除参考图或更换模型。");
+    if (!demo && referenceImage && !service.capabilities.referenceImage) {
+      setFailure("当前模型不支持参考图，请移除参考图或更换支持改绘的模型。");
       return;
     }
     const prompt = project.prompt.trim();
@@ -338,9 +361,18 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
     const ctrl = new AbortController();
     task.current = ctrl;
     try {
-      const guidance = rings
-        ? "拼豆小挂件参考图。单主体，构图紧凑，清晰外轮廓，大色块，减少细线和孤立装饰。不要文字、水印、网格或模拟豆粒。"
-        : "拼豆图纸参考图。主体清晰，色块明确，构图完整。不要文字、水印、网格或模拟豆粒。";
+      const useTransparent =
+        rings && !demo && service.capabilities.transparentBg;
+      const compiledPrompt = compileBeadPrompt({
+        prompt,
+        target: project.target,
+        size,
+        colors: maxColors,
+        memory: project.memory,
+        hasReference: !!referenceImage,
+        isRemix: !!remixFrom && !!referenceImage,
+        transparentBg: useTransparent,
+      });
       const images = demo
         ? demoCandidates()
         : [
@@ -349,8 +381,9 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                 await callAI(
                   "generate",
                   {
-                    prompt: prompt.slice(0, 1300) + "\n" + guidance,
+                    prompt: compiledPrompt,
                     image: referenceImage || undefined,
+                    transparent: useTransparent,
                     confirm: true,
                   },
                   ctrl.signal,
@@ -365,6 +398,7 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
         demo,
         prompt,
         images,
+        parentKey: remixFrom && referenceImage ? remixFrom : undefined,
         target: project.target,
         size,
         colors: maxColors,
@@ -404,12 +438,39 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
         if (id !== attachVersion.current) return;
         setReferenceImage(data);
         setReferenceName(f.name);
+        setRemixFrom(undefined);
         setFailure("");
       },
       (s) => {
         if (id === attachVersion.current) setFailure(s);
       },
     );
+  }
+  function remixSelected() {
+    if (!selected) return;
+    if (!demo && !service.capabilities.referenceImage) {
+      setFailure("当前连接的模型不支持参考图改绘，请切换模型或开启演示。");
+      return;
+    }
+    attachVersion.current++;
+    setReferenceImage(selected.src);
+    setReferenceName("当前选中候选稿");
+    setRemixFrom(selected.key);
+    setFailure("");
+    if (matchMedia("(max-width: 710px)").matches) setMobileView("chat");
+  }
+  function addMemory() {
+    const item = memoryInput.trim().slice(0, 120);
+    if (!item) return;
+    const prev = current.current.memory ?? [];
+    if (!prev.includes(item) && prev.length < 8) {
+      change({ memory: [...prev, item] });
+    }
+    setMemoryInput("");
+  }
+  function removeMemory(targetItem: string) {
+    const prev = current.current.memory ?? [];
+    change({ memory: prev.filter((x) => x !== targetItem) });
   }
   function enterEditor() {
     if (!valid || !valid.grid.some((n) => n >= 0)) return;
@@ -422,6 +483,10 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
     work.mode = rings ? 9 : 7;
     work.join = rings;
     work.ms = valid.ms;
+    if (src) {
+      work.ref = src;
+      work.layer = { ...layer(), visible: false };
+    }
     onCreate(work);
   }
   function closeSettings() {
@@ -746,18 +811,70 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                     attachVersion.current++;
                     setReferenceImage("");
                     setReferenceName("");
+                    setRemixFrom(undefined);
                   }}
                 >
                   <X />
                 </button>
               </span>
             )}
+            <details className="aiMemory5">
+              <summary>
+                会话固定要求
+                {project.memory?.length ? `（${project.memory.length}）` : ""}
+              </summary>
+              <div className="aiMemoryRow5">
+                <input
+                  aria-label="会话固定要求"
+                  disabled={running || !ready}
+                  maxLength={120}
+                  placeholder="例如：保留蓝色围巾、不要阴影"
+                  value={memoryInput}
+                  onChange={(e) => setMemoryInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addMemory();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="line5"
+                  disabled={running || !ready || !memoryInput.trim()}
+                  onClick={addMemory}
+                >
+                  固定
+                </button>
+              </div>
+              {project.memory && project.memory.length > 0 && (
+                <div className="flow5">
+                  {project.memory.map((m) => (
+                    <span key={m} className="aiRef5">
+                      <span>{m}</span>
+                      <button
+                        type="button"
+                        disabled={running}
+                        aria-label={`移除固定要求 ${m}`}
+                        onClick={() => removeMemory(m)}
+                      >
+                        <X />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </details>
             <div className="aiComposerFoot5">
               {canConfigureAI && (
                 <button
                   type="button"
                   className="line5"
-                  disabled={running || !ready}
+                  disabled={
+                    running ||
+                    !ready ||
+                    (!demo && !service.capabilities.referenceImage)
+                  }
                   onClick={pickReference}
                 >
                   <ImagePlus /> 添加参考图
@@ -860,14 +977,29 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                     AI 原图
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className="line5 aiExpand5"
-                  ref={expandButton}
-                  onClick={() => setExpanded(true)}
-                >
-                  <Maximize2 /> 放大预览
-                </button>
+                <div className="flow5">
+                  {canConfigureAI && (
+                    <button
+                      type="button"
+                      className="line5 aiExpand5"
+                      disabled={
+                        running ||
+                        (!demo && !service.capabilities.referenceImage)
+                      }
+                      onClick={remixSelected}
+                    >
+                      以此稿继续改绘
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="line5 aiExpand5"
+                    ref={expandButton}
+                    onClick={() => setExpanded(true)}
+                  >
+                    <Maximize2 /> 放大预览
+                  </button>
+                </div>
               </div>
               <div
                 className="aiViewport5"
@@ -943,6 +1075,14 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                 靠近
               </button>
             </div>
+            <label>
+              <input
+                type="checkbox"
+                checked={snap}
+                onChange={(e) => change({ snap: e.target.checked })}
+              />{" "}
+              像素网格对齐
+            </label>
             <div className="aiFacts5">
               <b>
                 <Shapes size={16} /> 制作概览

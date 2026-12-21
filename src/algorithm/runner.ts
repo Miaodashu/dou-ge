@@ -1,10 +1,16 @@
 import { drawFrame, type Frame } from "../render/render";
+import { detectPixelGrid, type GridEstimate } from "./grid-snap";
 export type Config = {
   w: number;
   h: number;
   max: number;
   ink: number;
   remove: boolean;
+  bgTolerance?: number;
+  snap?: boolean;
+  allowed?: number[];
+  minBeads?: number;
+  dither?: number;
   outline?: boolean;
   shadows?: boolean;
   local?: boolean;
@@ -39,6 +45,24 @@ export async function reference(
   c.height = Math.round(h * scale);
   drawFrame(c, im, frame);
   return c.toDataURL("image/png");
+}
+export async function inspectPixelGrid(
+  src: string,
+  frame: Frame,
+  aspect = 1,
+  decoded?: HTMLImageElement,
+): Promise<GridEstimate> {
+  const im = decoded ?? (await load(src));
+  const c = document.createElement("canvas");
+  const base = Math.min(
+    512,
+    Math.max(64, Math.max(im.naturalWidth || 256, im.naturalHeight || 256)),
+  );
+  c.width = aspect >= 1 ? base : Math.max(32, Math.round(base * aspect));
+  c.height = aspect >= 1 ? Math.max(32, Math.round(base / aspect)) : base;
+  drawFrame(c, im, frame);
+  const rgba = c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data;
+  return detectPixelGrid(rgba, c.width, c.height);
 }
 export class Runner {
   private worker?: Worker;
@@ -105,20 +129,51 @@ export class Runner {
 
   private async convert(
     src: string,
-    { w, h, max, ink, remove, frame, outline, shadows, local, mini }: Config,
-    job: object,
-  ) {
-    const key = JSON.stringify([src, w, h, remove, frame, !!mini]);
-    const start = performance.now();
-    const reuse = !!this.worker && this.last === key;
-    const img = reuse ? null : await load(src);
-    if (this.disposed || this.job !== job) throw Error("cancelled");
-    const data: any = {
+    {
       w,
       h,
       max,
       ink,
       remove,
+      bgTolerance,
+      snap,
+      allowed,
+      minBeads,
+      dither,
+      frame,
+      outline,
+      shadows,
+      local,
+      mini,
+    }: Config,
+    job: object,
+  ) {
+    const key = JSON.stringify([
+      src,
+      w,
+      h,
+      remove,
+      bgTolerance ?? 0,
+      !!snap,
+      allowed ?? null,
+      frame,
+      !!mini,
+    ]);
+    const start = performance.now();
+    const reuse = !!this.worker && this.last === key;
+    const img = reuse ? null : await load(src);
+    if (this.disposed || this.job !== job) throw Error("cancelled");
+    const data: Record<string, unknown> = {
+      w,
+      h,
+      max,
+      ink,
+      remove,
+      bgTolerance,
+      snap,
+      allowed,
+      minBeads,
+      dither,
       reuse,
       outline,
       shadows,

@@ -2,10 +2,50 @@ import { useState, useEffect, useRef } from "react";
 import { Popup, pickFile } from "./common";
 import { imageFile } from "./model";
 import { scene } from "./art";
-let session = { service: "OpenAI", model: "gpt-image-1", token: "" };
+
+export type ProviderModelOption = {
+  id: string;
+  label: string;
+  referenceImage: boolean;
+  transparentBg: boolean;
+};
+
+export type ProviderOption = {
+  id: string;
+  label: string;
+  defaultModel: string;
+  allowCustomModel: boolean;
+  models: ProviderModelOption[];
+};
+
+export type AICapabilities = {
+  referenceImage: boolean;
+  transparentBg: boolean;
+};
+
+const defaultCapabilities = (model: string): AICapabilities => {
+  const lower = model.toLowerCase();
+  return {
+    referenceImage:
+      !lower.startsWith("dall-e-3") &&
+      !lower.startsWith("imagen-") &&
+      !lower.startsWith("wanx") &&
+      !lower.includes("t2i") &&
+      !lower.includes("schnell"),
+    transparentBg: lower.startsWith("gpt-image-"),
+  };
+};
+
+let session = {
+  service: "OpenAI",
+  label: "OpenAI",
+  model: "gpt-image-1",
+  token: "",
+  capabilities: defaultCapabilities("gpt-image-1"),
+};
+
 export const canConfigureAI =
   import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1" &&
-  import.meta.env.VITE_DOUGE_AI_CORE !== "1" &&
   ["127.0.0.1", "localhost"].includes(window.location.hostname);
 
 export async function callAI(
@@ -30,11 +70,51 @@ export async function callAI(
   if (!res.ok) throw Error(doc.error || "连接失败");
   return doc;
 }
+
 export const currentAIService = () => ({
   connected: !!session.token,
-  name: session.service,
+  service: session.service,
+  name: session.label || session.service,
   model: session.model,
+  capabilities: session.capabilities,
 });
+
+function normalizeProviders(doc: {
+  services?: unknown;
+  providers?: unknown;
+}): ProviderOption[] {
+  if (Array.isArray(doc.providers) && doc.providers.length > 0) {
+    return doc.providers.filter(
+      (p): p is ProviderOption =>
+        !!p && typeof p.id === "string" && typeof p.label === "string",
+    );
+  }
+  if (Array.isArray(doc.services)) {
+    return doc.services
+      .filter((s): s is string => typeof s === "string" && s.length > 0)
+      .map((s) => ({
+        id: s,
+        label: s,
+        defaultModel: "gpt-image-1",
+        allowCustomModel: true,
+        models: [
+          {
+            id: "gpt-image-1",
+            label: "GPT Image 1（支持参考图 · 原生透明底）",
+            referenceImage: true,
+            transparentBg: true,
+          },
+          {
+            id: "dall-e-3",
+            label: "DALL·E 3（纯文生图）",
+            referenceImage: false,
+            transparentBg: false,
+          },
+        ],
+      }));
+  }
+  return [];
+}
 
 export function AI({
   close,
@@ -50,7 +130,7 @@ export function AI({
   settingsOnly?: boolean;
 }) {
   const [config, C] = useState(settings),
-    [services, S] = useState<string[]>([]),
+    [providers, P] = useState<ProviderOption[]>([]),
     [service, V] = useState(session.service),
     [model, M] = useState(session.model),
     [reveal, R] = useState(false),
@@ -63,28 +143,48 @@ export function AI({
     [demo, A] = useState(!session.token);
   const key = useRef<HTMLInputElement>(null),
     task = useRef<AbortController>(undefined);
+
+  const activeProvider =
+    providers.find((p) => p.id === service) ?? providers[0];
+  const selectedPreset = activeProvider?.models.find((m) => m.id === model);
+  const currentCaps: AICapabilities = selectedPreset
+    ? {
+        referenceImage: selectedPreset.referenceImage,
+        transparentBg: selectedPreset.transparentBg,
+      }
+    : defaultCapabilities(model);
+
   function stop() {
     task.current?.abort();
     task.current = undefined;
     B(false);
   }
+
   useEffect(() => {
     if (!canConfigureAI) return;
     const ac = new AbortController();
     callAI("options", {}, ac.signal)
-      .then((v) => S(v.services))
+      .then((v) => {
+        const list = normalizeProviders(v);
+        P(list);
+        if (list.length && !list.some((p) => p.id === service)) {
+          V(list[0].id);
+          M(list[0].defaultModel);
+        }
+      })
       .catch(() => {});
     return () => {
       ac.abort();
       task.current?.abort();
     };
   }, []);
+
   async function run(action: string) {
     if (
       action === "generate" &&
       !confirm(
         "将向 " +
-          session.service +
+          (session.label || session.service) +
           " 发送下方提示词" +
           (edit ? "和所选图片" : "") +
           "，可能产生费用。确认调用？",
@@ -110,7 +210,20 @@ export function AI({
       );
       if (ctrl.signal.aborted) return;
       if (action === "test") {
-        session = { service, model, token: v.token };
+        const caps: AICapabilities =
+          v.capabilities && typeof v.capabilities.referenceImage === "boolean"
+            ? {
+                referenceImage: !!v.capabilities.referenceImage,
+                transparentBg: !!v.capabilities.transparentBg,
+              }
+            : currentCaps;
+        session = {
+          service,
+          label: activeProvider?.label ?? service,
+          model,
+          token: v.token,
+          capabilities: caps,
+        };
         E(false);
         G("");
         A(false);
@@ -127,7 +240,7 @@ export function AI({
         const im = new Image();
         if (
           typeof v.image !== "string" ||
-          !v.image.startsWith("data:image/png;base64,")
+          !/^data:image\/(?:png|jpeg|webp);base64,/.test(v.image)
         )
           throw Error("服务未返回图片");
         im.src = v.image;
@@ -140,13 +253,14 @@ export function AI({
       if (ctrl === task.current) stop();
     }
   }
+
   return (
     <Popup title={config ? "AI 服务设置" : "AI 创作"} close={close}>
       <div className="stack5">
         <div className="row5">
           <b>
             {session.token
-              ? session.service + " · " + session.model
+              ? (session.label || session.service) + " · " + session.model
               : "尚未连接服务"}
           </b>
           {!settingsOnly && (
@@ -162,27 +276,54 @@ export function AI({
         {config ? (
           <>
             <p>
-              仅在本机服务会话中使用密钥。测试连接只查询模型，刷新页面需重新连接。
+              仅在本机服务会话中使用密钥。测试连接只验证厂商与模型权限，刷新页面需重新连接。
             </p>
-            {services.length ? (
+            {providers.length ? (
               <>
                 <select
                   disabled={busy}
                   aria-label="服务商"
                   value={service}
-                  onChange={(e) => V(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    V(nextId);
+                    const found = providers.find((p) => p.id === nextId);
+                    if (found) M(found.defaultModel);
+                  }}
                 >
-                  {services.map((s) => (
-                    <option key={s}>{s}</option>
+                  {providers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
                   ))}
                 </select>
+                {activeProvider && activeProvider.models.length > 0 && (
+                  <div className="flow5" role="group" aria-label="预设模型">
+                    {activeProvider.models.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={busy}
+                        aria-pressed={model === m.id}
+                        onClick={() => M(m.id)}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <input
-                  disabled={busy}
+                  disabled={busy || activeProvider?.allowCustomModel === false}
                   aria-label="模型"
                   value={model}
                   onChange={(e) => M(e.target.value)}
-                  placeholder="图像模型 ID"
+                  placeholder="图像模型 ID（如 gpt-image-1 或火山 ep- 接入点）"
                 />
+                <small>
+                  当前能力：
+                  {currentCaps.referenceImage ? "支持参考图改绘" : "仅文字生图"}
+                  {currentCaps.transparentBg ? " · 支持原生透明底" : ""}
+                </small>
                 <input
                   ref={key}
                   disabled={busy}
@@ -223,7 +364,7 @@ export function AI({
               </button>
               <button
                 disabled={
-                  busy || (!demo && session.model.startsWith("dall-e-3"))
+                  busy || (!demo && !session.capabilities.referenceImage)
                 }
                 aria-pressed={edit}
                 onClick={() => E(true)}
@@ -260,7 +401,7 @@ export function AI({
                 checked={demo}
                 onChange={(e) => {
                   A(e.target.checked);
-                  if (!e.target.checked && session.model.startsWith("dall-e-3"))
+                  if (!e.target.checked && !session.capabilities.referenceImage)
                     E(false);
                   G("");
                 }}

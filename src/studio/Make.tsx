@@ -25,9 +25,11 @@ import {
   ledger,
   download,
   parseStock,
+  revise,
   specs,
   stockKey,
   materials,
+  substituteForShortage,
   beadCount,
   exportWork,
   type Work,
@@ -423,6 +425,43 @@ export function Prepare({ db, p, update, write, notify }: Desk) {
             </button>
           ))}
       </div>
+      {!spent &&
+        (() => {
+          const subs = rows
+            .filter((r) => (r.missing ?? 0) > 0)
+            .flatMap((r) => {
+              const sub = substituteForShortage(p, db, r.id);
+              return sub ? [{ from: r.id, missing: r.missing!, sub }] : [];
+            });
+          return subs.length ? (
+            <div className="panel5">
+              <h3>豆仓有货平替建议</h3>
+              {subs.map(({ from, missing, sub }) => (
+                <div key={from} className="row5">
+                  <span>
+                    <Chip id={from} /> 缺 {missing} 颗 → 可换有货{" "}
+                    <Chip id={sub.id} />
+                    （色差 ΔE00 {sub.deltaE00.toFixed(1)}
+                    ，库存 {sub.have}）
+                  </span>
+                  <button
+                    className="line5"
+                    onClick={() =>
+                      update(
+                        revise(
+                          p,
+                          p.grid.map((x) => (x === from ? sub.id : x)),
+                        ),
+                      )
+                    }
+                  >
+                    替换 {codes[from]} → {codes[sub.id]}
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null;
+        })()}
       {use && (
         <Popup title="确认本批实际消耗" close={() => U(undefined)}>
           <p>可修改实际用量或将未使用色设为 0。库存不足时请先去豆仓补录。</p>

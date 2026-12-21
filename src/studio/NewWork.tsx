@@ -1,5 +1,11 @@
 import { useEffect, useState, useRef } from "react";
-import { Runner, reference, load, type Config } from "../algorithm/runner";
+import {
+  Runner,
+  reference,
+  inspectPixelGrid,
+  load,
+  type Config,
+} from "../algorithm/runner";
 import { connectShort, focusFrame } from "../algorithm/pendant";
 import { structure } from "../algorithm/structure";
 import { pendantPrint } from "../algorithm/pendant-print";
@@ -12,6 +18,9 @@ import {
   imageFile,
   layer,
   revise,
+  specs,
+  stockedPaletteIds,
+  type DB,
   type Work,
 } from "./model";
 import { Popup, NumberBox, Preview, Range, pickFile } from "./common";
@@ -25,10 +34,12 @@ export type Draft = {
 };
 export function NewWork({
   draft,
+  db,
   close,
   create,
 }: {
   draft: Draft;
+  db?: DB;
   close: () => void;
   create: (p: Work) => void;
 }) {
@@ -328,6 +339,88 @@ export function NewWork({
                 />{" "}
                 去白底
               </label>
+              {(() => {
+                const stocked = db
+                  ? stockedPaletteIds(db.stock, old?.spec ?? specs[0])
+                  : [];
+                return stocked.length >= 2 ? (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={!!cfg.allowed?.length}
+                      onChange={(e) =>
+                        set({ allowed: e.target.checked ? stocked : undefined })
+                      }
+                    />{" "}
+                    仅用豆仓有货色号（已盘点 {stocked.length} 色）
+                  </label>
+                ) : null;
+              })()}
+              <details>
+                <summary>像素对齐与细节精控</summary>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={!!cfg.snap}
+                    onChange={(e) => set({ snap: e.target.checked })}
+                  />{" "}
+                  像素网格对齐（适合 AI 像素画 / 现成像素图）
+                </label>
+                {src && current && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const est = await inspectPixelGrid(
+                          src,
+                          frame,
+                          current.aspect,
+                        );
+                        if (!est.detected) {
+                          E("未识别到明显的规则像素网格，已保留当前格数");
+                          return;
+                        }
+                        const nw = mini
+                          ? Math.max(16, Math.min(36, est.cols))
+                          : Math.max(8, Math.min(128, est.cols));
+                        const nh = mini
+                          ? Math.max(16, Math.min(36, est.rows))
+                          : Math.max(8, Math.min(128, est.rows));
+                        E("");
+                        set({ w: nw, h: nh, snap: true });
+                      } catch {
+                        E("像素网格检测失败，请手动设置宽高");
+                      }
+                    }}
+                  >
+                    识别像素画格数
+                  </button>
+                )}
+                {cfg.remove && (
+                  <Range
+                    label="背景容差"
+                    min={0}
+                    max={100}
+                    v={cfg.bgTolerance || 0}
+                    on={(bgTolerance) => set({ bgTolerance })}
+                  />
+                )}
+                <Range
+                  label="最少单色豆数"
+                  unit=" 颗"
+                  min={1}
+                  max={12}
+                  v={cfg.minBeads && cfg.minBeads >= 2 ? cfg.minBeads : 1}
+                  on={(v) => set({ minBeads: v <= 1 ? 0 : v })}
+                />
+                <Range
+                  label="渐变抖动"
+                  min={0}
+                  max={100}
+                  v={cfg.dither || 0}
+                  on={(dither) => set({ dither })}
+                />
+              </details>
               <details>
                 <summary>取景与线条</summary>
                 <button onClick={() => set({ frame: full })}>完整构图</button>

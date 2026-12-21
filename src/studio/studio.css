@@ -1,3 +1,18 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  font:
+    14px -apple-system,
+    BlinkMacSystemFont,
+    "PingFang SC",
+    sans-serif;
+}
+.checker {
+  background: repeating-conic-gradient(#e6ece9 0 25%, #f9fbfa 0 50%) 0 / 16px
+    16px;
+}
 .studio5 {
   --ink: #163d39;
   --green: #087b69;
@@ -593,6 +608,9 @@
   top: 0;
   z-index: 1;
   border-bottom: 1px solid var(--edge);
+}
+.inspector5 > .strip5 button {
+  min-width: 38px;
 }
 .inspector5 > .stack5,
 .inspector5.stack5 {

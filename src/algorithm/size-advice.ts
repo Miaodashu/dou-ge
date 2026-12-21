@@ -1,4 +1,5 @@
 import { structure } from "./structure";
+import { oklabDistSq, parseHexRgb, rgbToOklab } from "./color";
 
 export type Dimensions = { w: number; h: number };
 export type Chart = Dimensions & { grid: number[] };
@@ -26,27 +27,14 @@ export function sizeTrials(board: Dimensions, mini: boolean) {
   return { sizes, reference: fit(mini ? 48 : 112, board) };
 }
 
-type RGB = readonly [number, number, number];
 export function chartComparison(hex: readonly string[]) {
-  const rgb = hex.map(
-    (c) =>
-      c
-        .slice(1)
-        .match(/../g)!
-        .map((x) => parseInt(x, 16)) as unknown as RGB,
-  );
+  const lab = hex.map((c) => rgbToOklab(...parseHexRgb(c)));
   const distance = (a: number, b: number) => {
     if (a === b) return 0;
-    const u = rgb[a],
-      v = rgb[b];
+    const u = lab[a],
+      v = lab[b];
     if (!u || !v) return 1;
-    return (
-      Math.hypot(
-        (u[0] - v[0]) * 0.5,
-        (u[1] - v[1]) * 0.74,
-        (u[2] - v[2]) * 0.44,
-      ) / 255
-    );
+    return Math.min(1, Math.sqrt(oklabDistSq(u, v)));
   };
   return function reference(ref: Chart) {
     const subject = ref.grid.filter((x) => x >= 0).length;

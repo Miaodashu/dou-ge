@@ -1,4 +1,4 @@
-import { colors } from "../render/render";
+import { paletteRgb, perceptualGapRgb } from "./color";
 
 export type Evidence = {
   ink: number;
@@ -7,22 +7,13 @@ export type Evidence = {
   mean: number[];
 };
 export const scale = 8;
-const rgb = colors.map((c) =>
-  c
-    .slice(1)
-    .match(/../g)!
-    .map((x) => parseInt(x, 16)),
-);
+const rgb = paletteRgb;
 function lum(c: number[]) {
   return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
 }
 const light = rgb.map(lum);
 function distance(a: number[], b: number[]) {
-  return Math.hypot(
-    0.55 * (a[0] - b[0]),
-    0.75 * (a[1] - b[1]),
-    0.36 * (a[2] - b[2]),
-  );
+  return perceptualGapRgb(a, b);
 }
 // Sample the aligned reference, without averaging dark lines into the fill.
 export function sample(
@@ -287,7 +278,7 @@ export function suggest(
 export function pairs(g: number[], w: number) {
   const counts = new Map<number, number>(),
     edges = new Map<number, number>();
-  const size = colors.length;
+  const size = rgb.length;
   for (let i = 0; i < g.length; i++) {
     const a = g[i];
     if (a < 0) continue;

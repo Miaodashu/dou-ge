@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Runner } from "../algorithm/runner";
-import { config, createWork, type Work } from "./model";
+import { Runner, reference } from "../algorithm/runner";
+import { config, createWork, layer, type Work } from "./model";
 import {
   devSession,
   PlatformError,
@@ -221,12 +221,19 @@ function PlatformPanel({ onCreate }: { onCreate: (work: Work) => void }) {
     setConverting(true);
     try {
       const cfg = { ...config(64), max: 16, mini: false };
-      const result = await runner.run(source, cfg);
+      const [result, refUrl] = await Promise.all([
+        runner.run(source, cfg),
+        reference(source, cfg).catch(() => undefined),
+      ]);
       if (conversion.current !== runner) return;
       const grid = result.grids[7];
       if (!grid?.some((color) => color >= 0)) throw new Error("Empty chart");
       const work = createWork(title.slice(0, 50), cfg, grid, "AI 创作");
       work.mode = 7;
+      if (refUrl) {
+        work.ref = refUrl;
+        work.layer = { ...layer(), visible: false };
+      }
       onCreate(work);
     } catch {
       if (conversion.current === runner)

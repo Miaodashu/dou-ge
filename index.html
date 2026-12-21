@@ -1,24 +1,12 @@
 <!doctype html>
 <html lang="zh-CN">
   <head>
-    <!-- Keep previously opened Vite sessions on one consistent module revision. -->
-    <script type="importmap">
-      {
-        "imports": {
-          "/src/ui/Center.tsx": "/src/ui/Center.tsx?release=smart5",
-          "/src/ui/Editor.tsx": "/src/ui/Editor.tsx?release=smart5",
-          "/src/ui/Tune.tsx": "/src/ui/Tune.tsx?release=smart5",
-          "/src/algorithm/smart.ts": "/src/algorithm/smart.ts?release=smart5",
-          "/src/algorithm/runner.ts": "/src/algorithm/runner.ts?release=smart5",
-          "/src/styles/style.css": "/src/styles/style.css?release=smart5",
-          "/src/styles/center.css": "/src/styles/center.css?release=smart5"
-        }
-      }
-    </script>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>豆格 · 拼豆创作台</title>
   </head>
-  <div id="root"></div>
-  <script type="module" src="/src/main.tsx?release=smart5"></script>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
 </html>

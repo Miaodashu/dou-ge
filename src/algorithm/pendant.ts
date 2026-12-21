@@ -1,5 +1,6 @@
 import { structure } from "./structure";
-import { colors, type Frame } from "../render/render";
+import { paletteOklab } from "./color";
+import type { Frame } from "../render/render";
 
 // Multi-source search from the largest part. Never erase a free-standing detail,
 // fill a locked cell, or invent a long connecting bar across empty space.
@@ -81,10 +82,7 @@ export function focusFrame(
   h: number,
   aspect: number,
 ): Frame {
-  const l = colors.map(
-    (c) =>
-      [1, 3, 5].reduce((s, i) => s + parseInt(c.slice(i, i + 2), 16), 0) / 765,
-  );
+  const l = paletteOklab.map((c) => c[0]);
   let mass = 0,
     x = 0,
     y = 0;

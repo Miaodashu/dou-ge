@@ -594,6 +594,27 @@
   gap: 5px;
   flex-wrap: wrap;
 }
+.studio5 .aiMemory5 {
+  border: 1px solid #d5deef;
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.studio5 .aiMemory5 summary {
+  cursor: pointer;
+  color: #425372;
+  user-select: none;
+}
+.studio5 .aiMemoryRow5 {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.studio5 .aiMemoryRow5 input {
+  flex: 1;
+  min-width: 120px;
+}
 .studio5 .aiExpand5 {
   min-height: 36px;
   padding: 5px 9px;

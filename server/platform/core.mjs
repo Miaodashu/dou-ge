@@ -1,6 +1,8 @@
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { readFile, mkdir, writeFile, link, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { inspectImageBytes } from '../security.mjs';
+import { createProviderRegistry } from '../providers.mjs';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const image = Buffer.from(await readFile(new URL('./mock-image.base64', import.meta.url),'utf8'),'base64');
 export const policy = Object.freeze({ slot: 'image.generate', model: 'mock-v1', price: 10, grant: 50 });
@@ -23,18 +25,27 @@ async function tx(pool, f) {
   finally { c.release(); }
 }
 const one=async(c,q,p)=>(await c.query(q,p)).rows[0];
-async function quota(c, owner) {
+async function quota(c, owner, unitPrice = policy.price) {
   const row=await one(c,`SELECT
     coalesce(sum(case kind when 'grant' then points when 'hold' then -points when 'release' then points end),0)::int available,
     coalesce(sum(case kind when 'hold' then points when 'release' then -points when 'capture' then -points end),0)::int held,
     coalesce(sum(case when kind='capture' then points end),0)::int spent
     FROM douge_platform_ledger WHERE owner=$1`,[owner]);
-  return {...row,price:policy.price};
+  return {...row,price:unitPrice};
 }
 async function ledger(c, owner, job, kind, points) {
   await c.query('INSERT INTO douge_platform_ledger(owner,job,kind,points) VALUES ($1,$2,$3,$4)',[owner,job,kind,points]);
 }
-export function platform(pool, {directory, leaseMs=30_000, mockTtlMs=120_000, fail=async()=>{}}) {
+export function platform(pool, {directory, leaseMs=30_000, mockTtlMs=120_000, maxActiveJobs=10, providerConfig=null, request=fetch, fail=async()=>{}}={}) {
+  const registry = providerConfig ? createProviderRegistry() : null;
+  const liveAdapter = providerConfig ? registry.get(providerConfig.service) : null;
+  if (providerConfig && (!liveAdapter || !providerConfig.apiKey)) {
+    throw Error(`Invalid platform provider configuration: ${providerConfig?.service}`);
+  }
+  const activeModel = liveAdapter
+    ? `${providerConfig.service}:${providerConfig.model || liveAdapter.defaultModel}`
+    : policy.model;
+  const activePrice = providerConfig?.price ?? policy.price;
   const job=(owner,id)=>one(pool,'SELECT * FROM douge_platform_jobs WHERE owner=$1 AND id=$2',[owner,id]);
   return {
     async session() {
@@ -49,7 +60,7 @@ export function platform(pool, {directory, leaseMs=30_000, mockTtlMs=120_000, fa
       if (!/^[a-f0-9]{64}$/.test(token??'')) return null;
       return (await one(pool,'SELECT id FROM douge_platform_accounts WHERE session_hash=$1 AND expires_at>clock_timestamp()',[sha(token)]))?.id ?? null;
     },
-    quota: owner=>quota(pool,owner),
+    quota: owner=>quota(pool,owner,activePrice),
     async create(owner,key,prompt) {
       if (!/^[A-Za-z0-9_-]{16,100}$/.test(key??'') || typeof prompt!=='string' || !prompt.trim() || prompt.length>600) throw problem('invalid_request',400);
       prompt=prompt.trim();
@@ -57,10 +68,12 @@ export function platform(pool, {directory, leaseMs=30_000, mockTtlMs=120_000, fa
         await c.query('SELECT id FROM douge_platform_accounts WHERE id=$1 FOR UPDATE',[owner]);
         const old=await one(c,'SELECT * FROM douge_platform_jobs WHERE owner=$1 AND request_key=$2',[owner,key]);
         if(old) { if(old.prompt!==prompt) throw problem('idempotency_conflict',409); return publicJob(old); }
-        if((await quota(c,owner)).available<policy.price) throw problem('quota_insufficient',409);
+        const activeCount=(await one(c,"SELECT count(*)::int AS n FROM douge_platform_jobs WHERE owner=$1 AND phase IN ('queued','dispatch','received')",[owner])).n;
+        if(activeCount>=maxActiveJobs) throw problem('too_many_active_jobs',429);
+        if((await quota(c,owner,activePrice)).available<activePrice) throw problem('quota_insufficient',409);
         const id=randomUUID();
-        const created=await one(c,'INSERT INTO douge_platform_jobs(id,owner,request_key,prompt,price,model) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[id,owner,key,prompt,policy.price,policy.model]);
-        await ledger(c,owner,id,'hold',policy.price);
+        const created=await one(c,'INSERT INTO douge_platform_jobs(id,owner,request_key,prompt,price,model) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[id,owner,key,prompt,activePrice,activeModel]);
+        await ledger(c,owner,id,'hold',activePrice);
         return publicJob(created);
       });
     },
@@ -90,6 +103,35 @@ export function platform(pool, {directory, leaseMs=30_000, mockTtlMs=120_000, fa
         });
       }
       if(j.prior==='dispatch') { await terminal('unknown'); return true; }
+      if(liveAdapter) {
+        if(j.model!==activeModel) { await terminal('failed'); return true; }
+        try {
+          await mkdir(directory,{recursive:true,mode:0o700});
+          const path=join(directory,j.id+'.png');
+          let data=await readFile(path).catch(e=>{if(e.code==='ENOENT')return null; throw e;});
+          if(!data) {
+            const generated = await liveAdapter.generate({
+              apiKey: providerConfig.apiKey,
+              model: providerConfig.model || liveAdapter.defaultModel,
+              prompt: j.prompt,
+              request,
+            });
+            const rawBytes = Buffer.from(generated.base64, 'base64');
+            if(!inspectImageBytes(rawBytes).ok) { await terminal('failed'); return true; }
+            const tmp=path+'.'+randomUUID()+'.tmp';
+            try {
+              await writeFile(tmp,rawBytes,{mode:0o600,flag:'wx',flush:true});
+              await link(tmp,path).catch(e=>{if(e.code!=='EEXIST')throw e;});
+            } finally { await unlink(tmp).catch(()=>{}); }
+            data=await readFile(path);
+          }
+          if(!inspectImageBytes(data).ok) { await terminal('failed'); return true; }
+          await terminal('succeeded',{digest:sha(data)});
+        } catch {
+          await terminal('failed');
+        }
+        return true;
+      }
       if(j.prior==='queued') {
         if(j.model!==policy.model) { await terminal('failed'); return true; }
         // Dispatch intent was committed with the claim BEFORE crossing the mock boundary.
@@ -123,7 +165,7 @@ export function platform(pool, {directory, leaseMs=30_000, mockTtlMs=120_000, fa
           } finally { await unlink(tmp).catch(()=>{}); }
           data=await readFile(path);
         }
-        if(sha(data)!==sha(image)) { await terminal('failed'); return true; }
+        if(sha(data)!==sha(image) || !inspectImageBytes(data).ok) { await terminal('failed'); return true; }
         await fail('after-store',j);
         await terminal('succeeded',{digest:sha(data)});
       } catch(e) {

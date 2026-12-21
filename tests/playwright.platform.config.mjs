@@ -17,9 +17,7 @@ export default defineConfig({
     url: baseURL,
     env: {
       VITE_DOUGE_PLATFORM: "1",
-      VITE_DOUGE_AI_CORE: "0",
       VITE_DOUGE_STATIC_PREVIEW: "0",
-      DOUGE_CORE_ISOLATED: "1",
     },
   },
 });
