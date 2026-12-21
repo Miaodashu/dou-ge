@@ -1,17 +1,17 @@
 # 平台 AI：本地内测与后续计划
 
-本分支把平台 API、后台 worker 与现有 Vite 工作台放在同一仓库，启动时仍是独立进程。不引入课程、多智能体或服务端转图；普通转图、换色、编辑和打印仍在浏览器完成。
+本仓库把平台 API、后台 worker 与现有 Vite 工作台放在同一仓库，启动时仍是独立进程。不引入课程、多智能体或服务端转图；普通转图、换色、编辑和打印仍在浏览器完成。
 
 ## 启动与验证
 
-先按 [README 的本机启动说明](../README.md#平台-ai-测试点数本地联调) 配置专用的本机 PostgreSQL。运行 `npm run dev:platform` 会一起启动 Vite、API 和 worker，API 与页面均只监听回环地址。打开「AI 创作 → 平台生成 · 测试点数」，开启本机测试会话，再确认生成。未开启平台模式的普通工作台不变。
+先按 [README 的本机启动说明](../README.md#平台-ai-测试点数本地联调) 配置专用的本机 PostgreSQL。运行 `npm run dev:platform` 会一起启动 Vite、API 和 worker，API 与页面均只监听回环地址。打开「AI 创作 → 平台生成 · 测试点数」，开启本机测试会话，再确认生成。未开启平台模式的普通工作台不变。面向网页托管的构建按 [README 的静态构建命令](../README.md#本机-ai-与验证) 显式关闭该入口和本机 AI 工程会话，只部署 `dist/`。代码进入主分支不等于部署服务器、开启模拟入口或接入计费。
 
 | 入口 | 用途 |
 |---|---|
 | `npm run dev:platform` | 本机一键启动，默认页面使用 5173、API 使用 8789 |
 | `npm run platform:api`、`npm run platform:worker` | 配合 README 的环境变量分别启动，便于调试 |
 | `npm run test:platform` | 真实 PostgreSQL 环境下验证并发、幂等、失败退点、结果恢复及会话隔离 |
-| `npx playwright test --config=tests/playwright.platform-live.config.mjs` | 在 5193 端口连真实本机 API、数据库和 worker，测试刷新与转图 |
+| `npx playwright test --config=tests/playwright.platform-live.config.mjs` | 先用 `DOUGE_PLATFORM_WEB_PORT=5193 npm run dev:platform` 启动隔离本机服务，再用 Chromium 测试刷新、结果恢复和转图 |
 
 ## 当前实现
 
@@ -29,4 +29,4 @@
 | 3 | 正式积分包与支付 | 支付回调验签、幂等入账、退款和对账都通过；在此之前不收真实费用 |
 | 4 | 平台后续能力 | 参考图编辑/上传同意、BYOK、作品云同步、分享快照与版权处置均未上线；公开色卡仍需核实授权与实物色差 |
 
-这个分支是测试里程碑，不是生产发布。
+这是本地联调里程碑，不是生产发布。不要把匿名会话创建、测试点数或本机文件接口开放到公网。
