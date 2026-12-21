@@ -3,7 +3,17 @@ import { Popup, pickFile } from "./common";
 import { imageFile } from "./model";
 import { scene } from "./art";
 let session = { service: "OpenAI", model: "gpt-image-1", token: "" };
-async function call(action: string, body: unknown, signal?: AbortSignal) {
+export const canConfigureAI =
+  import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1" &&
+  import.meta.env.VITE_DOUGE_AI_CORE !== "1" &&
+  ["127.0.0.1", "localhost"].includes(window.location.hostname);
+
+export async function callAI(
+  action: string,
+  body: unknown,
+  signal?: AbortSignal,
+) {
+  if (!canConfigureAI) throw Error("此预览仅支持本机演示");
   const res = await fetch("/api/studio/" + action, {
     method: "POST",
     headers: {
@@ -20,16 +30,24 @@ async function call(action: string, body: unknown, signal?: AbortSignal) {
   if (!res.ok) throw Error(doc.error || "连接失败");
   return doc;
 }
+export const currentAIService = () => ({
+  connected: !!session.token,
+  name: session.service,
+  model: session.model,
+});
+
 export function AI({
   close,
   apply,
   reference,
   settings,
+  settingsOnly = false,
 }: {
   close: () => void;
   apply: (url: string, trace: boolean) => void;
   reference?: string;
   settings: boolean;
+  settingsOnly?: boolean;
 }) {
   const [config, C] = useState(settings),
     [services, S] = useState<string[]>([]),
@@ -51,9 +69,9 @@ export function AI({
     B(false);
   }
   useEffect(() => {
-    if (!["127.0.0.1", "localhost"].includes(window.location.hostname)) return;
+    if (!canConfigureAI) return;
     const ac = new AbortController();
-    call("options", {}, ac.signal)
+    callAI("options", {}, ac.signal)
       .then((v) => S(v.services))
       .catch(() => {});
     return () => {
@@ -81,7 +99,7 @@ export function AI({
     try {
       const secret = key.current?.value.trim();
       if (key.current) key.current.value = "";
-      const v = await call(
+      const v = await callAI(
         action,
         action === "test"
           ? { service, model, key: secret }
@@ -97,7 +115,7 @@ export function AI({
         G("");
         A(false);
         N("已连接，本次会话有效期 30 分钟");
-        C(false);
+        if (!settingsOnly) C(false);
       }
       if (action === "clear") {
         session.token = "";
@@ -131,9 +149,15 @@ export function AI({
               ? session.service + " · " + session.model
               : "尚未连接服务"}
           </b>
-          <button className="line5" disabled={busy} onClick={() => C(!config)}>
-            {config ? "返回创作" : "配置服务"}
-          </button>
+          {!settingsOnly && (
+            <button
+              className="line5"
+              disabled={busy}
+              onClick={() => C(!config)}
+            >
+              {config ? "返回创作" : "配置服务"}
+            </button>
+          )}
         </div>
         {config ? (
           <>

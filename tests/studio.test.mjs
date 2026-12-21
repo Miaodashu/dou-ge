@@ -138,3 +138,55 @@ test("AI loopback adapter, model probe, confirmation, expiry invalidation and re
   await post("clear", {}, token);
   assert.ok((await post("generate", body, token)).error);
 });
+
+test("old standalone work and library backup import without overwriting identity or restoring images", () => {
+  const old = {
+    format: "douge/1",
+    palette: m.palette,
+    name: "旧版挂件",
+    cfg: { w: 2, h: 2, max: 8, ink: 65, frame: { x: .5, y: .5, zoom: 1 } },
+    grid: [0, 1, -1, 1],
+    original: [0, 0, -1, 1],
+    mode: 7,
+    stage: "跟拼",
+    done: [0, 3],
+    ready: [0],
+    spec: "MARD · 2.6 mm",
+    bw: 29,
+    bh: 29,
+    id: "old-id",
+    batch: "old-batch",
+    source: "data:image/png;base64,old-source",
+    ref: "data:image/png;base64,old-reference",
+    keep: true,
+  };
+  const single = m.readWorkDocument(old);
+  assert.equal(single.kind, "work");
+  const w = single.work;
+  assert.deepEqual(w.grid, old.grid);
+  assert.deepEqual(w.original, old.original);
+  assert.deepEqual(w.done, old.done);
+  assert.notEqual(w.id, old.id);
+  assert.notEqual(w.batch, old.batch);
+  assert.equal(w.source, undefined);
+  assert.equal(w.ref, undefined);
+  const backup = JSON.parse(JSON.stringify(m.workLibraryOf([w])));
+  assert.equal(backup.format, "douge-library/1");
+  assert.equal(backup.works[0].format, "douge/1");
+  const restored = m.readWorkDocument(backup).works[0];
+  assert.deepEqual(restored.grid, old.grid);
+  assert.notEqual(restored.id, w.id);
+  assert.throws(() => m.readWorkDocument({ ...backup, works: [old, { ...old, palette: "wrong" }] }));
+});
+
+test("a synchronous IndexedDB write failure preserves its cause and rolls back", async () => {
+  const before = await m.readDB();
+  const work = m.createWork("未保存", m.config(1), [0], "自由绘制");
+  work.name = () => "not structured-cloneable";
+  await assert.rejects(m.commit(before.rev, {
+    ...before, rev: before.rev + 1, works: [...before.works, work],
+  }), { name: "DataCloneError" });
+  const after = await m.readDB();
+  assert.equal(after.rev, before.rev);
+  assert.deepEqual(after.works, before.works);
+});

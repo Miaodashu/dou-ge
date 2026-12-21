@@ -279,12 +279,24 @@ test("mock AI setup, canceled generation and recovery, no credentials in browser
   page: p,
 }) => {
   let count = 0;
+  const generated = createCanvas(32, 32);
+  const paint = generated.getContext("2d");
+  paint.fillStyle = "#d66a4a";
+  paint.fillRect(6, 6, 20, 20);
+  const referenceBodies = [];
   await p.route("**/api/studio/*", async (r) => {
     const name = r.request().url().split("/").at(-1);
-    if (name === "generate" && ++count === 1)
-      await new Promise((resolve) => setTimeout(resolve, 800));
+    const number = name === "generate" ? ++count : 0;
+    const payload = number ? r.request().postDataJSON() : null;
+    if (payload) referenceBodies.push(payload.image);
+    if (payload?.prompt.startsWith("取消测试")) {
+      // Keep the first request pending. Its browser fetch is explicitly aborted.
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+      await r.abort("aborted").catch(() => {});
+      return;
+    }
     await r.fulfill({
-      status: name === "generate" && count === 2 ? 429 : 200,
+      status: payload?.prompt.startsWith("限流测试") ? 429 : 200,
       json:
         name === "options"
           ? { services: ["OpenAI"] }
@@ -295,33 +307,71 @@ test("mock AI setup, canceled generation and recovery, no credentials in browser
                   error: "测试限流",
                   image:
                     "data:image/png;base64," +
-                    createCanvas(1, 1).toBuffer("image/png").toString("base64"),
+                    generated.toBuffer("image/png").toString("base64"),
                 }
               : { ok: true },
     });
   });
   await p.goto("/");
-  await p.getByRole("button", { name: /AI 创作/ }).click();
+  await click(p.getByRole("navigation", { name: "工作室导航" }), "AI 创作");
   await click(p, "配置服务");
   await p.getByLabel("API Key").fill("mock-credential");
   await click(p, "测试连接");
-  await p.locator("textarea").fill("测试");
+  await expect(p.getByText("已连接，本次会话有效期 30 分钟")).toBeVisible();
+  await click(p.getByRole("dialog", { name: "AI 服务设置" }), "关闭");
+  const prompt = p.getByLabel("描述你的拼豆构想");
+  await prompt.fill("取消测试");
+  await choose(p, "添加参考图", {
+    name: "private-reference.png",
+    mimeType: "image/png",
+    buffer: createCanvas(9, 9).toBuffer("image/png"),
+  });
+  await expect(p.getByText("private-reference.png")).toBeVisible();
+  expect(count).toBe(0);
   p.on("dialog", (d) => d.accept());
-  const generate = () => click(p, "确认内容并生成 · 可能计费");
+  const generate = () => click(p, "生成候选");
   await generate();
+  await expect.poll(() => count).toBe(1);
+  const composer = p.locator(".aiComposer5");
+  await expect(composer).toHaveAttribute("data-generating", "true");
+  await expect(p.getByRole("heading", { name: "正在生成原图" })).toBeVisible();
+  expect(
+    await composer.evaluate(
+      (e) => getComputedStyle(e, "::after").animationName,
+    ),
+  ).toBe("aiBeamPass5");
   await click(p, "取消请求");
+  await expect(composer).toHaveAttribute("data-generating", "false");
+  await expect(p.locator(".aiBusyArt5")).toHaveCount(0);
+  await expect(p.getByText("已停止等待。", { exact: false })).toBeVisible();
+  await prompt.fill("限流测试");
   await generate();
   await expect(p.getByText("测试限流")).toBeVisible();
-  await p.waitForTimeout(900);
-  await expect(btn(p, "设为垫图")).toHaveCount(0);
+  await p.waitForTimeout(1650);
+  await expect(btn(p, "选择候选 1")).toHaveCount(0);
+  await prompt.fill("恢复测试");
   await generate();
-  await expect(btn(p, "设为垫图")).toBeVisible();
+  await expect(btn(p, "选择候选 1")).toBeVisible();
   expect(
     JSON.stringify([
       await db(p),
       await p.evaluate(() => [localStorage, sessionStorage]),
+      await p.evaluate(async () =>
+        (await import("/src/studio/ai-projects.ts")).readAIProjects(),
+      ),
     ]),
-  ).not.toContain("mock-");
+  ).not.toMatch(/mock-|private-reference/);
+  expect(referenceBodies).toHaveLength(3);
+  expect(
+    referenceBodies.every(
+      (v) => typeof v === "string" && v.startsWith("data:image/"),
+    ),
+  ).toBe(true);
+  const projects = await p.evaluate(async () =>
+    (await import("/src/studio/ai-projects.ts")).readAIProjects(),
+  );
+  expect(projects[0].runs).toHaveLength(1);
+  expect(JSON.stringify(projects)).not.toContain(referenceBodies[0]);
 });
 test("desktop library, revision, deletion undo, copy and damaged import", async ({
   page: p,
@@ -435,13 +485,7 @@ for (const viewport of [
       );
       const tools = p.getByRole("group", { name: "创作方式" });
       await expect(tools.getByRole("button")).toHaveCount(5);
-      for (const name of [
-        "图片转图",
-        "小挂件",
-        "自由绘制",
-        "垫图描绘",
-        "AI 创作",
-      ]) {
+      for (const name of ["图片转图", "小挂件", "自由绘制", "垫图描绘"]) {
         await expect(btn(tools, name)).toBeInViewport({ ratio: 1 });
         await btn(tools, name).focus();
         await btn(tools, name).press("Enter");
@@ -449,6 +493,10 @@ for (const viewport of [
         await expect(dialog).toBeVisible();
         await click(dialog, "关闭");
       }
+      await btn(tools, "AI 创作").focus();
+      await btn(tools, "AI 创作").press("Enter");
+      await expect(p.getByRole("heading", { name: "AI 工作室" })).toBeVisible();
+      await click(p.getByRole("navigation", { name: "工作室导航" }), "首页");
       await expect(btn(p, "导入作品")).toBeInViewport({ ratio: 1 });
       expect(
         await p.evaluate(() => document.querySelector(".stage5").scrollWidth),
@@ -542,4 +590,96 @@ test("same-material menus remain readable with depth disabled", async ({
   await expect(
     p.getByRole("heading", { name: "新建作品", exact: true }),
   ).toBeVisible();
+});
+
+test("the import entry point reopens a douge/1 file as a fresh editable work", async ({ page: p }) => {
+  await p.goto("/");
+  const paletteId = await p.evaluate(async () => (await import("/src/studio/model.ts")).palette);
+  await choose(p, "导入作品", {
+    name: "older.douge.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({
+      format: "douge/1", palette: paletteId, name: "旧版作品",
+      cfg: {w: 2, h: 2, max: 8, ink: 65, frame: {x: .5, y: .5, zoom: 1}},
+      grid: [0, 1, -1, 1], original: [0, 0, -1, 1], done: [0], ready: [0],
+      mode: 7, stage: "创作", bw: 29, bh: 29, spec: "MARD · 2.6 mm",
+      id: "old-id", keep: true, source: "data:image/png;base64,private-fixture",
+    })),
+  });
+  await expect(p).toHaveURL(/#work\//);
+  await saved(p);
+  await expect(p.locator(".paint5")).toBeVisible();
+  const [work] = (await db(p)).works;
+  expect(work.name).toBe("旧版作品");
+  expect(work.grid).toEqual([0, 1, -1, 1]);
+  expect(work.id).not.toBe("old-id");
+  expect(work.source).toBeUndefined();
+});
+
+test("browser conversion preserves the white trim and transparent cutout in a real PNG", async ({page:p})=>{
+  const canvas=createCanvas(1024,1024), ctx=canvas.getContext("2d");
+  ctx.fillStyle="#ffffff";
+  ctx.fillRect(0,0,1024,1024);
+  ctx.fillStyle="#1c1b1a";
+  ctx.fillRect(16*16,16*16,32*16,32*16);
+  ctx.fillStyle="#ffffff";
+  ctx.fillRect(21*16,21*16,22*16,22*16);
+  ctx.clearRect(27*16,27*16,10*16,10*16);
+  await p.goto("/");
+  await click(p,"图片转图");
+  await choose(p,"选择本机图片",{name:"白色挂绳环.png",mimeType:"image/png",buffer:canvas.toBuffer("image/png")});
+  await p.getByLabel("去白底",{exact:true}).check();
+  await click(p,"进入创作台");
+  await saved(p);
+  const work=(await db(p)).works[0], at=(x,y)=>work.grid[y*64+x];
+  expect(at(31,31)).toBe(-1);
+  expect(at(4,4)).toBe(-1);
+  expect(at(30,24)).toBe(Object.keys(palette).indexOf("H1"));
+  expect(at(30,18)).toBeGreaterThanOrEqual(0);
+});
+
+test("pendant size comparison previews measured options without silently changing or saving the chart",async({page:p})=>{
+  const canvas=createCanvas(192,192), ctx=canvas.getContext("2d");
+  ctx.fillStyle="#ff8260";
+  ctx.fillRect(0,0,192,192);
+  await p.goto("/");
+  await click(p,"小挂件");
+  await choose(p,"选择本机图片",{name:"纯色挂件.png",mimeType:"image/png",buffer:canvas.toBuffer("image/png")});
+  const region=p.getByRole("region",{name:"尺寸推荐"});
+  await expect(p.getByRole("spinbutton",{name:"宽",exact:true})).toHaveValue("24");
+  await region.getByRole("button",{name:"比较推荐尺寸",exact:true}).click();
+  await expect(region.getByText("推荐平衡 · 16 × 16 格",{exact:true})).toBeVisible({timeout:20000});
+  await expect(region.locator("canvas")).toHaveCount(1);
+  expect((await db(p)).works).toHaveLength(0);
+  await expect(p.getByRole("spinbutton",{name:"宽",exact:true})).toHaveValue("24");
+  await region.getByRole("button",{name:"使用 16 × 16",exact:true}).click();
+  await expect(p.getByRole("spinbutton",{name:"宽",exact:true})).toHaveValue("16");
+  await click(p,"进入创作台");
+  await saved(p);
+  expect((await db(p)).works[0].grid).toHaveLength(256);
+});
+
+test("single-piece hanger size advice flags genuine gaps without changing the chart", async ({ page: p }) => {
+  const canvas = createCanvas(192, 192);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#222222";
+  ctx.fillRect(12, 36, 51, 120);
+  ctx.fillRect(127, 36, 51, 120);
+  await p.goto("/");
+  await click(p, "小挂件");
+  await choose(p, "选择本机图片", { name: "双片挂件.png", mimeType: "image/png", buffer: canvas.toBuffer("image/png") });
+  await p.getByRole("checkbox", { name: "连接短间隙并加固", exact: true }).uncheck();
+  const region = p.getByRole("region", { name: "尺寸推荐" });
+  const one = region.getByRole("checkbox", { name: "只推荐一体挂件尺寸" });
+  await expect(one).not.toBeChecked();
+  await click(region, "比较推荐尺寸");
+  await expect(region.getByText(/推荐平衡/)).toBeVisible();
+  await one.check();
+  await expect(region.getByText(/推荐平衡/)).toHaveCount(0);
+  await click(region, "比较推荐尺寸");
+  await expect(region.getByRole("status")).toContainText("没有保持一体的尺寸");
+  await expect(region.getByText(/2 块（需修补）/).first()).toBeVisible();
+  await expect(region.getByText(/推荐平衡/)).toHaveCount(0);
+  await expect(p.getByRole("spinbutton", { name: "宽", exact: true })).toHaveValue("24");
+  expect((await db(p)).works).toHaveLength(0);
 });

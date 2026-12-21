@@ -33,15 +33,22 @@ import {
   beadCount,
   status,
   materials,
-  readWork,
-  fileOf,
+  readWorkDocument,
+  workLibraryOf,
   download,
 } from "./model";
 import { pickFile, Popup, Preview } from "./common";
 import { NewWork, type Draft } from "./NewWork";
 import { Canvas } from "./Canvas";
 import { Output, Follow, Prepare, Store } from "./Make";
-import { AI } from "./AI";
+import { AI, canConfigureAI } from "./AI";
+import { AIStudio } from "./AIStudio";
+import { EngineStudio } from "./EngineStudio";
+
+const useEngineStudio =
+  import.meta.env.VITE_DOUGE_AI_CORE === "1" &&
+  import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1" &&
+  ["127.0.0.1", "localhost"].includes(window.location.hostname);
 import { Lab } from "./Lab";
 import orbitExample from "../assets/workbench-orbit.png?inline";
 import "./studio.css";
@@ -50,6 +57,7 @@ import "./reference-neo.css";
 const nav = [
   ["首页", House],
   ["创作", Plus],
+  ["AI 创作", Sparkles],
   ["作品库", FolderOpen],
   ["豆仓", Boxes],
   ["数据实验室", FlaskConical],
@@ -234,15 +242,15 @@ export function Studio() {
       async (f) => {
         if (f.size > 128 * 1024 * 1024)
           throw Error("作品文件超过 128 MB，请分批导入");
-        const data = JSON.parse(await f.text());
-        if (data?.format === "douge-library/1" && Array.isArray(data.works)) {
-          const incoming = data.works.map(readWork);
+        const doc = readWorkDocument(JSON.parse(await f.text()));
+        if (doc.kind === "library") {
+          const incoming = doc.works;
           if (confirm("另存 " + incoming.length + " 件作品到本机？"))
             write({
               ...ref.current,
               works: [...incoming, ...ref.current.works],
             });
-        } else create(readWork(data));
+        } else create(doc.work);
       },
       notify,
       ".json",
@@ -279,7 +287,7 @@ export function Studio() {
     </button>
   );
   const start = (kind: string) =>
-    kind === "AI 创作" ? I("创作") : A({ kind });
+    kind === "AI 创作" ? go("AI 创作") : A({ kind });
   const desk = p && { ...shared, p, update: save };
   if (!ready) return <div className="page5">正在打开工作室…</div>;
   return (
@@ -321,10 +329,11 @@ export function Studio() {
                 </button>
               ))}
             </div>
-            <button onClick={() => I("创作")}>
-              <Sparkles />
-              AI
-            </button>
+            {canConfigureAI && (
+              <button onClick={() => I("创作")}>
+                <Sparkles /> AI
+              </button>
+            )}
             <button className="solid5" onClick={() => O(true)}>
               <Download />
               导出
@@ -362,16 +371,22 @@ export function Studio() {
             {nav.map(([n, Icon]) => (
               <button
                 key={n}
+                className={n === "数据实验室" ? "sidePeripheral5" : undefined}
                 aria-pressed={page === n}
                 aria-current={page === n ? "page" : undefined}
                 aria-label={n}
                 onClick={() => (n === "作品库" ? library() : go(n))}
               >
                 <Icon />
-                {n === "数据实验室" && home ? (
+                {n === "数据实验室" ? (
                   <>
                     <span className="navFull5">{n}</span>
                     <span className="navShort5">实验室</span>
+                  </>
+                ) : n === "AI 创作" ? (
+                  <>
+                    <span className="navFull5">AI 创作</span>
+                    <span className="navShort5">AI</span>
                   </>
                 ) : (
                   n
@@ -384,7 +399,13 @@ export function Studio() {
             </small>
           </nav>
           <div className="stage5" key={page}>
-            {page === "豆仓" ? (
+            {page === "AI 创作" ? (
+              useEngineStudio ? (
+                <EngineStudio onCreate={create} />
+              ) : (
+                <AIStudio onCreate={create} />
+              )
+            ) : page === "豆仓" ? (
               <Store {...shared} />
             ) : page === "数据实验室" ? (
               <Lab {...shared} />
@@ -553,10 +574,22 @@ export function Studio() {
                     <h1>设置</h1>
                     <div className="panel5">
                       <h2>AI 创作</h2>
-                      <p>可选连接自己的图像服务。未配置时可使用离线演示。</p>
-                      <button className="solid5" onClick={() => I("设置")}>
-                        配置 AI 服务
-                      </button>
+                      {canConfigureAI ? (
+                        <>
+                          <p>
+                            可选连接自己的图像服务。未配置时可使用离线演示。
+                          </p>
+                          <button className="solid5" onClick={() => I("设置")}>
+                            配置 AI 服务
+                          </button>
+                        </>
+                      ) : (
+                        <p>
+                          {useEngineStudio
+                            ? "当前为本机工程会话，使用离线测试图，不配置密钥或外部模型。"
+                            : "此处为静态预览，不接受 API Key，也不会外发提示词或参考图。要连接图像服务，请在本机运行完整项目。"}
+                        </p>
+                      )}
                     </div>
                     <div className="panel5">
                       <h2>本机数据与隐私</h2>
@@ -574,10 +607,7 @@ export function Studio() {
                           onClick={() =>
                             download(
                               "豆格作品库.json",
-                              JSON.stringify({
-                                format: "douge-library/1",
-                                works: works.map(fileOf),
-                              }),
+                              JSON.stringify(workLibraryOf(works)),
                               "application/json",
                             )
                           }
@@ -749,9 +779,10 @@ export function Studio() {
           create={(v) => create(draft.fromAI ? { ...v, origin: "AI 创作" } : v)}
         />
       )}
-      {ai && (
+      {canConfigureAI && ai && (
         <AI
           settings={ai === "设置"}
+          settingsOnly={ai === "设置"}
           reference={p?.ref}
           close={() => I(undefined)}
           apply={(url, trace) => {

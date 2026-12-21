@@ -296,3 +296,49 @@ test("a narrow ink feature touching a larger dark region survives on a light fie
   assert.equal(grid[7 * w + 6], grid.at(-1));
   assert.notEqual(grid[7 * w + 7], grid.at(-1));
 });
+
+test("enclosed alpha holes keep white trim while white connected to the exterior is removed", async () => {
+  const { counts } = await import("../scripts/check-transparency.mjs");
+  for (const { fixture, wrongBlanks, lostWhite, lostBody } of counts(path)) {
+    assert.deepEqual({ wrongBlanks, lostWhite, lostBody }, { wrongBlanks:0, lostWhite:0, lostBody:0 }, fixture);
+  }
+});
+
+test("retuning the cached image never introduces beads into fully transparent tiles", async () => {
+  const { fixtures, runWorker } = await import("../scripts/check-transparency.mjs");
+  const fixture=fixtures[1], [w,h]=fixture.dimensions;
+  const modes=runWorker(path,fixture,worker=>{
+    worker.onmessage({ data:{w,h,max:2,ink:85,reuse:true,outline:true,shadows:true,local:true} });
+  });
+  for (const grid of modes) {
+    assert.equal(grid[3*w+3],-1);
+    assert.ok(new Set(grid.filter(id=>id>=0)).size<=2);
+  }
+});
+
+test("cached OKLab search agrees exactly with linear comparison on palette and deterministic RGBs", () => {
+  const palette = Object.values(JSON.parse(readFileSync("src/assets/palette.json", "utf8")));
+  const rgb = palette.map((hex) => hex.match(/[0-9a-f]{2}/ig).map((x)=>parseInt(x,16)));
+  const toLab=([r,g,b])=>{
+    const [R,G,B]=[r,g,b].map(x=>x<=10 ? x/3294.6 : ((x/255+0.055)/1.055)**2.4);
+    const l=Math.cbrt(R*.412221+G*.536333+B*.051446);
+    const m=Math.cbrt(R*.211903+G*.6807+B*.107397);
+    const s=Math.cbrt(R*.088302+G*.281719+B*.629979);
+    return [l*.210454+m*.793618-s*.004072,l*1.977998-m*2.428592+s*.450594,l*.025904+m*.782772-s*.808676];
+  };
+  let state=981;
+  const next=()=>((state=(Math.imul(state,1664525)+1013904223)>>>0)>>>24);
+  rgb.push(...Array.from({length:259},()=>[next(),next(),next()]));
+  const labs=rgb.slice(0,palette.length).map(toLab);
+  // Quantization caps only after matching. Use small batches to observe raw matches.
+  for(let start=0;start<rgb.length;start+=24){
+    const group=rgb.slice(start,start+24), w=group.length;
+    const center=run(w,1,24,(i)=>[...group[Math.floor((i%(w*6))/6)],255])[0];
+    group.forEach((color,i)=>{
+      const source=toLab(color);
+      const squared=(v)=>v.reduce((sum,x,j)=>sum+(x-source[j])**2,0);
+      const expected=labs.reduce((best,v,id)=>squared(v)<squared(labs[best])?id:best,0);
+      assert.equal(center[i],expected,color.join(","));
+    });
+  }
+});

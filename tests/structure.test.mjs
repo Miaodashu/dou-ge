@@ -229,3 +229,13 @@ test("printable pendant pairs exact grids, marks both risks, and rejects invalid
     pendantPrint(base, candidate.slice(1), 16, 16, ["#123abc"]),
   );
 });
+
+test("print identifies white beads separately from empty white cells", () => {
+  const grid = Array(16 * 16).fill(-1);
+  grid[0] = 0;
+  const report = pendantPrint(grid, grid, 16, 16, ["#FFFFFF"]);
+  assert.match(report, /小方框，区别于留空/);
+  assert.equal((report.match(/width="\.52" height="\.52"/g) ?? []).length, 2);
+  assert.match(report, /x="0\.24" y="0\.24"/);
+  assert.doesNotMatch(report, /x="1\.24" y="0\.24"/);
+});

@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from "react";
-import { Runner, reference, type Config } from "../algorithm/runner";
+import { Runner, reference, load, type Config } from "../algorithm/runner";
 import { connectShort, focusFrame } from "../algorithm/pendant";
 import { structure } from "../algorithm/structure";
 import { pendantPrint } from "../algorithm/pendant-print";
@@ -15,6 +15,7 @@ import {
   type Work,
 } from "./model";
 import { Popup, NumberBox, Preview, Range, pickFile } from "./common";
+import { SizeAdvice } from "./SizeAdvice";
 export type Draft = {
   fromAI?: boolean;
   kind: string;
@@ -52,6 +53,8 @@ export function NewWork({
     [join, J] = useState(old?.join ?? true),
     [keep, K] = useState(!!old?.keep),
     [error, E] = useState(""),
+    [retryable, canRetry] = useState(false),
+    [retry, bumpRetry] = useState(0),
     [busy, B] = useState(false);
   const [result, R] = useState<{
     src: string;
@@ -78,6 +81,7 @@ export function NewWork({
       setSrc(url);
       N(file.name.replace(/\.[^.]+$/, ""));
       E("");
+      canRetry(false);
       C((v) => ({ ...v, frame: full }));
     }, E);
   }
@@ -86,13 +90,13 @@ export function NewWork({
     let live = true;
     const runner = convert ? new Runner() : null;
     E("");
+    canRetry(false);
     const timer = setTimeout(async () => {
       try {
-        const img = new Image();
-        img.src = src;
-        await img.decode();
+        const img = await load(src);
+        if (!live) return;
         const [image, hash, res] = await Promise.all([
-          reference(src, cfg),
+          reference(src, cfg, img),
           digest(src),
           runner?.run(src, cfg),
         ]);
@@ -107,7 +111,10 @@ export function NewWork({
             aspect: img.naturalWidth / img.naturalHeight,
           });
       } catch {
-        if (live) E("图像生成失败，请换图重试");
+        if (live) {
+          E("图像生成失败，可以用当前图片重试");
+          canRetry(true);
+        }
       }
     }, 65);
     return () => {
@@ -115,7 +122,7 @@ export function NewWork({
       clearTimeout(timer);
       runner?.dispose();
     };
-  }, [src, cfg, valid, convert]);
+  }, [src, cfg, valid, convert, retry]);
   const raw = current?.grids[mode],
     g = convert
       ? raw && mode === 9 && join
@@ -272,6 +279,15 @@ export function NewWork({
               </button>
             ))}
           </div>
+          {convert && src && valid && (
+            <SizeAdvice
+              src={src}
+              cfg={cfg}
+              mode={mode}
+              join={join}
+              apply={set}
+            />
+          )}
           {convert && (
             <>
               <label>
@@ -369,6 +385,11 @@ export function NewWork({
             </label>
           )}
           {error && <p role="alert">{error}</p>}
+          {retryable && (
+            <button type="button" onClick={() => bumpRetry((x) => x + 1)}>
+              重试当前图片
+            </button>
+          )}
           <button
             disabled={!possible}
             className="solid5"

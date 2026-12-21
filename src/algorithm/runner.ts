@@ -14,11 +14,25 @@ export type Config = {
 export async function load(src: string) {
   const im = new Image();
   im.src = src;
-  await im.decode();
-  return im;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      im.decode(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error("图片解码超时，请重试")), 20_000);
+      }),
+    ]);
+    return im;
+  } finally {
+    clearTimeout(timer);
+  }
 }
-export async function reference(src: string, { w, h, frame }: Config) {
-  const im = await load(src);
+export async function reference(
+  src: string,
+  { w, h, frame }: Config,
+  decoded?: HTMLImageElement,
+) {
+  const im = decoded ?? (await load(src));
   const c = document.createElement("canvas"),
     scale = 512 / Math.max(w, h);
   c.width = Math.round(w * scale);
@@ -27,17 +41,27 @@ export async function reference(src: string, { w, h, frame }: Config) {
   return c.toDataURL("image/png");
 }
 export class Runner {
-  private worker = new Worker(new URL("./engine.ts", import.meta.url), {
-    type: "module",
-  });
+  private worker?: Worker;
   private last = "";
-  private busy = false;
   private disposed = false;
   private cancel?: () => void;
+  constructor(private readonly timeoutMs = 30_000) {}
+
+  private resetWorker() {
+    if (this.worker) {
+      this.worker.onmessage = null;
+      this.worker.onerror = null;
+      this.worker.onmessageerror = null;
+      this.worker.terminate();
+    }
+    this.worker = undefined;
+    this.last = "";
+  }
+
   dispose() {
     this.disposed = true;
     this.cancel?.();
-    this.worker.terminate();
+    this.resetWorker();
   }
   private running?: Promise<unknown>;
   private sequence = 0;
@@ -54,16 +78,39 @@ export class Runner {
       if (this.running === task) this.running = undefined;
     }
   }
-  private async compute(
+  private async compute(src: string, config: Config) {
+    const job = {};
+    this.job = job;
+    let rejectDeadline!: (error: Error) => void;
+    const deadline = new Promise<never>((_, reject) => {
+      rejectDeadline = reject;
+    });
+    const timer = setTimeout(
+      () => rejectDeadline(Error("图纸转换超时，请重试")),
+      this.timeoutMs,
+    );
+    const cancel = () => rejectDeadline(Error("cancelled"));
+    this.cancel = cancel;
+    try {
+      return await Promise.race([this.convert(src, config, job), deadline]);
+    } catch (e) {
+      this.resetWorker();
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      if (this.cancel === cancel) this.cancel = undefined;
+      if (this.job === job) this.job = undefined;
+    }
+  }
+
+  private async convert(
     src: string,
     { w, h, max, ink, remove, frame, outline, shadows, local, mini }: Config,
+    job: object,
   ) {
     const key = JSON.stringify([src, w, h, remove, frame, !!mini]);
     const start = performance.now();
-    const reuse = this.last === key && !this.busy;
-    this.busy = true;
-    const job = {};
-    this.job = job;
+    const reuse = !!this.worker && this.last === key;
     const img = reuse ? null : await load(src);
     if (this.disposed || this.job !== job) throw Error("cancelled");
     const data: any = {
@@ -94,31 +141,27 @@ export class Runner {
         transfer.push(pixels.buffer as ArrayBuffer);
       }
     }
+    const worker = (this.worker ??= new Worker(
+      new URL("./engine.ts", import.meta.url),
+      { type: "module" },
+    ));
     return new Promise<{ grids: number[][]; time: number }>(
       (resolve, reject) => {
-        this.cancel = () => {
-          this.worker.terminate();
-          if (!this.disposed)
-            this.worker = new Worker(new URL("./engine.ts", import.meta.url), {
-              type: "module",
-            });
-          this.last = "";
-          this.cancel = undefined;
-          reject(Error("cancelled"));
-        };
-        this.worker.onmessage = (e) => {
+        worker.onmessage = (e) => {
           this.last = key;
-          this.busy = false;
-          this.cancel = undefined;
+          worker.onmessage = null;
+          worker.onerror = null;
+          worker.onmessageerror = null;
           resolve({
             grids: e.data,
             time: Math.round(performance.now() - start),
           });
         };
-        this.worker.onerror = () => this.cancel?.();
-        this.worker.postMessage(data, transfer);
+        worker.onerror = () => reject(Error("图纸转换失败，请重试"));
+        worker.onmessageerror = () => reject(Error("无法读取转换结果，请重试"));
+        worker.postMessage(data, transfer);
       },
     );
   }
-  private job = {};
+  private job?: object;
 }

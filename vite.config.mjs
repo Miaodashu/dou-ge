@@ -1,4 +1,5 @@
 import { aiService } from "./server/ai.mjs";
+import { aiCoreBridge } from "./server/ai-core-bridge.mjs";
 import { defineConfig } from "vite";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -32,7 +33,9 @@ function call(action, body) {
   });
 }
 function setup(server) {
-  server.middlewares.use(aiService());
+  if (process.env.DOUGE_AI_CORE === "1") server.middlewares.use(aiCoreBridge());
+  if (process.env.DOUGE_CORE_ISOLATED === "1") return;
+  if (process.env.DOUGE_AI_CORE !== "1") server.middlewares.use(aiService());
   server.middlewares.use((req, res, next) => {
     const action = req.url?.match(/^\/api\/archive\/([a-z]+)$/)?.[1];
     if (!action) return next();
@@ -78,6 +81,11 @@ export default defineConfig({
   server: {
     host: "127.0.0.1",
     cors: false,
+    ...(process.env.DOUGE_PLATFORM_LOCAL === "1" ? {proxy:{
+      "/api/platform": {
+        target:"http://127.0.0.1:" + (process.env.DOUGE_PLATFORM_API_PORT ?? "8789"),
+      },
+    }} : {}),
     watch: {
       usePolling: true,
       interval: 500,
