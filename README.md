@@ -131,7 +131,8 @@ DOUGE_PLATFORM_DB_URL=postgres://localhost:5432/douge_dev npm run dev:platform
 
 ## 延伸阅读
 
-- [阶段改造总结、AI 生图质量 Harness 方案与后续演进规划](docs/ai-harness-and-roadmap.md)
+- [阶段总结、「AI 洗图与萌化台」转型方案与产品路线图](docs/ai-harness-and-roadmap.md)
+- [实拍拼豆板（半成品 / 成品）逆向还原图纸设计规范](docs/board-scan-spec.md)
 - [转图算法复核与演进记录](docs/algorithm-audit.md)
 - [尺寸推荐、小尺寸取舍与出图可靠性](docs/size-quality.md)
 - [平台 AI 内测架构与放行标准](docs/platform-ai.md)

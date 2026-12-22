@@ -1,189 +1,286 @@
-# 豆格（Dou-Ge）阶段改造总结、AI 生图质量 Harness 方案与后续演进规划
+# 豆格（Dou-Ge）阶段总结、「AI 洗图与萌化台」转型方案与产品路线图
 
 > 更新日期：2026-12-21  
-> 定位：汇总本轮算法与架构收敛成果，针对「AI 创作生图转拼豆质量不佳」给出可落地的 **Prompt 编排 + 生成质检闭环 Harness** 设计方案，并明确下一阶段产品与商业化路线。
+> 核心战略演进：**砍掉高成本、开盲盒式的“从零文生图”，全面聚焦「不完美来图 → 标准可实拼好图纸」**——左手做 **AI 洗图与来图萌化台**，右手做 **[实拍拼豆板（半成品/成品）逆向还原图纸](board-scan-spec.md)**。
 
 ---
 
-## 一、 本轮已完成改造总结
+## 一、 本轮已完成底座改造总结
 
-### 1. 拼豆核心转换算法升级（7 项优化 + 缺陷修复）
-
-- **统一感知色彩底座（`src/algorithm/color.ts`）**：统一全项目 6 个算法模块的色差度量，落地精确 **sRGB ↔ Linear RGB ↔ Oklab** 与 **Sharma 2005 CIEDE2000（$\Delta E\_{00}$）** 感知色差矩阵，消除原先多套硬编码 sRGB 距离并存导致的判定不一致。
-- **语义锚点保护 + K-Medoids 全局感知限色（`src/algorithm/engine.ts`）**：在限色阶段自动识别局部高对比度的小面积点睛色（眼珠高光、瞳孔、红唇/腮红）并锁定保底槽位，再通过加权 PAM（K-Medoids）局部交换最小化全局感知量化误差。
-- **AI 伪像素网格自动识别与对齐（`src/algorithm/grid-snap.ts`）**：新增一维梯度投影周期检测（`detectPixelGrid`）与有界自适应 Walk-Cuts 切线吸附（`snapSupersampledDetail`），解决 AI 像素风图像的网格偏移、不等宽像素块（AI Mixels）与接缝抗锯齿糊边。
-- **K-Centroid（$K=2$）防脏边下采样与红线误判修复**：在跨色块边界格内采用 Oklab $K=2$ 聚类取主导簇质心，消除双色交界算术平均混出灰褐杂色豆的问题；同时修复 `preserve()` 将高饱和亮红误判为黑色墨线的历史缺陷。
-- **豆仓库存约束选色与缺色平替闭环（`NewWork.tsx` / `Make.tsx` / `model.ts`）**：支持「仅用豆仓有货色号」动态掩码转图；在备料清单针对缺货色号自动计算库存充足且 $\Delta E_{00} \le 18$ 的最优有货平替建议并支持一键替换。
-- **外框共识任意背景容差与边缘去混色**：在保留外框连通防误删内孔白边的基础上，支持非纯白底（灰底、米白底、彩底）的 Oklab 容差抠图与半透明边缘背景色反解（Color Unmixing）。
-- **单色最少豆数归并与线性光 Atkinson 抖动**：新增锚点安全的孤立杂豆清理（`minBeads`）及受限于目标色板的蛇形 Oklab Atkinson 渐变抖动（`dither`）。
-
-### 2. AI 多厂商适配与全链路安全加固
-
-- **抽离 `ImageProviderAdapter`（`server/providers.mjs`）**：抹平同步直出、多模态对话生图与异步任务轮询协议，内置 **OpenAI（`gpt-image-1` 原生透明底 / `dall-e-3`）**、**Google Gemini（`gemini-2.5-flash-image` / `imagen-3`）**、**火山方舟（豆包 Seedream，支持 `ep-` 接入点）**、**阿里百炼（通义万相异步轮询）** 与 **SiliconFlow（Kolors / FLUX）** 五大预设。
-- **工作台交互升级（`AIStudio.tsx` / `AI.tsx`）**：新增多厂商预设一键切换与模型能力徽章、**会话固定要求（Pinned Memory）**、**「以此稿继续改绘」候选派生**、解除单会话 6 轮硬锁死（提升至 24 轮），并在进入像素编辑器时自动挂载 AI 原图为半透明垫图（`work.ref`）。
-- **服务端安全防线（`server/security.mjs` / `server/ai.mjs` / `server/platform/`）**：
-  - **SSRF 与 DNS 重绑定拦截**：封禁回环、RFC1918 私网、AWS/阿里云元数据网段（`169.254.0.0/16`、`100.64.0.0/10`），强制厂商图片下载域名白名单与禁重定向；
-  - **图像二进制头与像素炸弹守卫（`inspectImageBytes`）**：不解压全图直接解析 PNG/JPEG/WebP 帧头宽高，拦截 `> 4096×4096` 内存解压炸弹与 `<svg>/<script>` 伪装注入；
-  - **零落盘密钥保护与限流**：常量时间令牌比对、报错全量脱敏（`redactSecrets`）、滑动窗口频率与并发上限守卫、生产环境自动阻断 `/dev/session` 测试入口。
-
-### 3. 历史支线全面收敛与瘦身
-
-- 彻底清理退役 `EngineStudio` + `server/ai_core.py` 离线假会话支线；
-- 彻底移除 `?lab=1` 第一代旧工作台（930 行旧 `main.tsx`、`src/ui/*`、`src/styles/*`、`server/archive.py`），将核心的**「人像 / 宠物 / 动漫精修与选区净化杂色」**合入新版 `Canvas.tsx` 右侧「精修」面板，并将 `server/platform` 收编对接 `server/providers.mjs`；
-- **收敛效果**：移除全部运行时 Python 依赖，前端生产包 CSS 体积缩减 **26%**，JS 主包缩减 **52 kB**，97 项 Node 单元测试与 30 项 Playwright 端到端测试全绿。
+1. **拼豆转换核心（7 项升级 + 缺陷修复）**
+   - 抽出 `src/algorithm/color.ts` 统一全库 **Oklab + CIEDE2000（$\Delta E\_{00}$）** 感知色差；
+   - 实现局部对比度**语义锚点保护 + K-Medoids（PAM）限色**，防止眼珠高光、红唇等小面积关键点睛色被大色块吞没；
+   - 新增 `src/algorithm/grid-snap.ts` 一维高通梯度周期识别与有界 Walk-Cuts 吸附，解决伪像素画格宽不均与接缝糊边；
+   - 引入 **Oklab K-Centroid（$K=2$）防混色下采样**，消除跨色边界算术平均产生的灰褐杂边，并修复高饱和亮红被误判为黑墨线的缺陷；
+   - 打通 **豆仓库存掩码选色（`allowed`）** 与备料缺货 **$\Delta E\_{00}$ 有货平替建议**；
+   - 支持外框共识 **任意背景容差抠图 + 边缘前景反解（Color Unmixing）**，以及锚点安全的 **最少单色豆数归并（`minBeads`）** 与 **Oklab 蛇形 Atkinson 抖动（`dither`）**。
+2. **多厂商网关与安全防线**
+   - 抽离 `server/providers.mjs`（`ImageProviderAdapter`），支持 OpenAI、Google Gemini、火山方舟豆包、阿里百炼通义万相、SiliconFlow；
+   - 落地 `server/security.mjs`（SSRF 私网/云元数据 IP 与 DNS 重绑定拦截、域名白名单下载、PNG/JPEG/WebP 帧头与 4096px 像素炸弹及 SVG 注入拦截、全量密钥脱敏、并发与速率限制）。
+3. **历史支线清理与架构收敛**
+   - 移除 `ai_core` 假会话栈与 `?lab=1` 第一代旧工作台及 Python `archive.py` 依赖，将「人像 / 宠物 / 动漫精修与杂色净化」合入新版 `Canvas.tsx`，前端 CSS 缩减 **26%**、JS 主包缩减 **52 kB**。
 
 ---
 
-## 二、 为什么测试「AI 创作」会感觉生图质量差？（双重根因诊断）
+## 二、 战略聚焦决策：为什么不做“文生图”，专做“来图优化”？
 
-在当前版本测试 AI 创作时觉得效果差，主要由以下两层原因叠加造成：
+### 1. 痛点与成本账对比
 
-### 1. 表层原因：默认「本机演示」并非真实 AI，而是硬编码几何图形
+- **开放式文生图（不做）**：豆包、即梦等大厂应用已向C端完全免费开放文生图，自建文生图不仅每张承担 ¥0.05～¥0.50 算力成本，还要承受用户“抽卡不满意怪平台”的盲盒挫败感与极高的内容合规风险。
+- **来图洗图与萌化重构（全力做）**：玩家手里**从来不缺图**（自家宠物/真人照片、表情包、或刚在豆包免费生成的漂亮插画），真正的痛点是**“好图一转拼豆就毁容”**（照片毛发碎成马赛克、豆包生成的伪像素格宽不一数不清、主体留白太多缩成 24 格看不见五官）。
+- **确定性交付价值**：Before（糊脸/脏边/假网格）vs After（轮廓闭合、色块干净、直接对齐豆仓色号），价值一眼可见，每一分 AI 算力都花在刀刃上。
 
-- 未在右上角「配置服务」填入真实厂商 API Key 并取消勾选「本机演示」时，系统调用的是 `src/studio/ai-demo.ts`——它只用几行 Canvas `ellipse()` 和多边形坐标画了两只极简几何椭圆橘猫（不管输入什么文字都返回这两张固定几何图），仅用于演示界面交互流，没有任何真实生图能力。
+### 2. 收敛后的豆格三大核心入口
 
-### 2. 深层原因：即便接通真实大模型，「单次直出图 → 硬转拼豆」存在 5 大断层
-
-通用生图模型（Diffusion / 多模态模型）的目标是“画得像精致插画或照片”，而拼豆的目标是“在 24×24 ～ 64×64 的极低物理分辨率和有限豆色下依然五官清晰、色块干净、结构不断裂”。直接裸调模型会撞上 5 个典型翻车点：
-
-| 翻车现象                           | 真实技术根因                                                                                                                                                                   |
-| :--------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **五官糊成一团、看不清脸**         | **主体占画面比例过小（四周留白太多）**。模型生成的 1024px 图里角色只占中央 45%，等比缩进 24×24 后脸部只剩 6×6 颗豆，物理分辨率不足以表达五官。                                 |
-| **边缘一圈脏灰豆、背景去不干净**   | 模型画了地面投影、渐变光晕或米灰底色；且当前 `ai-prompt.ts` 把“不要阴影、不要网格、不要文字”直接拼在正向 Prompt 末尾，部分模型对长串中文否定词注意力反向激活（越说不要越画）。 |
-| **用户输入太短，画风随机漂移**     | 用户只输入 `"一只柴犬"`（4 个字），缺少比例（如 2 头身大头 Q 版）、线条粗细、平涂赛璐璐（Cel-shaded）等强风格锚点，模型默认画出毛发细腻的写实照片风，转成拼豆全是噪点碎豆。    |
-| **不同厂商吃不同的 Prompt 方言**   | OpenAI / Gemini 适合自然语言正向描述，而通义万相 / 豆包 / Kolors / FLUX 需要中英混合风格词或独立的 `negative_prompt` 字段，一套静态模板通吃所有模型效果必然打折。              |
-| **开盲盒无兜底（一次不过就废片）** | 缺少生成后的自动裁边与拼豆可拼性质检——明明只需要自动裁掉外圈留白或切到重绘模式就能救活的图，直接原样推给了用户。                                                               |
+1. **标准转图台**：清晰插画 / 图标 → 快速转拼豆图纸 + 豆仓有货选色。
+2. **AI 洗图与萌化台**（原「AI 创作」转型）：专攻 **豆包/网图伪像素洗净** + **真宠/人像照片平涂萌化重构** + **局部救火精修**。
+3. **实拍识豆还原台**（新增裂变利器）：拍拼豆板上的半成品或熨烫成品 → 逆向还原标准色号图纸（详见 **[《实拍拼豆板逆向还原图纸设计规范》](board-scan-spec.md)**）。
 
 ---
 
-## 三、 技术选型结论：做「提示词管理」还是接入「Harness」？
+## 三、 「AI 洗图与来图萌化台」详细技术与交互设计
 
-**结论：不能二选一，必须「结构化提示词管理（管上限） + 拼豆专用生成质检 Harness（保下限）」协同建设，且优先落地轻量高收益的本地 Harness 闭环。**
+### 1. 整体交互重构（告别聊天框，改为「洗图工作台」）
 
-两者的职责边界与收益对比如下：
+砍掉原有的多轮文字闲聊对话框，改为**以图片为中心**的三步式面板：
 
-| 维度               | 提示词管理（Prompt Studio / 风格路由 / LLM 扩写）                                                                | 拼豆生成评测 Harness（在线自愈管线 + 离线基准评测）                                                             |
-| :----------------- | :--------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
-| **解决什么问题**   | 让上游大模型**一开始就画出适合拼豆的构图与平涂大色块**（大头比例、粗闭合轮廓、纯色底、少渐变）。                 | 拦截上游发挥不稳定的废片，**自动裁切放大主体、自动调优转豆参数择优**，并用量化指标对比哪个模型/提示词真正好用。 |
-| **单独使用的局限** | 大模型具有随机性，再好的 Prompt 也有 20%~30% 概率画小主体、带阴影或产生细碎断连。                                | 如果原图本身是复杂写实油画风，再强的后处理 Harness 也变不出干净可爱的 Q 版大头挂件。                            |
-| **额外 API 成本**  | 风格预设卡 **¥0**；可选接入轻量文本模型（如 DeepSeek-V3 / 豆包 Lite / Gemini Flash）做意图扩写 **< ¥0.002/次**。 | 在线几何质检与自动裁边调参全部复用豆格本地算法，**API 成本 ¥0**；离线跑批仅在研发调优阶段消耗测试额度。         |
-| **预期成稿率提升** | 约 **35% → 65%**                                                                                                 | 叠加后可达 **85% ~ 92%**                                                                                        |
-
-> **一句话原则**：不要引入笨重通用的第三方 LLM Agent 框架当 Harness；豆格最大的壁垒恰恰是 `src/algorithm/` 里已经写好的连通性检测（`structure`）、高对比细节存活率（`size-advice`）和感知色差（`color`）——**用豆格自己的物理拼豆引擎做 Deterministic Critic（确定性质检裁判），才是最懂拼豆的专属 Harness。**
+- **左栏：来图输入与优化模式选择**
+  1. **上传待优化原图**（照片 / 豆包生成图 / 表情包 / 模糊网图）；
+  2. **零成本借力入口 ——「还没有图？领拼豆生图咒语」按钮**：
+     - 点击弹出 **《豆包 / 即梦高成稿率咒语锦囊》**（按“Q版宠物挂件 / 大头情侣头像 / 游戏像素道具”分类，用户选定格数如 24×24 后一键复制专属结构化提示词 → 去豆包免费生图 → 传回豆格一键洗成真图纸）；
+  3. **三大优化模式切换**：
+     - **模式 A：伪像素 / 插画极速洗图（纯本地算法 · 免费无限次）**
+     - **模式 B：真宠 / 人像平涂萌化重构（AI 图生图 Img2Img · 核心消耗点数 / BYOK）**
+     - **模式 C：模糊线稿 / 低清网图清晰化补线（AI 轻度重绘 · 消耗少量点数 / BYOK）**
+- **右栏：Before / After 滑动对比与可拼性体检卡**
+  - 实时对照「普通直转效果」vs「洗图/萌化后效果」，展示 **有效豆数、色号种数、连通块数、细连接风险提示**，满意后一键「进入像素编辑（自动带垫图）」。
 
 ---
 
-## 四、 拼豆 AI 质量提升完整架构设计（Prompt + Harness 双引擎方案）
+### 2. 模式 A：伪像素 / 网图极速洗净管线（纯本地 Craft Harness，0 算力成本）
 
-整体流水线从原先的「单步直调」升级为 **4 阶段闭环管线**：
+专门解决小红书最高频需求——“把豆包/Midjourney 生成的伪像素图或带白边插画洗成干净真图纸”。核心代码落于新建模块 `src/algorithm/craft-harness.ts`：
 
 ```text
-[用户输入一句话 + 选风格卡]
-         │
-         ▼
-┌──────────────────────────────────────────────────────────┐
-│ Stage 1: Prompt Registry & Compiler（提示词编排与扩写层）   │
-│  · 拼豆专属风格卡（Q版大头挂件 / 真像素画 / 宠物萌化 / 插画）│
-│  · 可选轻量 LLM 扩写：砍掉细碎背景，按格数裁剪视觉元素数量    │
-│  · 厂商方言路由：正向肯定句式 + 原生 negative_prompt 分离    │
-└──────────────────────────────────────────────────────────┘
-         │  调用 ImageProviderAdapter
-         ▼
-┌──────────────────────────────────────────────────────────┐
-│ Stage 2: Subject Auto-Trim & Normalize（主体自动裁边满框）  │
-│  · 自动外框背景剥离 → 计算前景 Bounding Box                │
-│  · 按目标格数留 1 格安全边距自动居中放大（解决主体过小五官糊） │
-└──────────────────────────────────────────────────────────┘
-         │  送入 Web Worker 多参数候选评估
-         ▼
-┌──────────────────────────────────────────────────────────┐
-│ Stage 3: Bead Craft Gate（拼豆可拼性确定性质检器）          │
-│  · 5 维打分 CraftScore：背景干净度 / 主体占空比 / 一体连通度 │
-│    / 五官高对比锚点存活率 / 孤立碎豆率                      │
-│  · 本地零成本自愈：自动在多组 bgTolerance / snap / 模式间择优 │
-└──────────────────────────────────────────────────────────┘
-         │
-         ▼
-[输出最优拼豆图纸 + 可拼性体检标签] ◄─── 离线 Benchmark Harness 持续回归打分
+[用户上传豆包伪像素图 / 插画]
+       │
+       ▼
+1. Subject Auto-Trim（主体自动去留白满框）
+   · 扫描四角与外框连通背景，提取前景有效像素包围盒 [minX, minY, maxX, maxY]
+   · 若主体面积占比 < 60%，自动计算最优 Frame { x, y, zoom } 裁掉外圈空白，四周仅留 1 格呼吸边
+       │
+       ▼
+2. Grid Periodicity & Walk-Cuts（伪像素识别与切线吸附）
+   · 调用 detectPixelGrid 自动识别原图隐含逻辑格数（如识别出豆包实际画的是 34×38 格）
+   · 开启 snapSupersampledDetail 吸附不等宽像素块，切掉 1px 抗锯齿模糊缝隙
+       │
+       ▼
+3. Multi-Candidate CraftScore Gate（本地多参数并行打分择优）
+   · Worker 内快速跑 4 组候选组合（标准精细 / 重绘闭合描边 / 自动背景容差 28 / 最少豆数 3）
+   · 按 5 维可拼性指标自动选出最高分方案作为默认结果
 ```
 
-### 模块 1：结构化提示词管理（`src/studio/prompt-registry.ts` + 可选服务端扩写）
+#### 五维确定性可拼性评分 `CraftScore`（0～100 分）
 
-1. **内置 4 张「拼豆高成稿率风格卡」（前端零门槛点选）**
-   - **`chibi-pendant`（Q 版大头挂件 · 默认推荐）**：强制 `1.5~2 头身大头比例、正面居中、粗黑闭合外轮廓、赛璐璐平涂无渐变（flat cel-shading）、大眼高光简化、纯白无投影底`。
-   - **`pixel-sprite`（原生像素风精灵）**：强制 `16-bit 复古游戏像素角色、硬边缘等宽色块、无抗锯齿虚化`，生成后自动开启 `snap: true`（`grid-snap` 网格吸附）。
-   - **`pet-badge`（真宠照片转萌系章 · 参考图模式）**：保留宠物核心毛色分区（如橘白分界、柴犬豆眉）与配饰，将写实毛发归纳为干净几何色块。
-   - **`poster-art`（大幅装饰色块画 · 64 格+）**：扁平丝网版画/剪纸插画风，色阶控制在 12~20 色，适合大板装裱。
-
-2. **正向 / 负向提示词物理分离（扩展 `ImageProviderAdapter`）**
-   - 在 `NormalizedImageReq` 中正式拆分 `prompt`（纯正向视觉描述）与 `negativePrompt`（负面排除项）：
-     - 对支持原生负向词的厂商（**火山豆包、通义万相、SiliconFlow Kolors**）：通过 API 原生 `negative_prompt` 字段传入 `"文字, 水印, 签名, 网格线, 塑料豆粒圆孔, 复杂背景, 地面阴影, 模糊, 噪点, 渐变光晕, 细碎发丝"`；
-     - 对仅接收单段文本的模型（**GPT Image 1、Gemini Flash Image**）：自动转换为正向肯定约束（`"Isolated single subject on solid pure #FFFFFF background, flat solid color blocks, clean bold closed outlines, zero drop shadow"`），彻底杜绝“不要某某”引发的反向注意力污染。
-
-3. **可选「轻量 LLM 拼豆提示词改写器」（Prompt Rewriter）**
-   - 当用户输入极短口语（`< 15` 字，如 `"宇航员小狗"`）时，后端可先调一次毫秒级超低成本文本接口（成本约 ¥0.001），按目标格数重写主体细节密度：
-     - 若 `size <= 28`（小挂件）：指示 LLM **最多只保留 3 个核心大块视觉特征**（宇航头盔圆框 + 小狗大耳朵 + 橙色宇航服圆肚），主动删掉国旗徽章、管线按钮等在 24 格下必糊成噪点的微缩细节。
-
-### 模块 2：在线自愈 Harness（`src/algorithm/craft-harness.ts` —— 零额外 API 成本）
-
-这是让现有模型画质立竿见影变清晰的关键一步，完全在本地毫秒级完成：
-
-1. **主体自动居中满框（Subject Auto-Trim）**
-   - 对 AI 返回的 1024×1024 原图先做一次快速外框背景扫描，提取前景像素的最小包围盒 `[minX, minY, maxX, maxY]`；
-   - 如果前景面积占画面不足 **55%**（AI 常见的四周留大片白边问题），自动换算出等效的 `Frame { x, y, zoom }` 将主体放大至占画布 **82%~88%**（四周恰好留 1 格呼吸边），再送入拼豆引擎！仅这一步就能让 24 格小挂件的五官有效像素提升 **2~3 倍**。
-
-2. **5 维确定性可拼性评分（`evaluateCraftScore`）与本地多参数择优**
-   对同一张 AI 原图，Worker 利用缓存快速评估 3~4 组后处理组合（如 `bgTolerance: 0 vs 28`、`snap: false vs true`、`Mode 7 精细像素化 vs Mode 8 像素画重绘`），按以下公式打分自动选出最高分图纸作为默认预览：
-   - **边框净空分（25%）**：图像最外一圈格子背景剔除干净度（防止整张方板铺满灰白底豆）；
-   - **占空健康分（20%）**：有效豆数占比落在 `[0.28, 0.72]` 区间得满分（过空则主体太碎，过满则背景未去净）；
-   - **结构连通分（25%，挂件模式权重翻倍）**：基于 `structure(grid, w)`，单连通块且 `weak` 脆弱单豆桥最少者高分；
-   - **细节存活分（15%）**：复用 `size-advice.ts` 的高对比边沿锚点召回率，确保眼睛/高光未在缩放中丢失；
-   - **色块整洁分（15%）**：非锚点单颗孤立杂色（Confetti）占比越低分越高。
-   - _兜底策略_：只有当本地自愈后最高 `CraftScore` 仍低于硬及格线（例如整图全黑/全空或严重碎裂为 10+ 块）时，才提示用户免费重试或由后台自动补发一次修正生成。
-
-### 模块 3：离线模型与提示词评测 Harness（`scripts/ai-harness-eval.mjs`）
-
-为了不再靠“手敲几个词肉眼感觉好不好”来调优 AI，在仓库建立标准化评测脚本：
-
-1. **黄金评测基准集（`docs/benchmarks/prompts-v1.json`，30 条代表性用例）**
-   - 覆盖 5 大高频真实场景：
-     - 动物萌宠挂件（橘猫、柴犬、帕恰狗风小狗、三花猫）× 24 格 / 8 色
-     - Q 版人物头像（双马尾少女、戴眼镜男生、古风汉服娃娃）× 32 格 / 12 色
-     - 游戏/徽章道具（像素宝剑、魔法药水瓶、小蘑菇、圣诞树）× 24 格 / 10 色
-     - 复杂避坑压力题（白色萨摩耶在白底上、深色黑猫五官保留、带透明玻璃罩的小花）
-     - 大幅装饰风景（海边日落灯塔、星空鲸鱼）× 64 格 / 20 色
-2. **自动化跑批与横向对比报告**
-   - 命令示例：`node scripts/ai-harness-eval.mjs --providers Volcengine,SiliconFlow,OpenAI --suite prompts-v1`
-   - 自动跑完「Prompt 编译 → 调模型生图 → Auto-Trim → 转拼豆 → 计算 `CraftScore` 五维指标 + 耗时 + 单张成本」，生成一份静态可视化的 **`ai-benchmark-report.html`**（并排展示各模型的 AI 原图、24 格拼豆实效图、连通块数、实际耗豆颗数与综合得分）。
-   - 每次修改 Prompt 模板或上线新厂商模型前跑一遍，直接用分数和并排图纸决定哪个模型担当“轻量草稿档”、哪个担当“精细成稿档”。
+1. **外框净空分（25 分）**：开启去底后，画板最外圈格子为空的比例（防止米灰底色残留铺满整板）；
+2. **主体饱满分（20 分）**：非空豆占比处于黄金区间（挂件 `32%～72%`，避免主体缩成一团豆泥）；
+3. **结构一体分（25 分，挂件模式加权）**：调用 `structure(grid, w)`，单连通块（`parts.length === 1`）且脆弱单豆桥（`weak.length`）最少者得高分；
+4. **五官锚点存活分（15 分）**：对比高清参考格，高对比暗部（眼睛/鼻尖）与高光点未被吞没的比例；
+5. **色块纯净分（15 分）**：非锚点单颗孤立杂豆（Confetti）占比越低得分越高。
 
 ---
 
-## 五、 项目后续整体演进规划（Roadmap）
+### 3. 模式 B：真宠 / 人像平涂萌化重构管线（受控 Img2Img + 方言适配）
 
-建议按 **「先打磨 AI 成稿质量 → 再打通点数收费闭环 → 最后扩展云同步与耗材生态」** 分四阶段推进：
+专门解决普通算法永远做不到的事——把毛发杂乱的真实猫狗/人物生活照，重构为**保留特征但色块干净、粗轮廓闭合的 Q 版拼豆底稿**。
 
-### Phase 1：落地 AI 提示词编排与本地 Craft Harness（当前最优先 · 预计 2~3 天）
+#### (1) 前置本地预处理（省 Token、保特征、护隐私）
 
-- [ ] 新增 `src/studio/prompt-registry.ts`：上线 4 张拼豆专属风格预设卡，在 `AIStudio` 输入框上方提供一键切换；
-- [ ] 升级 `server/providers.mjs`：分离 `prompt` 与 `negativePrompt`，按 OpenAI / Gemini / 豆包 / 通义万相 / Kolors 各自最佳方言组装参数；
-- [ ] 新增 `src/algorithm/craft-harness.ts`：实现 **AI 原图主体自动裁边满框（Auto-Trim）** + **5 维 `CraftScore` 本地多参数择优**，彻底解决“主体太小糊脸”和“灰底去不干净”；
-- [ ] 新增离线评测脚本 `scripts/ai-harness-eval.mjs` 与首批黄金测试用例，用真实数据选定主力生图模型（如豆包 Seedream + Gemini Flash Image 组合）。
-- [ ] 升级离线演示图（`ai-demo.ts`）：提供按关键词匹配的 3~4 组精美内置像素/平涂示例稿，并在界面显著提示“当前为离线示例，配置服务后可自由生成任意内容”，避免测试误解。
+- 上传照片后先在浏览器本地完成主体居中裁剪与分辨率规整（最长边压缩至 `1024px` PNG/WebP，剥离 EXIF 地理位置等全部拍摄隐私元数据）。
 
-### Phase 2：平台点数计费真闭环与兑换码冷启动（预计 3~5 天）
+#### (2) 受控 Img2Img 预设风格卡（`src/studio/prompt-registry.ts`）
 
-- [ ] 将 `PlatformAI` UI 从顶部独立折叠框无缝融入 `AIStudio` 模式切换（`官方点数生成` / `本机自带密钥` / `离线示例`）；
-- [ ] 在 `server/platform` 中增加 **分档定价策略**（草稿档 5 点 / 精细改绘档 15 点）与 **全局日预算熔断保护**；
-- [ ] 新增 **卡密 / 兑换码充值表与核销接口**，无需复杂企业支付资质即可通过小红书/淘宝自动发卡快速验证真实付费转化。
+不让用户手写复杂提示词，仅提供 **3 张强约束重构卡** + **1 行可选保留特征备注**（如 `"保留额头三花斑纹和红项圈"`）：
 
-### Phase 3：实拼体验深化与多品牌耗材导购（预计 1~2 周）
+| 预设卡 ID    | 名称             | 核心视觉重构指令（针对拼豆落格专门调优）                                                                                                       | 适用场景                        |
+| :----------- | :--------------- | :--------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------ |
+| `pet-chibi`  | **萌宠大头章**   | 提取动物毛色分界、耳朵形状与配饰；归纳为 6～10 种纯平涂色块（flat cel-shading），闭合粗黑外轮廓，圆润放大双眼，纯白干净底 `#FFFFFF` 无地面投影 | 猫狗/小宠生活照做 24～36 格挂件 |
+| `portrait-q` | **Q 版半身头像** | 保留发型轮廓、发色、眼镜与服装领口特征；转为 2 头身日系扁平矢量贴纸风，面部零阴影杂色，五官简化高对比，纯白底                                  | 情侣照、爱豆照、头像挂件        |
+| `line-clean` | **糊图修线去杂** | 严格保持原图构图与比例不变（高图像忠实度），仅清除 JPEG 噪点、渐变杂光与模糊抗锯齿，将色块拉平并补齐断开的轮廓黑线                             | 模糊网图、老旧表情包、截图修复  |
 
-- [ ] **多品牌色号对照视图**：在保持内部 MARD 221 基准编码不变的前提下，在备料与打印页支持切换显示 COCO、漫漫、盼盼、咪小窝、Artkal/Perler 对应参考色号；
-- [ ] **施工级打印导出升级**：支持多页拼接咬合辅助线、按色号高亮单色跟拼打印页、1:1 实物尺寸校准尺；
-- [ ] **缺豆一键补货联动**：在豆仓「缺豆清单」支持一键生成清晰的店铺配豆清单文本 / 合作豆店导购入口。
+#### (3) 多厂商 `ImageProviderAdapter` 图生图升级（`server/providers.mjs`）
 
-### Phase 4：账号云同步与线下 DIY 门店专业版（中长期商业扩张）
+将原有的通用生图接口收紧为**专精图生图（Img2Img / Multimodal Edit）**：
 
-- [ ] 推出可选的轻量账号登录与作品库/豆仓云端同步（本地优先，离线照常可用，联网增量同步手机与平板）；
-- [ ] 推出面向线下自助拼豆店的 **门店工作台模式**（锁定门店现货色板、扫码平板纯净跟拼视图、打印图纸自定义门店品牌角标与库存低水位预警）。
+- **正向与负向物理分离**：
+  - 支持原生 `negative_prompt` 的厂商（火山豆包 SeedEdit、阿里百炼万相图像编辑、SiliconFlow Kolors）：通过 `negative_prompt` 字段显式排除 `"写实毛发纹理, 摄影景深模糊, 渐变阴影, 地面投影, 塑料拼豆圆孔网格, 文字水印, 复杂背景"`；
+  - 多模态指令修图厂商（`Gemini 2.5 Flash Image`、`OpenAI gpt-image-1`）：采用纯正向肯定结构化指令 + 原生 `background: "transparent"`（小挂件直出透明通道免抠图）。
+- **后置自动接力模式 A**：AI 重构出的干净平涂图返回浏览器后，**自动串联模式 A（Subject Auto-Trim 自动满框 + `CraftScore` 择优转豆）**，确保最终落到网格上的每一颗豆都干净利落。
+
+---
+
+### 4. 离线评测基准 Harness（`scripts/ai-harness-eval.mjs`）
+
+在研发侧建立不依赖主观感觉的自动化评测脚本：
+
+- 准备 20 张授权/合成的典型疑难输入图（白猫躺白毯、黑狗暗光脸、豆包歪斜伪像素图、双人半身照、模糊表情包）；
+- 自动跑完「Img2Img 重构 / 本地洗图 → Auto-Trim → 转拼豆 → 输出 `CraftScore` 五维得分、连通块数、耗豆颗数与单次 API 成本」，生成并排可视化的 `ai-benchmark-report.html`，用客观数据筛选最具性价比的模型。
+
+---
+
+## 四、 「AI 洗图与来图萌化台」代码级接口契约与逐文件改造清单
+
+### 1. 本地自愈与可拼性质检接口（`src/algorithm/craft-harness.ts`）
+
+纯函数模块，零外部依赖，负责前景包围盒自动满框裁剪（`autoTrimFrame`）与 5 维确定性可拼性评分（`evaluateCraftScore`）：
+
+```ts
+import type { Frame } from "../render/render";
+import type { Config } from "./runner";
+
+export type TrimResult = {
+  trimmed: boolean; // 是否触发了自动去留白放大
+  occupancyBefore: number; // 原始前景像素面积占比 (0..1)
+  frame: Frame; // 自动换算后的居中满框取景参数（四周留 1 格呼吸边）
+  detectedGrid?: {
+    // 若同时检测到规则伪像素网格则返回建议格数
+    cols: number;
+    rows: number;
+    confidence: number;
+  };
+};
+
+export type CraftScoreBreakdown = {
+  total: number; // 综合总分 0..100
+  borderCleanliness: number; // 外框净空分 0..25
+  subjectOccupancy: number; // 主体饱满分 0..20
+  connectivity: number; // 结构一体分 0..25（单块无细桥满分）
+  featureSurvival: number; // 五官高对比锚点存活分 0..15
+  colorPurity: number; // 色块纯净无孤立碎豆分 0..15
+  partsCount: number; // 连通分量数
+  weakBridges: number; // 单格脆弱连接数
+  confettiCount: number; // 非锚点单颗杂豆数
+};
+
+export type HarnessCandidate = {
+  label: string; // 例如 "标准洗图" | "闭合描边重绘" | "强力去灰底"
+  cfg: Config;
+  modeIndex: 7 | 8 | 9;
+  grid: number[];
+  score: CraftScoreBreakdown;
+};
+
+// 扫描 RGBA 缓冲区外框连通背景，计算将前景放大至目标画布 84% 占比的 Frame
+export function autoTrimSubjectFrame(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  targetW: number,
+  targetH: number,
+): TrimResult;
+
+// 计算单张拼豆矩阵的 5 维可拼性评分（可选传入更高分辨率参考格评估五官存活率）
+export function evaluateCraftScore(
+  grid: number[],
+  w: number,
+  h: number,
+  options: {
+    isPendant: boolean;
+    removeBg: boolean;
+    referenceChart?: { w: number; h: number; grid: number[] };
+  },
+): CraftScoreBreakdown;
+
+// 从同一原图的多组转图候选中选出 CraftScore 最高的一组
+export function pickBestCraftCandidate(
+  candidates: readonly HarnessCandidate[],
+): HarnessCandidate;
+```
+
+### 2. 风格重构卡与豆包咒语锦囊契约（`src/studio/prompt-registry.ts`）
+
+```ts
+export type RestyleCardId = "pet-chibi" | "portrait-q" | "line-clean";
+
+export type RestyleCard = {
+  id: RestyleCardId;
+  title: string;
+  subtitle: string;
+  recommendedMaxColors: number;
+  buildPrompts: (opts: {
+    size: number;
+    isPendant: boolean;
+    keepNote?: string; // 用户填写的单行特征保留备注，如 "保留红项圈和左耳白斑"
+    dialect: "affirmative" | "split_negative";
+  }) => {
+    prompt: string; // 纯正向重构指令
+    negativePrompt?: string; // 原生负向排除词（仅供 split_negative 方言厂商）
+  };
+};
+
+export type ExternalSpellTemplate = {
+  id: string;
+  category: "萌宠挂件" | "Q版头像" | "像素道具" | "装饰小画";
+  title: string;
+  previewHint: string;
+  renderCopyText: (size: number, subjectPlaceholder: string) => string;
+};
+
+export const RESTYLE_CARDS: readonly RestyleCard[];
+export const EXTERNAL_SPELLS: readonly ExternalSpellTemplate[];
+```
+
+### 3. 后端 `ImageProviderAdapter` 协议扩展（`server/providers.mjs` & `server/ai.mjs`）
+
+- **`/api/studio/generate` 请求体新增可选字段**：
+  ```ts
+  type StudioGenerateBody = {
+    prompt: string;
+    negativePrompt?: string; // 新增：物理分离的负向提示词（<= 600 字符）
+    image: string; // 图生图模式下必填（经本地压缩 <= 1024px 的 PNG/JPEG/WebP DataURL）
+    strength?: number; // 可选重绘幅度 0.25..0.85（line-clean 用 0.35，pet-chibi 用 0.68）
+    transparent?: boolean;
+    confirm: true;
+  };
+  ```
+- **各厂商适配器方言映射规则**：
+  - `OpenAI`（`gpt-image-1`）：走 `/images/edits` `multipart/form-data`，忽略 `negativePrompt`（前端已按 `dialect: "affirmative"` 编译纯正向指令），挂件模式传 `background: "transparent"`；
+  - `Gemini`（`gemini-2.5-flash-image`）：走 `:generateContent` 传入 `[textPart, inlineDataPart]`；
+  - `Volcengine`（豆包 SeedEdit / 图生图接入点）与 `SiliconFlow`（`Kwai-Kolors/Kolors`）：将 `negativePrompt` 与 `image` / `strength` 映射至对应 JSON 字段；
+  - `DashScope`（通义万相图像编辑 `wanx2.1-imageedit`）：走异步任务提交 + 现有白名单轮询器。
+
+### 4. 逐文件改造清单
+
+| 文件路径                                 | 改动类型 | 具体修改内容                                                                                                                                                        |
+| :--------------------------------------- | :------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/algorithm/craft-harness.ts`         | **新增** | 实现 `autoTrimSubjectFrame`、`evaluateCraftScore`、`pickBestCraftCandidate`                                                                                         |
+| `src/studio/prompt-registry.ts`          | **新增** | 实现 3 张受控 Img2Img 萌化重构卡（`RESTYLE_CARDS`）与豆包/即梦咒语锦囊模板（`EXTERNAL_SPELLS`）                                                                     |
+| `server/providers.mjs` & `server/ai.mjs` | **修改** | 支持 `negativePrompt` 与 `strength` 参数透传，并在 `/api/studio/options` 返回厂商 `dialect` 类型                                                                    |
+| `src/studio/AIStudio.tsx`                | **重构** | 从多轮文生图聊天室改为「AI 洗图与来图萌化台」：模式 A（本地免费极速洗图）+ 模式 B（照片 AI 萌化重构）+ 咒语锦囊弹窗 + Before/After 滑动对照与 `CraftScore` 体检徽章 |
+| `scripts/ai-harness-eval.mjs`            | **新增** | 离线批量评测脚本，输出多模型/多参数 `CraftScore` 与成本横向对比 HTML 报告                                                                                           |
+| `tests/craft-harness.test.mjs`           | **新增** | 验证小主体自动满框裁剪、5 维 `CraftScore` 排序（连通无碎色稿得分高于碎裂残留背景稿）及咒语编译回归                                                                  |
+
+---
+
+## 五、 全项目分阶段落地路线图（Updated Roadmap）
+
+### Phase 1：上线「实拍拼豆板逆向还原图纸」（纯前端零成本 · 裂变获客首选）
+
+- [ ] 实现 `src/algorithm/board-scan.ts`：四角单应性透视拉直（3×3 Homography）、圆环避孔去反光采样、空钉 vs 白豆环孔分类器、二维光照阴影拉平与一键锚点豆白平衡校色（详见 **[board-scan-spec.md](board-scan-spec.md)**）；
+- [ ] 实现 `src/studio/BoardScan.tsx`：首页新增「实拍还原图纸」入口，提供带局部放大镜的四角对齐框、板规快选（`29×29` / `52×52`）与实时识别微调，一键转入画布补全或分享。
+
+### Phase 2：将「AI 创作」改造为「AI 洗图与来图萌化台」
+
+- [ ] 新增 `src/algorithm/craft-harness.ts`：落地 **主体自动裁边满框（Auto-Trim）** 与 **5 维 `CraftScore` 本地多参数自动择优**；
+- [ ] 新增 `src/studio/prompt-registry.ts`：内置「豆包/即梦拼豆生图咒语锦囊」+ 3 张受控 Img2Img 萌化重构卡，升级 `providers.mjs` 支持正负向方言分离；
+- [ ] 重构 `src/studio/AIStudio.tsx` 为「AI 洗图与萌化台」（伪像素免费极速洗图 + 照片平涂萌化重构 Before/After 对照）。
+
+### Phase 3：点数兑换闭环与多品牌耗材联动
+
+- [ ] 在 `server/platform` 按重构档位定价（伪像素本地洗图 **0 点免费**；照片 AI 萌化重构 **10 点/次**），接入卡密/兑换码核销快速跑通早期变现；
+- [ ] 备料与导出页增加多品牌参考色号切换（MARD / COCO / 漫漫 / 盼盼 / 咪小窝 / Artkal / Perler）与施工级多页拼接打印校准线。
+
+### Phase 4：云端同步与线下自助拼豆店 SaaS 版
+
+- [ ] 可选账号登录与跨设备（电脑修图 + 手机/平板跟拼）增量云同步；
+- [ ] 线下门店专业版（锁定门店现货色卡、顾客扫码纯净跟拼模式、打印页定制门店品牌角标与库存预警）。
