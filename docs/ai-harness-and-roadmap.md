@@ -170,7 +170,13 @@ export type HarnessCandidate = {
   score: CraftScoreBreakdown;
 };
 
-// 扫描 RGBA 缓冲区外框连通背景，计算将前景放大至目标画布 84% 占比的 Frame
+// 扫描 RGBA 缓冲区外框连通背景，计算将前景放大至目标画布 84% 占比的 Frame。
+// 【关键数学红线】：必须严格匹配 src/render/frame.mjs 的 drawFrame() 坐标变换！
+// 在 frame.mjs 中：scale = Math.min(cw / w, ch / h) * zoom, a = w * scale, left = (cw - a) * (a > cw ? frame.x : 0.5)。
+// 因此将包围盒中心 (cx, cy) 对齐画布中心时，反解公式必须为：
+//   frame.x = a > cw ? clamp01((cx * scale - cw / 2) / (a - cw)) : 0.5
+//   frame.y = b > ch ? clamp01((cy * scale - ch / 2) / (b - ch)) : 0.5
+// 且 zoom 须限制在 [1, 10] 内（对齐 model.ts readWork 的校验上界 10）。
 export function autoTrimSubjectFrame(
   rgba: Uint8ClampedArray,
   width: number,
@@ -179,7 +185,10 @@ export function autoTrimSubjectFrame(
   targetH: number,
 ): TrimResult;
 
-// 计算单张拼豆矩阵的 5 维可拼性评分（可选传入更高分辨率参考格评估五官存活率）
+// 计算单张拼豆矩阵的 5 维可拼性评分：
+// 【关键红线】：内部必须调用升级后的非递归 structure(grid, w, 128)（不可调默认 36 上限版，否则 >36 格返回空）；
+// - 当 isPendant = true（16~36 格）：要求 parts.length === 1 且严罚 weak 单豆细桥；
+// - 当 isPendant = false（大板平铺画）：允许多个面积 >= 6 的主体块，结构分仅惩罚面积 <= 2 的意外孤立浮豆碎片。
 export function evaluateCraftScore(
   grid: number[],
   w: number,
@@ -243,22 +252,27 @@ export const EXTERNAL_SPELLS: readonly ExternalSpellTemplate[];
     confirm: true;
   };
   ```
-- **各厂商适配器方言映射规则**：
-  - `OpenAI`（`gpt-image-1`）：走 `/images/edits` `multipart/form-data`，忽略 `negativePrompt`（前端已按 `dialect: "affirmative"` 编译纯正向指令），挂件模式传 `background: "transparent"`；
-  - `Gemini`（`gemini-2.5-flash-image`）：走 `:generateContent` 传入 `[textPart, inlineDataPart]`；
-  - `Volcengine`（豆包 SeedEdit / 图生图接入点）与 `SiliconFlow`（`Kwai-Kolors/Kolors`）：将 `negativePrompt` 与 `image` / `strength` 映射至对应 JSON 字段；
-  - `DashScope`（通义万相图像编辑 `wanx2.1-imageedit`）：走异步任务提交 + 现有白名单轮询器。
+- **各厂商适配器真实图生图（Img2Img）协议差异映射（严禁全部混用 `/images/edits` multipart）**：
+  - `OpenAI`（`gpt-image-1`）：走 `POST /v1/images/edits`（`multipart/form-data`，字段 `image` + `prompt` + 可选 `background: "transparent"`），不传 `negativePrompt`（前端按 `dialect: "affirmative"` 编译纯正向指令）；
+  - `Gemini`（`gemini-2.5-flash-image`）：走 `POST :generateContent` JSON，传入 `[textPart, inlineDataPart]`；
+  - `Volcengine`（豆包 `doubao-seededit-3-0-i2i-250628` 或图生图 `ep-` 接入点）：**无 `/images/edits` 接口**！必须走 `POST /api/v3/images/generations`（`application/json`），传入 `{ model, prompt, image: "data:image/png;base64,...", response_format: "b64_json", size: "adaptive" }`；
+  - `SiliconFlow`（`Kwai-Kolors/Kolors`）：同样走 `POST /v1/images/generations`（`application/json`），传入 `{ model, prompt, negative_prompt: negativePrompt, image: "data:image/png;base64,..." }`；
+  - `DashScope`（通义万相）：当前仅文生图 `wanx2.1-t2i-*` 无需公网 OSS 中转，图生图因上游要求公网可访问 `base_image_url` 默认标记 `referenceImage: false`。
+- **平台 Worker 租约超时保护（`server/platform/core.mjs`）**：
+  - 开启真实 `providerConfig` 时，需将默认 `leaseMs = 30_000` 提升至 `120_000`（120 秒），并向 `liveAdapter.generate` 传入 `AbortSignal.timeout(leaseMs - 5_000)`，防止慢速生图超过 30 秒租约导致 `terminal('succeeded')` 因租约过期更新失败或被并发 Worker 误判 `unknown`。
 
 ### 4. 逐文件改造清单
 
-| 文件路径                                 | 改动类型 | 具体修改内容                                                                                                                                                        |
-| :--------------------------------------- | :------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `src/algorithm/craft-harness.ts`         | **新增** | 实现 `autoTrimSubjectFrame`、`evaluateCraftScore`、`pickBestCraftCandidate`                                                                                         |
-| `src/studio/prompt-registry.ts`          | **新增** | 实现 3 张受控 Img2Img 萌化重构卡（`RESTYLE_CARDS`）与豆包/即梦咒语锦囊模板（`EXTERNAL_SPELLS`）                                                                     |
-| `server/providers.mjs` & `server/ai.mjs` | **修改** | 支持 `negativePrompt` 与 `strength` 参数透传，并在 `/api/studio/options` 返回厂商 `dialect` 类型                                                                    |
-| `src/studio/AIStudio.tsx`                | **重构** | 从多轮文生图聊天室改为「AI 洗图与来图萌化台」：模式 A（本地免费极速洗图）+ 模式 B（照片 AI 萌化重构）+ 咒语锦囊弹窗 + Before/After 滑动对照与 `CraftScore` 体检徽章 |
-| `scripts/ai-harness-eval.mjs`            | **新增** | 离线批量评测脚本，输出多模型/多参数 `CraftScore` 与成本横向对比 HTML 报告                                                                                           |
-| `tests/craft-harness.test.mjs`           | **新增** | 验证小主体自动满框裁剪、5 维 `CraftScore` 排序（连通无碎色稿得分高于碎裂残留背景稿）及咒语编译回归                                                                  |
+| 文件路径                                         | 改动类型                | 具体修改内容与 E2E 兼容红线                                                                                                                                                                                                                                                            |
+| :----------------------------------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/algorithm/structure.ts`                     | **修改**                | 改为 `Int32Array` 显式栈非递归迭代式 Tarjan 算法，签名扩展 `maxDim = 36`，供大板传 `maxDim = 128` 安全调用                                                                                                                                                                             |
+| `src/algorithm/craft-harness.ts`                 | **新增**                | 实现 `autoTrimSubjectFrame`（严格对齐 `frame.mjs` 反解公式）、`evaluateCraftScore`、`pickBestCraftCandidate`                                                                                                                                                                           |
+| `src/studio/prompt-registry.ts`                  | **新增**                | 实现 3 张受控 Img2Img 萌化重构卡（`RESTYLE_CARDS`）与豆包/即梦咒语锦囊模板（`EXTERNAL_SPELLS`）                                                                                                                                                                                        |
+| `server/providers.mjs` & `server/ai.mjs`         | **修改**                | 按厂商区分 `editTransport`（`openai_multipart` vs `json_generations_image` vs `gemini_inline`），支持 `negativePrompt` 与 `strength`                                                                                                                                                   |
+| `server/platform/core.mjs`                       | **修改**                | 真实供应商模式下自动调高 `leaseMs = 120_000` 并绑定 `AbortSignal.timeout(leaseMs - 5_000)`                                                                                                                                                                                             |
+| `src/studio/AIStudio.tsx` & `tests/ai-*.spec.js` | **重构 + 同步更新测试** | 改造为「AI 洗图与来图萌化台」时，**必须保留双栏响应式骨架（桌面左右分栏 / 390px 顶部切换）及密钥/参考图零落盘隐私契约**，并在同一提交中同步更新 `tests/ai-studio.spec.js`、`tests/ai-split.spec.js`、`tests/ai-preview-history.spec.js` 与 `tests/studio.spec.js:287-379` 的选择器断言 |
+| `scripts/ai-harness-eval.mjs`                    | **新增**                | 离线批量评测脚本，输出多模型/多参数 `CraftScore` 与成本横向对比 HTML 报告                                                                                                                                                                                                              |
+| `tests/craft-harness.test.mjs`                   | **新增**                | 验证非居中包围盒 `autoTrimSubjectFrame` 像素对齐精度、5 维 `CraftScore` 排序及咒语编译回归                                                                                                                                                                                             |
 
 ---
 

@@ -154,7 +154,10 @@ export type AnchorCalibration = {
   paletteId: number; // 用户指定的真实 MARD 色号索引 (0..220，如 H1/H7/F5)
 };
 
+export type BoardScanKind = "pegboard_wip" | "ironed_piece";
+
 export type BoardScanOptions = {
+  scanKind?: BoardScanKind; // "pegboard_wip"（带钉半成品，默认）| "ironed_piece"（已熨烫成品，平烫孔可能闭合，优先靠深色/异色桌面背景色差判空）
   emptySensitivity: number; // 空位判别灵敏度 0..100（默认 50）
   emptySeedCells?: number[]; // 用户点击「吸取空钉位」标定的已知空钉格索引列表
   anchors?: AnchorCalibration[]; // 用户点击「指认校色」标定的已知色号锚点（0~4 个）
@@ -170,7 +173,10 @@ export type BoardScanResult = {
   estimatedBoardLab: [number, number, number];
 };
 
-// Step 1a: 求解目标平面 [0, w] × [0, h] -> 原图像素坐标的 8 自由度单应性矩阵
+// 前置几何校验：验证四角按顺时针构成严格凸四边形（4 个顶点叉积同号且面积 > 64px²），防止拖拽交叉产生奇异/翻转矩阵
+export function isConvexClockwiseQuad(corners: QuadCorners): boolean;
+
+// Step 1a: 求解目标平面 [0, w] × [0, h] -> 原图像素坐标的 8 自由度单应性矩阵（非凸或退化时抛错）
 export function computeHomography(
   w: number,
   h: number,
@@ -227,25 +233,39 @@ type ScanStep = "align" | "calibrate";
 type PickMode = "none" | "pick-empty" | "pick-anchor";
 ```
 
+- **移动端大图解码与 EXIF 方向保护**：
+  - 手机直出照片常达 12MP～48MP（`4032×3024` 解码 RGBA 占 48MB，易触发 iOS WebKit Canvas 内存上限）。加载照片时须通过浏览器原生 `HTMLImageElement` / `createImageBitmap` 绘制到离屏 Canvas（现代浏览器自动应用 EXIF 旋转方向），并将最长边等比限制在 **`<= 2400 px`**（对 `52×52` 板仍提供 `~46 px/豆` 充裕采样率，内存占用 `< 23 MB`）。
 - **两阶段计算解耦（保证丝滑帧率）**：
-  - `align` 阶段拖动四角时，仅通过 SVG `<polygon>` + 透视投影公式实时绘制网格线与采样小圆环（`computeHomography` 每次 `< 0.02 ms`，60fps 零卡顿），松手或点「下一步：识别色号」时才执行一次 `warpBoardImage + extractBoardFeatures`；
+  - `align` 阶段拖动四角时，先调 `isConvexClockwiseQuad` 校验凸性，再通过 SVG `<polygon>` + 透视投影公式实时绘制网格线与采样小圆环（`computeHomography` 每次 `< 0.02 ms`，60fps 零卡顿），松手或点「下一步：识别色号」时才执行一次 `warpBoardImage + extractBoardFeatures`；
   - `calibrate` 阶段调整 `emptySensitivity`、点选 `emptySeedCells`、添加 `anchors` 或切换 `maxColors / allowedPaletteIds` 时，全部复用内存中的 `CellFeature[]` 直接调 `resolveBoardGrid`，响应时间 `< 5 ms`。
-- **转入画布作品契约**：
-  - 点击「进入像素编辑」时：
-    - 将 `warpBoardImage` 生成的正交拉直图转为本地 PNG DataURL 赋给 `work.ref`；
-    - 设置 `work.layer = { x: 0, y: 0, scale: 100, paper: 55, beads: 75, visible: false, locked: true }`（因 `warpBoardImage` 已严格按 `w × h` 正交对齐，`scale: 100, x: 0, y: 0` 天然与每一颗豆子 **1:1 像素级重合**！）；
-    - `work.origin` 记为 `"实拍还原"`，`work.spec` 自动继承所选板规（`2.6 mm` 或 `5 mm`）。
+- **转入画布作品契约（严格对齐 `src/studio/model.ts`）**：
+  - 点击「进入像素编辑」时，调用 `createWork(name, config(w, h), result.grid, "实拍还原")` 后必须精确赋值：
+    ```ts
+    work.ref = warpedDataUrl; // warpBoardImage 输出的 (w*24) × (h*24) 正交图，宽高比严格等于 w/h
+    // 注意：model.ts 中 layer() 的 scale 基准为 1（而非 100），透明度字段为 alpha（而非 paper）！
+    work.layer = {
+      ...layer(),
+      alpha: 65,
+      beads: 75,
+      visible: true,
+      locked: true,
+    };
+    work.spec = preset.spec; // "MARD · 2.6 mm" 或 "MARD · 5 mm"
+    work.bw = w; // 同步物理单板宽高，避免 52×52 小豆板在「跟拼」中被误切成 4 块 29×29 板
+    work.bh = h;
+    ```
+    因 `.paint5` 容器 `aspectRatio: w / h` 且 `.paint5 > img` 为 `inset: 0; object-fit: contain`，在 `scale: 1, x: 0, y: 0, angle: 0` 下垫图与每一颗豆子 **1:1 像素级严丝合缝**！
 
-### 3. 对现有文件的逐项改造清单
+### 3. 对现有文件的逐项改造清单（含既有 E2E 避坑）
 
-| 文件路径                      | 改动类型 | 具体修改内容                                                                                                                   |
-| :---------------------------- | :------- | :----------------------------------------------------------------------------------------------------------------------------- |
-| `src/algorithm/board-scan.ts` | **新增** | 实现 `computeHomography`、`warpBoardImage`、`extractBoardFeatures`、`resolveBoardGrid`                                         |
-| `src/studio/BoardScan.tsx`    | **新增** | 实现选板规、带 4× 放大镜（Loupe）的四角拖拽对齐器、空钉吸管与锚点校色向导弹窗                                                  |
-| `src/studio/board-scan.css`   | **新增** | 四角控制柄触控热区（`>= 44×44px`）、放大镜浮窗、低置信度虚线闪烁框样式                                                         |
-| `src/studio/Studio.tsx`       | **修改** | 在 `actions` 数组新增 `["实拍还原", ScanLine, "半成品转图纸"]`，点击时打开 `<BoardScan db={db} close={...} create={create} />` |
-| `src/studio/model.ts`         | **修改** | `Work.origin` 语义兼容 `"实拍还原"`（无需改动 `WORK_FORMAT = "douge/1"` 持久化结构）                                           |
-| `tests/board-scan.test.mjs`   | **新增** | 合成透视倾斜 + 中心黑孔 + 镜面高光 + 渐变暗影 + 暖黄偏色回归测试，并挂载到 `package.json` 的 `npm test`                        |
+| 文件路径                      | 改动类型 | 具体修改内容与避坑红线                                                                                                                                                                                                                                                                                                                      |
+| :---------------------------- | :------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/algorithm/structure.ts`  | **修改** | 将内部递归 `visit()` 重写为基于 `Int32Array` 显式栈的**非递归迭代式 Tarjan 算法**（防 128×128 爆调用栈），签名扩展为 `structure(grid: number[], w: number, maxDim = 36)`，保持默认 36 格向后兼容 `tests/structure.test.mjs`                                                                                                                 |
+| `src/algorithm/board-scan.ts` | **新增** | 实现 `isConvexClockwiseQuad`、`computeHomography`、`warpBoardImage`、`extractBoardFeatures`、`resolveBoardGrid`                                                                                                                                                                                                                             |
+| `src/studio/BoardScan.tsx`    | **新增** | 实现选板规、带 4× 放大镜（Loupe）的四角拖拽对齐器、`pegboard_wip / ironed_piece` 模式切换、空钉吸管与锚点校色向导弹窗                                                                                                                                                                                                                       |
+| `src/studio/board-scan.css`   | **新增** | 四角控制柄触控热区（`>= 44×44px`）、放大镜浮窗、低置信度虚线提示框样式                                                                                                                                                                                                                                                                      |
+| `src/studio/Studio.tsx`       | **修改** | 1) 顶栏「导入作品」旁新增「实拍还原」按钮（**注意：`tests/studio.spec.js:490` 硬断言首页 `创作方式` 按钮组为 5 项且在 390×844 首屏完整露出「最近作品」，勿直接往 `actions` 塞第 6 张大卡片**）；<br>2) 作品库筛选标签加入 `"实拍还原"`；<br>3) `Canvas` 的 `retake` 回调对 `p.origin === "实拍还原"` 路由回 `<BoardScan>`（而非 `NewWork`） |
+| `tests/board-scan.test.mjs`   | **新增** | 合成透视倾斜 + 凹四边形拦截 + 中心黑孔 + 镜面高光 + 渐变暗影 + 暖黄偏色回归测试，并挂载到 `package.json` 的 `npm test`                                                                                                                                                                                                                      |
 
 ---
 

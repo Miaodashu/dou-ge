@@ -1,0 +1,647 @@
+import { browserOptions, origin } from "./e2e-support.mjs";
+import { test, expect } from "@playwright/test";
+import { createCanvas } from "@napi-rs/canvas";
+import { readFileSync } from "node:fs";
+
+const palette = JSON.parse(readFileSync("src/assets/palette.json"));
+
+// Board geometry used by the synthetic photo below. The board is inset by 4% of
+// the frame, which is exactly where BoardScan's default corner handles start, so
+// the fixture exercises the real "upload -> confirm corners -> scan -> edit"
+// path without needing any pointer dragging to be pixel-accurate.
+const W = 8;
+const H = 8;
+const FRAME = 500;
+const INSET = Math.round(FRAME * 0.04);
+const CELL = (FRAME - INSET * 2) / W;
+
+// A fixed pattern with both colours and holes. Colours are deliberately mid to
+// dark: a near-white bead is physically indistinguishable from a bare peg at
+// this scale, so including one here would be testing the fixture's own limit
+// rather than the pipeline. (The board-size check is what produces 24 holes.)
+const PATTERN = [
+  -1,
+  "H7",
+  "A4",
+  -1,
+  "A5",
+  "C3",
+  "D2",
+  -1,
+  "G5",
+  "B6",
+  -1,
+  "H1",
+  "H7",
+  -1,
+  "A4",
+  "A5",
+  -1,
+  "E4",
+  "E6",
+  "E8",
+  "F2",
+  "F5",
+  -1,
+  "F7",
+  "H7",
+  -1,
+  "G2",
+  "G4",
+  "G6",
+  -1,
+  "C5",
+  "C7",
+];
+
+// The grid repeats the 4-row pattern twice so the board is 8x8.
+const TRUTH = [];
+for (let y = 0; y < H; y++)
+  for (let x = 0; x < W; x++) TRUTH.push(PATTERN[(y % 4) * W + x]);
+
+const TRUTH_IDS = TRUTH.map((c) =>
+  c === -1 ? -1 : Object.keys(palette).indexOf(c),
+);
+const BEADS = TRUTH_IDS.filter((v) => v >= 0).length;
+const HOLES = TRUTH_IDS.filter((v) => v < 0).length;
+
+// Render a flat-lay photo of a pegboard: light backdrop, slightly off-white
+// board, per-bead rim darkening and a dark centre hole. This mirrors what the
+// real fixtures look like and is what the scanner was tuned against.
+function photo() {
+  const canvas = createCanvas(FRAME, FRAME);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#faf8f4";
+  ctx.fillRect(0, 0, FRAME, FRAME);
+  for (let cy = 0; cy < H; cy++) {
+    for (let cx = 0; cx < W; cx++) {
+      const id = TRUTH_IDS[cy * W + cx];
+      const px = INSET + cx * CELL;
+      const py = INSET + cy * CELL;
+      const mid = CELL / 2;
+      if (id < 0) {
+        // Bare peg: a small light post, no dark hole.
+        ctx.fillStyle = "#e6e2d8";
+        ctx.fillRect(px, py, CELL, CELL);
+        ctx.beginPath();
+        ctx.arc(px + mid, py + mid, CELL * 0.15, 0, Math.PI * 2);
+        ctx.fillStyle = "#efebe2";
+        ctx.fill();
+        continue;
+      }
+      ctx.fillStyle = palette[TRUTH[cy * W + cx]];
+      ctx.beginPath();
+      ctx.arc(px + mid, py + mid, CELL * 0.47, 0, Math.PI * 2);
+      ctx.fill();
+      // Hole shadow, and a thin darker rim so the bead reads as closed.
+      ctx.beginPath();
+      ctx.arc(px + mid, py + mid, CELL * 0.14, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fill();
+    }
+  }
+  return canvas.toBuffer("image/png");
+}
+
+const btn = (p, name) => p.getByRole("button", { name, exact: true });
+const db = (p) =>
+  p.evaluate(async () => await (await import("/src/studio/model.ts")).readDB());
+async function saved(p) {
+  await expect(p.locator(".workName5 small")).toHaveText("已保存");
+}
+
+// --- AI repair fixtures ----------------------------------------------------
+//
+// The repair flow samples the *model's* returned image back onto the board, so
+// the mock has to return a flat chart rather than an arbitrary picture. Drawing
+// one disc per cell at the size gridFromRepairedImage expects (12px per cell)
+// keeps the sampler on its lattice.
+
+// A flat, front-on chart of `colors` (palette codes, -1 for an empty cell).
+function flatChart(colors, cell = 12) {
+  const canvas = createCanvas(W * cell, H * cell);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, W * cell, H * cell);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const code = colors[y * W + x];
+      if (code === -1) continue;
+      ctx.fillStyle = palette[code];
+      ctx.beginPath();
+      ctx.arc(
+        x * cell + cell / 2,
+        y * cell + cell / 2,
+        cell * 0.4,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+    }
+  }
+  return canvas.toBuffer("image/png");
+}
+
+// Connect the mock AI bridge. runRepair goes through callAI, which refuses to
+// send anything until a session token exists, so the flow under test genuinely
+// starts with the user configuring a service.
+//
+// Scoped to the nav: the workbench also offers an "AI 创作" quick action, so an
+// unscoped role query is ambiguous.
+async function connectAI(p) {
+  await p
+    .getByRole("navigation", { name: "工作室导航" })
+    .getByRole("button", { name: "AI 创作", exact: true })
+    .click();
+  await btn(p, "配置服务").click();
+  await p.getByLabel("API Key").fill("mock-credential");
+  await btn(p, "测试连接").click();
+  await expect(p.getByText("已连接，本次会话有效期 30 分钟")).toBeVisible();
+  await btn(p.getByRole("dialog", { name: "AI 服务设置" }), "关闭").click();
+  await btn(p, "首页").click();
+}
+
+// Mock the studio endpoints.
+//
+// `images` is either one PNG body or a list: the repair flow samples the model
+// twice and keeps the better craft score, so a test about "the model returned a
+// good chart" has to decide what each of those two draws returns.
+// `bodies` collects every generate payload so the test can assert on the prompt,
+// the negatives and the reference image that were actually sent.
+//
+// `negativePrompt` in `caps` controls whether the client sends negatives
+// separately or folds them into the prompt text. It defaults to true because
+// most vendors accept the field; the folding path is tested explicitly.
+function mockAI(p, images, bodies = [], options = {}) {
+  const queue = (Array.isArray(images) ? images : [images]).slice();
+  const caps = {
+    referenceImage: true,
+    transparentBg: false,
+    negativePrompt: true,
+  };
+  Object.assign(caps, options.caps ?? {});
+  return p.route("**/api/studio/*", async (r) => {
+    const name = r.request().url().split("/").at(-1);
+    const payload = name === "generate" ? r.request().postDataJSON() : null;
+    if (payload) bodies.push(payload);
+    // Reuse the last image once the queue drains, so a test that only cares
+    // about one draw does not have to supply two.
+    const png = queue.length > 1 ? queue.shift() : queue[0];
+    // `options.error` applies to generate only. Failing the connect step too
+    // would stop the session from ever being established, and the test would
+    // then be measuring the setup path instead of the repair path.
+    if (name === "generate" && options.error)
+      return r.fulfill({
+        status: options.status ?? 200,
+        json: { error: options.error },
+      });
+    await r.fulfill({
+      status: 200,
+      json:
+        name === "options"
+          ? { services: ["OpenAI"] }
+          : name === "test"
+            ? { token: "mock-token", capabilities: caps }
+            : name === "generate"
+              ? {
+                  image: "data:image/png;base64," + png.toString("base64"),
+                }
+              : { ok: true },
+    });
+  });
+}
+
+// Drive 首页 -> 实拍还原 -> 8x8 -> confirm -> scan, leaving the dialog on its
+// third step with a local draft to repair.
+async function scanBoard(p) {
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  // Choosing a file jumps straight to the corner step, where the defaults do not
+  // yet sit on the board. Without waiting for that step the scan would run off
+  // the stale handles and recover a wrong-size draft (46 beads instead of 75).
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  return dialog;
+}
+
+test.use({
+  ...browserOptions,
+  viewport: { width: 1024, height: 768 },
+});
+
+test.beforeEach(async ({ context, page }) => {
+  await context.route("**/*", (r) => {
+    const url = new URL(r.request().url());
+    return url.origin !== origin ||
+      url.pathname.startsWith("/api/archive") ||
+      url.pathname.includes("cat.svg") ||
+      url.pathname.endsWith("/generate")
+      ? r.abort()
+      : r.continue();
+  });
+  page.on("pageerror", (e) => {
+    throw e;
+  });
+});
+
+test("only-use-stocked-colours really restricts the recovered palette", async ({
+  page: p,
+}) => {
+  // Seed a deliberately tiny stock: only H7 and A4. With the switch on, every
+  // recovered bead must fold into one of those two, even though the photo has
+  // eight distinct colours.
+  await p.goto("/");
+  await btn(p, "豆仓").click();
+  await btn(p, "批量入库").click();
+  await p.locator("textarea").fill("H7,86\nA4,86");
+  await btn(p, "预览入库").click();
+  await btn(p, "确认入库").click();
+  await btn(p, "首页").click();
+
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+
+  await dialog.getByLabel("仅用豆仓有货色号").check();
+  // The re-scan is debounced and the stats line also carries the bead count and
+  // a low-confidence count, so target the whole line instead of a loose /2 色/
+  // regex -- that regex happily matches "42 格" and would pass without proving
+  // anything. The colour count is the 3rd field.
+  await expect(dialog.locator(".scan-stats")).toContainText(
+    `${BEADS} 颗　2 色`,
+  );
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  const allowed = ["H7", "A4"].map((c) => Object.keys(palette).indexOf(c));
+  const used = [...new Set(work.grid.filter((v) => v >= 0))].sort();
+  expect(used).toEqual([...allowed].sort());
+  expect(work.grid.filter((v) => v >= 0)).toHaveLength(BEADS);
+});
+
+test("photo recovery turns a board photo into an editable work with its rectified reference", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await expect(dialog).toBeVisible();
+
+  // Step 1: declare the board size first, because choosing a file jumps straight
+  // to the corner step and unmounts this form. 8x8 is outside the presets,
+  // which is the point -- the size is user-confirmed, not inferred.
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+
+  // Step 2: the four handles already sit on the board because the fixture is
+  // inset by the same 4% the handles default to. Confirm and scan.
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  await btn(dialog, "开始识别").click();
+
+  // Step 3: the recovered chart must show every bead and every hole.
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  // Scoped to the stats line: the copy-paste spell block also names the grid
+  // size, so an unscoped text query is ambiguous.
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+
+  await btn(dialog, "进入像素编辑").click();
+
+  // The work lands in the editor with the contract from the handoff doc.
+  await expect(p).toHaveURL(/#work\//);
+  await saved(p);
+  await expect(p.locator(".paint5")).toBeVisible();
+
+  const [work] = (await db(p)).works;
+  expect(work.origin).toBe("实拍还原");
+  expect(work.cfg.w).toBe(8);
+  expect(work.cfg.h).toBe(8);
+  expect(work.bw).toBe(8);
+  expect(work.bh).toBe(8);
+  expect(work.layer.scale).toBe(1);
+  expect(work.layer.locked).toBe(true);
+  expect(work.layer.beads).toBe(75);
+  // The rectified photo becomes the reference layer, so the user can keep
+  // comparing the chart against the real board while painting. In the live
+  // session it is present -- the panel offers "更换垫图" rather than "关联垫图".
+  // It is deliberately NOT written to IndexedDB: model.ts strips source/ref for
+  // any work that has not opted into `keep`, which is the same privacy rule the
+  // regular image path follows. Asserting that here keeps the rule honest.
+  await expect(btn(p, "更换垫图")).toBeVisible();
+  expect(work.ref).toBeUndefined();
+  // Every cell matches the photo. This is the whole promise of the feature.
+  expect(work.grid).toEqual(TRUTH_IDS);
+
+  // The library filter picks the work up under its own origin.
+  await p.getByRole("button", { name: "返回作品库" }).click();
+  await expect(p.getByRole("heading", { name: "作品库" })).toBeVisible();
+  await btn(p, "实拍还原").last().click();
+  await expect(p.locator(".card5")).toHaveCount(1);
+});
+
+test("photo recovery fits a 390px viewport without horizontal scrolling", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+
+  // 390px is the hard constraint: no panel may push the dialog wider.
+  const overflow = await dialog.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return {
+      doc: document.documentElement.scrollWidth - window.innerWidth,
+      inner: el.scrollWidth - Math.ceil(box.width),
+    };
+  });
+  expect(overflow.doc).toBeLessThanOrEqual(1);
+  expect(overflow.inner).toBeLessThanOrEqual(1);
+
+  // The "创作方式" group keeps its five buttons; photo recovery lives outside it.
+  await btn(dialog, "关闭").click();
+  await expect(
+    p.getByRole("group", { name: "创作方式" }).getByRole("button"),
+  ).toHaveCount(5);
+});
+
+// --- AI repair -------------------------------------------------------------------
+//
+// The repair flow is the answer to "the recovered draft does not look good": the
+// local classifier stays conservative, the image model closes the gaps it could
+// not prove, and the deterministic sampler re-reads the model's flat chart onto
+// the board lattice. What these tests pin down is the *contract* around that,
+// because that is where the real risk sits: the model must receive the rectified
+// photo and the grid size, its result must actually replace the draft, and the
+// user must be able to get the local reading back.
+
+const BLACK_ID = Object.keys(palette).indexOf("H7");
+
+// A chart deliberately unlike the local reading: 8x8 of solid black. Seeing
+// 64 beads in 1 colour therefore proves the AI grid *replaced* the 75-bead
+// 8-colour local draft rather than being merged into it.
+const SOLID_BLACK = new Array(W * H).fill("H7");
+
+// An empty board. A model that returns this has lost the figure entirely, and
+// the plausibility gate must refuse it rather than overwrite a good draft.
+const BLANK = new Array(W * H).fill(-1);
+
+test("AI repair replaces the draft with the model's chart and can be undone", async ({
+  page: p,
+}) => {
+  const bodies = [];
+  await mockAI(p, flatChart(SOLID_BLACK), bodies);
+  await p.goto("/");
+  await connectAI(p);
+  const dialog = await scanBoard(p);
+
+  // Before any repair: the local reading of the fixture, and no undo affordance.
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await expect(btn(dialog, "AI 修图")).toBeVisible();
+  await expect(btn(dialog, "撤销修图")).toHaveCount(0);
+
+  await btn(dialog, "AI 修图").click();
+
+  // The model's chart is what the panel now shows. Asking for the grid size in
+  // the prompt is load-bearing: without it the model returns a plausible chart at
+  // the wrong resolution, which cannot be sampled back onto the lattice.
+  await expect(dialog.locator(".scan-stats")).toContainText(
+    `${W * H} 颗　1 色`,
+  );
+  // Two draws are requested per repair so the better craft score can win.
+  expect(bodies).toHaveLength(2);
+  for (const body of bodies) {
+    expect(body.prompt).toContain(`${W} 列 × ${H} 行`);
+    // The rectified photo travels with the prompt, so the model repairs *this*
+    // board instead of being asked to draw a new subject.
+    expect(body.image).toMatch(/^data:image\//);
+    expect(body.confirm).toBe(true);
+    // Negatives go as a separate field for vendors that accept one. A negative
+    // prompt that is silently dropped is invisible in the output.
+    expect(body.negativePrompt).toBeTruthy();
+    expect(body.negativePrompt).toContain("文字");
+    // Guidance must sit inside the band the gateway accepts, or the request is
+    // rejected outright.
+    expect(body.strength).toBeGreaterThanOrEqual(0.2);
+    expect(body.strength).toBeLessThanOrEqual(0.9);
+  }
+
+  // The score line is what tells the user whether the repair helped at all.
+  await expect(dialog.locator(".scan-stats")).toContainText("AI 修图后");
+  await expect(btn(dialog, "再修一次")).toBeVisible();
+
+  // Undo hands the local reading back before anything is committed.
+  await btn(dialog, "撤销修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await expect(dialog.locator(".scan-stats")).not.toContainText("AI 修图后");
+  await expect(btn(dialog, "撤销修图")).toHaveCount(0);
+
+  // Re-apply, then commit: the saved work must carry the repaired grid.
+  await btn(dialog, "AI 修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(
+    `${W * H} 颗　1 色`,
+  );
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid.filter((v) => v >= 0)).toHaveLength(W * H);
+  expect([...new Set(work.grid.filter((v) => v >= 0))]).toEqual([BLACK_ID]);
+});
+
+test("the better of two model draws wins", async ({ page: p }) => {
+  // A single draw fails unpredictably: the same prompt yields a clean chart on
+  // one attempt and a redrawn character on the next. Sampling twice and keeping
+  // the higher craft score is what makes the feature reliable without asking the
+  // user to retry by hand.
+  const bodies = [];
+  // First draw is a blank board (unusable), second is the real chart.
+  await mockAI(p, [flatChart(BLANK), flatChart(SOLID_BLACK)], bodies);
+  await p.goto("/");
+  await connectAI(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "AI 修图").click();
+
+  // The blank first draw must not win: the panel shows the solid chart.
+  await expect(dialog.locator(".scan-stats")).toContainText(
+    `${W * H} 颗　1 色`,
+  );
+  expect(bodies).toHaveLength(2);
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid.filter((v) => v >= 0)).toHaveLength(W * H);
+});
+
+test("an unusable model result falls back instead of destroying the draft", async ({
+  page: p,
+}) => {
+  // The plausibility gate exists because a redrawn or blanked chart can still
+  // look like a chart. Shipping it would lose beads the local pass had right.
+  const bodies = [];
+  await mockAI(p, flatChart(BLANK), bodies);
+  await p.goto("/");
+  await connectAI(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "AI 修图").click();
+
+  // The local reading survives, and the UI explains why rather than pretending
+  // the repair worked.
+  await expect(dialog.getByRole("alert")).toContainText("保留本地识别结果");
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid).toEqual(TRUTH_IDS);
+});
+
+test("re-scanning after a repair drops back to the local reading", async ({
+  page: p,
+}) => {
+  // The button hint promises that nudging a tuning control returns to the local
+  // result. The repair is sampled from the *previous* reading, so leaving it on
+  // screen after a re-scan would show a grid that no longer describes the photo.
+  const bodies = [];
+  await mockAI(p, flatChart(SOLID_BLACK), bodies);
+  await p.goto("/");
+  await connectAI(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "AI 修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(
+    `${W * H} 颗　1 色`,
+  );
+  const callsAfterRepair = bodies.length;
+
+  await dialog.locator("#scan-sens").fill("80");
+
+  // Back to the local reading: the AI-only affordances are gone.
+  await expect(dialog.locator(".scan-stats")).not.toContainText("AI 修图后");
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await expect(btn(dialog, "AI 修图")).toBeVisible();
+  await expect(btn(dialog, "撤销修图")).toHaveCount(0);
+  // The model is not called again by a slider move.
+  expect(bodies).toHaveLength(callsAfterRepair);
+});
+
+test("a failing AI call reports the error and keeps the local draft usable", async ({
+  page: p,
+}) => {
+  await mockAI(p, flatChart(SOLID_BLACK), [], {
+    status: 429,
+    error: "测试限流",
+  });
+  await p.goto("/");
+  await connectAI(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "AI 修图").click();
+
+  // The failure is surfaced, not swallowed, and it does not damage the draft that
+  // was already recovered locally.
+  await expect(dialog.getByRole("alert")).toContainText("测试限流");
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await expect(dialog.locator(".scan-stats")).not.toContainText("AI 修图后");
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid).toEqual(TRUTH_IDS);
+});
+
+test("vendors without a negative-prompt field get the negatives folded in", async ({
+  page: p,
+}) => {
+  // Gemini has no negative_prompt field. Sending one is not an error -- it is
+  // simply ignored -- so the negatives have to travel inside the prompt text or
+  // the model never sees them and keeps drawing watermarks.
+  const bodies = [];
+  await mockAI(p, flatChart(SOLID_BLACK), bodies, {
+    caps: { negativePrompt: false },
+  });
+  await p.goto("/");
+  await connectAI(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "AI 修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(
+    `${W * H} 颗　1 色`,
+  );
+
+  expect(bodies.length).toBeGreaterThan(0);
+  for (const body of bodies) {
+    expect(body.negativePrompt).toBeUndefined();
+    expect(body.prompt).toContain("避免出现");
+    expect(body.prompt).toContain("文字");
+  }
+});
+
+test("the no-key fallback hands over a prompt sized for this board", async ({
+  page: p,
+}) => {
+  // The feature is not useful to someone without an API key unless the same
+  // instructions can be run by hand, so the spell block is part of the product
+  // rather than a convenience. It must also survive the 390px layout.
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+
+  await dialog.locator(".scan-spell summary").click();
+  const spell = dialog.getByLabel("外部生图咒语");
+  await expect(spell).toBeVisible();
+
+  const text = await spell.inputValue();
+  // Grid size and the anti-beautify constraint are the two things a pasted
+  // prompt cannot recover if it gets them wrong.
+  expect(text).toContain("8 列 × 8 行");
+  expect(text).toContain("不要美化");
+  expect(text).toContain("正视角");
+
+  // 390px is the hard constraint: the block must not push the dialog wider.
+  const overflow = await dialog.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return {
+      doc: document.documentElement.scrollWidth - window.innerWidth,
+      inner: el.scrollWidth - Math.ceil(box.width),
+    };
+  });
+  expect(overflow.doc).toBeLessThanOrEqual(1);
+  expect(overflow.inner).toBeLessThanOrEqual(1);
+});

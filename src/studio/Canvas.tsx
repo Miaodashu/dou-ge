@@ -86,7 +86,11 @@ export function Canvas({
     l = p.layer;
   const [tool, T] = useState("画笔"),
     [panel, P] = useState(() =>
-      window.innerWidth <= 710 ? "" : p.origin === "垫图描绘" ? "垫图" : "色板",
+      window.innerWidth <= 710
+        ? ""
+        : p.origin === "垫图描绘" || p.origin === "实拍还原"
+          ? "垫图"
+          : "色板",
     ),
     [hide, H] = useState(false);
   const [color, C] = useState(codes.indexOf("H7")),
@@ -882,7 +886,9 @@ export function Canvas({
                   {((h * pitch(p)) / 10).toFixed(1)} cm
                 </p>
                 <button className="line5" onClick={retake}>
-                  重新取景与转图
+                  {p.origin === "实拍还原"
+                    ? "重新框选实拍照片"
+                    : "重新取景与转图"}
                 </button>
                 {risk && (
                   <p>红框为分离区域，黄点为细连接。实际牢度需实拼确认。</p>

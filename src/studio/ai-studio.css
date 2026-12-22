@@ -677,3 +677,125 @@
     height: min(56dvh, calc(100vw - 62px));
   }
 }
+
+/* --- Mode A: local wash -------------------------------------------------- */
+.studio5 .wash5 {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line5, rgba(0, 0, 0, 0.12));
+  border-radius: 12px;
+  background: var(--panel5, #fff);
+}
+.studio5 .washHead5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+.studio5 .washHead5 > div {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.studio5 .washHead5 h3 {
+  margin: 2px 0 4px;
+  font-size: 15px;
+}
+.studio5 .washHead5 p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.72;
+}
+.studio5 .washCompare5 {
+  display: grid;
+  gap: 8px;
+}
+.studio5 .washCompare5 figure {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+  justify-items: center;
+}
+.studio5 .washCompare5 [role="img"] {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  max-width: 280px;
+  aspect-ratio: 1;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #f6f6f7;
+}
+.studio5 .washCompare5 [role="img"] canvas {
+  max-width: 100%;
+  max-height: 100%;
+  image-rendering: pixelated;
+}
+.studio5 .washCompare5 figcaption {
+  font-size: 11px;
+  opacity: 0.7;
+  text-align: center;
+}
+.studio5 .washSummary5 {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(38, 148, 108, 0.1);
+  color: #1c6b4f;
+}
+.studio5 .washPlans5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.studio5 .washPlans5 button {
+  display: grid;
+  gap: 3px;
+  justify-items: center;
+  padding: 5px;
+  border: 1px solid var(--line5, rgba(0, 0, 0, 0.12));
+  border-radius: 9px;
+  background: transparent;
+  font-size: 10px;
+  cursor: pointer;
+}
+.studio5 .washPlans5 button[aria-pressed="true"] {
+  border-color: #26946c;
+  box-shadow: 0 0 0 2px rgba(38, 148, 108, 0.18);
+}
+.studio5 .washPlans5 canvas {
+  width: 54px;
+  height: 54px;
+  image-rendering: pixelated;
+}
+@media (max-width: 710px) {
+  .studio5 .washCompare5 [role="img"] {
+    max-width: 100%;
+  }
+}
+
+/* --- Job switcher: local wash vs idea generation ------------------------- */
+.studio5 .aiJobTabs5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.studio5 .aiJobTabs5 button {
+  padding: 5px 10px;
+  border: 1px solid var(--line5, rgba(0, 0, 0, 0.12));
+  border-radius: 999px;
+  background: transparent;
+  font-size: 12px;
+  cursor: pointer;
+}
+.studio5 .aiJobTabs5 button[aria-pressed="true"] {
+  border-color: #26946c;
+  background: rgba(38, 148, 108, 0.1);
+  color: #1c6b4f;
+  font-weight: 600;
+}

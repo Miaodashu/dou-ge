@@ -131,6 +131,7 @@ DOUGE_PLATFORM_DB_URL=postgres://localhost:5432/douge_dev npm run dev:platform
 
 ## 延伸阅读
 
+- [Agent 施工交接清单（原子化工作包与避坑红线）](docs/agent-handoff-checklist.md)
 - [阶段总结、「AI 洗图与萌化台」转型方案与产品路线图](docs/ai-harness-and-roadmap.md)
 - [实拍拼豆板（半成品 / 成品）逆向还原图纸设计规范](docs/board-scan-spec.md)
 - [转图算法复核与演进记录](docs/algorithm-audit.md)

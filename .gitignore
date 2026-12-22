@@ -4,6 +4,7 @@ test-results/
 playwright-report/
 .DS_Store
 .workbuddy/
+*.miora
 
 data/
 __pycache__/
@@ -26,3 +27,6 @@ __pycache__/
 backups/
 fixtures-private/
 test-fixtures-local/
+
+# Generated board-scan comparison sheets (regenerate with npm run preview:board-scan)
+preview/

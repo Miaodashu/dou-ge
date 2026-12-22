@@ -19,6 +19,7 @@ import {
   Download,
   Check,
   ChevronRight,
+  ScanLine,
 } from "lucide-react";
 import { codes, stats } from "../render/render";
 import {
@@ -36,9 +37,14 @@ import {
   readWorkDocument,
   workLibraryOf,
   download,
+  config,
+  createWork,
+  revise,
+  specs,
 } from "./model";
 import { pickFile, Popup, Preview } from "./common";
 import { NewWork, type Draft } from "./NewWork";
+import { BoardScan } from "./BoardScan";
 import { Canvas } from "./Canvas";
 import { Output, Follow, Prepare, Store } from "./Make";
 import { AI, canConfigureAI } from "./AI";
@@ -131,7 +137,11 @@ export function Studio() {
     [ai, I] = useState<"设置" | "创作">(),
     [edit, E] = useState<Work>(),
     [deleted, X] = useState<Work>(),
-    [output, O] = useState(false);
+    [output, O] = useState(false),
+    // The photo-recovery wizard. `old` is set when re-running the scan for an
+    // existing work (Canvas "重拍"), which keeps the work's id, history and
+    // progress instead of creating a duplicate.
+    [scan, T] = useState<{ old?: Work } | null>(null);
   const [q, Q] = useState(""),
     [filter, H] = useState("全部"),
     [size, Z] = useState(""),
@@ -155,6 +165,7 @@ export function Studio() {
       O(false);
       I(undefined);
       A(undefined);
+      T(null);
     };
     window.addEventListener("hashchange", change);
     return () => window.removeEventListener("hashchange", change);
@@ -280,6 +291,16 @@ export function Studio() {
       导入作品
     </button>
   );
+  // The photo-recovery wizard lives next to the import entry, not inside the
+  // "创作方式" group: that group is capped at exactly five buttons by design
+  // (and by tests/studio.spec.js), and photo recovery is a different axis --
+  // it starts from a finished board rather than from a target picture.
+  const scanStart = (
+    <button className="line5" onClick={() => T({})}>
+      <ScanLine />
+      实拍还原
+    </button>
+  );
   const start = (kind: string) =>
     kind === "AI 创作" ? go("AI 创作") : A({ kind });
   const desk = p && { ...shared, p, update: save };
@@ -338,14 +359,16 @@ export function Studio() {
               <Canvas
                 key={p.fingerprint}
                 {...desk}
-                retake={() =>
-                  A({
-                    kind: p.cfg.mini ? "小挂件" : "图片转图",
-                    url: p.source,
-                    name: p.name,
-                    old: p,
-                  })
-                }
+                retake={() => {
+                  if (p.origin === "实拍还原") T({ old: p });
+                  else
+                    A({
+                      kind: p.cfg.mini ? "小挂件" : "图片转图",
+                      url: p.source,
+                      name: p.name,
+                      old: p,
+                    });
+                }}
               />
             ) : p.stage === "备料" ? (
               <Prepare {...desk} />
@@ -413,9 +436,15 @@ export function Studio() {
                         </p>
                       </div>
                       {home ? (
-                        upload
+                        <div className="flow5">
+                          {scanStart}
+                          {upload}
+                        </div>
                       ) : (
-                        <span className="wideUpload5">{upload}</span>
+                        <div className="flow5">
+                          {scanStart}
+                          <span className="wideUpload5">{upload}</span>
+                        </div>
                       )}
                     </div>
                     <div
@@ -657,6 +686,7 @@ export function Studio() {
                         "制作中",
                         "已完成",
                         "导入",
+                        "实拍还原",
                         "缺豆",
                       ].map((s) => (
                         <button
@@ -759,6 +789,69 @@ export function Studio() {
             </div>
           </div>
         </Popup>
+      )}
+      {scan && (
+        <BoardScan
+          close={() => T(null)}
+          spec={scan.old?.spec ?? specs[0]}
+          stock={db.stock}
+          create={(grid, w, h, warped, spec) => {
+            const old = scan.old;
+            // Re-scanning an existing photo work keeps its identity: same id,
+            // same history, same done/ready progress. Creating a fresh work
+            // here would silently fork the user's board into two entries.
+            if (old) {
+              const sameSize = old.cfg.w === w && old.cfg.h === h;
+              const next = sameSize
+                ? revise(old, grid)
+                : {
+                    ...createWork(old.name, config(w, h), grid, "实拍还原"),
+                    id: old.id,
+                    star: old.star,
+                    tags: old.tags,
+                    keep: old.keep,
+                  };
+              create({
+                ...next,
+                cfg: config(w, h),
+                origin: "实拍还原",
+                ref: warped ?? old.ref,
+                layer: {
+                  ...layer(),
+                  alpha: 65,
+                  beads: 75,
+                  visible: true,
+                  locked: true,
+                },
+                spec,
+                bw: w,
+                bh: h,
+                stage: "创作",
+              });
+              T(null);
+              return;
+            }
+            const work = createWork(
+              "实拍还原 " + w + "×" + h,
+              config(w, h),
+              grid,
+              "实拍还原",
+            );
+            work.ref = warped;
+            work.layer = {
+              ...layer(),
+              alpha: 65,
+              beads: 75,
+              visible: true,
+              locked: true,
+            };
+            work.spec = spec;
+            work.bw = w;
+            work.bh = h;
+            create(work);
+            T(null);
+          }}
+        />
       )}
       {draft && (
         <NewWork

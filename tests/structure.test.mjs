@@ -239,3 +239,73 @@ test("print identifies white beads separately from empty white cells", () => {
   assert.match(report, /x="0\.24" y="0\.24"/);
   assert.doesNotMatch(report, /x="1\.24" y="0\.24"/);
 });
+
+test("two-argument calls keep the historical w > 36 contract", () => {
+  const grid = Array(52 * 52).fill(1);
+  const legacy = structure(grid, 52);
+  assert.deepEqual(legacy, { parts: [], weak: [] });
+  const wide = structure(grid, 52, 128);
+  assert.equal(wide.parts.length, 1);
+  assert.equal(wide.parts[0].length, 52 * 52);
+  assert.equal(wide.weak.length, 0);
+});
+
+test("structure never clips rows when maxDim allows the board", () => {
+  const w = 52,
+    h = 52;
+  const grid = Array(w * h).fill(-1);
+  grid[0] = 1;
+  grid[w * h - 1] = 1;
+  const s = structure(grid, w, 128);
+  assert.equal(s.parts.length, 2);
+  assert.deepEqual(
+    s.parts.map((p) => p.length),
+    [1, 1],
+  );
+  assert.deepEqual(s.parts[0], [0]);
+  assert.deepEqual(s.parts[1], [w * h - 1]);
+});
+
+test("deep serpentine chains do not overflow the stack", () => {
+  // A 128-wide board filled as one snaking path: 16,384 cells in a single
+  // four-connected component, far deeper than the default recursion limit.
+  const w = 128,
+    h = 128;
+  const grid = Array(w * h).fill(-1);
+  let n = 0;
+  for (let y = 0; y < h; y++) {
+    if (y % 2 === 0)
+      for (let x = 0; x < w; x++) grid[y * w + x] = (n++ % 5) + 1;
+    else for (let x = w - 1; x >= 0; x--) grid[y * w + x] = (n++ % 5) + 1;
+  }
+  assert.equal(n, w * h);
+  const started = performance.now();
+  const s = structure(grid, w, 128);
+  const elapsed = performance.now() - started;
+  assert.equal(s.parts.length, 1);
+  assert.equal(s.parts[0].length, w * h);
+  assert.equal(s.weak.length, 0);
+  assert.ok(elapsed < 5000, `took ${elapsed.toFixed(1)}ms`);
+});
+
+test("articulation points stay exact on a large board", () => {
+  // Two blocks joined through a one-cell gate. Cutting the gate separates the
+  // halves, and each gate shoulder is the only way out of its own side, so all
+  // three cells are articulation points of the combined component.
+  const w = 81,
+    h = 40;
+  const grid = Array(w * h).fill(-1);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) if (x !== 40) grid[y * w + x] = 1;
+  grid[20 * w + 40] = 1;
+  const s = structure(grid, w, 128);
+  assert.equal(s.parts.length, 1);
+  assert.deepEqual(s.weak, [20 * w + 39, 20 * w + 40, 20 * w + 41]);
+});
+
+test("maxDim is ignored when it is not a positive integer", () => {
+  const grid = Array(40 * 40).fill(1);
+  assert.deepEqual(structure(grid, 40, 0), { parts: [], weak: [] });
+  assert.deepEqual(structure(grid, 40, -1), { parts: [], weak: [] });
+  assert.equal(structure(grid, 40, 64).parts.length, 1);
+});

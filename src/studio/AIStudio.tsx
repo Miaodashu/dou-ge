@@ -32,6 +32,7 @@ import {
 } from "./ai-projects";
 import { NumberBox, pickFile, Popup, Preview } from "./common";
 import { config, createWork, imageFile, layer, uid, type Work } from "./model";
+import { WashPanel } from "./WashPanel";
 import "./ai-studio.css";
 import "./ai-split.css";
 
@@ -99,6 +100,10 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   const [ready, setReady] = useState(false);
   const [storage, setStorage] = useState("");
   const [panel, setPanel] = useState<"history">();
+  // Which job the left column is doing. "wash" is the free local path and the
+  // default when the user arrives with an image; "create" is the original chat
+  // box, kept because a text idea is still a legitimate starting point.
+  const [job, setJob] = useState<"wash" | "create">("create");
   const [mobileView, setMobileView] = useState<"chat" | "preview">("chat");
   const desk = useRef<HTMLElement>(null);
   const chatPosition = useRef({ outer: 0, history: 0 });
@@ -115,6 +120,10 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   const [failure, setFailure] = useState("");
   const [referenceImage, setReferenceImage] = useState("");
   const [referenceName, setReferenceName] = useState("");
+  // The image being washed. Separate from `referenceImage` because that one is
+  // sent to a model and is deliberately never persisted; this one never leaves
+  // the browser at all.
+  const [washImage, setWashImage] = useState("");
   const [remixFrom, setRemixFrom] = useState<string>();
   const [memoryInput, setMemoryInput] = useState("");
   const attachVersion = useRef(0);
@@ -617,7 +626,12 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
             参考图与密钥不进入会话记录
           </div>
         </aside>
-        <section className="aiMain5" id="aiChatPanel" aria-label="创作对话">
+        <section
+          className="aiMain5"
+          id="aiChatPanel"
+          aria-label="创作对话"
+          data-job={job}
+        >
           <div className="aiTitleBar5">
             <div>
               <h2>{project.title}</h2>
@@ -649,12 +663,52 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
             )}
           </div>
           <div className="aiResults5">
-            {realPending && selected && (
-              <p className="aiPendingBanner5">
-                <AIStatusSpark /> 正在生成新候选，当前稿仍可查看。
-              </p>
+            <div className="aiJobTabs5" role="group" aria-label="洗图方式">
+              <button
+                type="button"
+                aria-pressed={job === "wash"}
+                onClick={() => setJob("wash")}
+              >
+                洗图（免费）
+              </button>
+              <button
+                type="button"
+                aria-pressed={job === "create"}
+                onClick={() => setJob("create")}
+              >
+                从想法生成
+              </button>
+            </div>
+            {job === "wash" && (
+              <WashPanel
+                image={washImage}
+                size={size}
+                isPendant={rings}
+                busy={running}
+                onImage={(data, _name) => setWashImage(data)}
+                onAccept={(grid, ms, winningCfg, winningMode) => {
+                  const work = createWork(
+                    "洗图草稿",
+                    winningCfg,
+                    grid,
+                    "图片转图",
+                  );
+                  work.mode = winningMode;
+                  work.join = rings;
+                  work.ms = ms;
+                  onCreate(work);
+                }}
+              />
             )}
-            {selected ? (
+            {job === "wash"
+              ? null
+              : realPending &&
+                selected && (
+                  <p className="aiPendingBanner5">
+                    <AIStatusSpark /> 正在生成新候选，当前稿仍可查看。
+                  </p>
+                )}
+            {job === "wash" ? null : selected ? (
               <>
                 {unread && latest && (
                   <div className="aiPendingPill5">
@@ -750,176 +804,178 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
               </div>
             )}
           </div>
-          <form
-            className="aiComposer5"
-            data-generating={realPending}
-            onSubmit={(e) => {
-              e.preventDefault();
-              void generate();
-            }}
-          >
-            <div className="aiInputHead5">
-              <div role="group" aria-label="作品用途">
-                {(["pendant", "pattern"] as const).map((target) => (
-                  <button
-                    key={target}
-                    type="button"
-                    disabled={running || !ready}
-                    aria-pressed={project.target === target}
-                    onClick={() =>
-                      change({ target, ...settings(target), zoom: 1 })
-                    }
-                  >
-                    {target === "pendant" ? "小挂件" : "普通图纸"}
-                  </button>
-                ))}
-              </div>
-              {canConfigureAI && (
-                <label>
-                  <input
-                    type="checkbox"
-                    disabled={!service.connected || running}
-                    checked={demo}
-                    onChange={(e) => {
-                      setDemo(e.target.checked);
-                      setFailure("");
-                      setMessage("");
-                    }}
-                  />{" "}
-                  本机演示
-                </label>
-              )}
-            </div>
-            <textarea
-              aria-label="描述你的拼豆构想"
-              disabled={running || !ready}
-              rows={2}
-              maxLength={1300}
-              placeholder="描述主体、配色和想保留的细节…"
-              value={project.prompt}
-              onChange={(e) => change({ prompt: e.target.value })}
-            />
-            {referenceName && (
-              <span className="aiRef5">
-                <img src={referenceImage} alt="" />
-                <span>{referenceName}</span>
-                <button
-                  type="button"
-                  disabled={running}
-                  aria-label="移除参考图"
-                  onClick={() => {
-                    attachVersion.current++;
-                    setReferenceImage("");
-                    setReferenceName("");
-                    setRemixFrom(undefined);
-                  }}
-                >
-                  <X />
-                </button>
-              </span>
-            )}
-            <details className="aiMemory5">
-              <summary>
-                会话固定要求
-                {project.memory?.length ? `（${project.memory.length}）` : ""}
-              </summary>
-              <div className="aiMemoryRow5">
-                <input
-                  aria-label="会话固定要求"
-                  disabled={running || !ready}
-                  maxLength={120}
-                  placeholder="例如：保留蓝色围巾、不要阴影"
-                  value={memoryInput}
-                  onChange={(e) => setMemoryInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      addMemory();
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="line5"
-                  disabled={running || !ready || !memoryInput.trim()}
-                  onClick={addMemory}
-                >
-                  固定
-                </button>
-              </div>
-              {project.memory && project.memory.length > 0 && (
-                <div className="flow5">
-                  {project.memory.map((m) => (
-                    <span key={m} className="aiRef5">
-                      <span>{m}</span>
-                      <button
-                        type="button"
-                        disabled={running}
-                        aria-label={`移除固定要求 ${m}`}
-                        onClick={() => removeMemory(m)}
-                      >
-                        <X />
-                      </button>
-                    </span>
+          {job === "create" && (
+            <form
+              className="aiComposer5"
+              data-generating={realPending}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void generate();
+              }}
+            >
+              <div className="aiInputHead5">
+                <div role="group" aria-label="作品用途">
+                  {(["pendant", "pattern"] as const).map((target) => (
+                    <button
+                      key={target}
+                      type="button"
+                      disabled={running || !ready}
+                      aria-pressed={project.target === target}
+                      onClick={() =>
+                        change({ target, ...settings(target), zoom: 1 })
+                      }
+                    >
+                      {target === "pendant" ? "小挂件" : "普通图纸"}
+                    </button>
                   ))}
                 </div>
+                {canConfigureAI && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      disabled={!service.connected || running}
+                      checked={demo}
+                      onChange={(e) => {
+                        setDemo(e.target.checked);
+                        setFailure("");
+                        setMessage("");
+                      }}
+                    />{" "}
+                    本机演示
+                  </label>
+                )}
+              </div>
+              <textarea
+                aria-label="描述你的拼豆构想"
+                disabled={running || !ready}
+                rows={2}
+                maxLength={1300}
+                placeholder="描述主体、配色和想保留的细节…"
+                value={project.prompt}
+                onChange={(e) => change({ prompt: e.target.value })}
+              />
+              {referenceName && (
+                <span className="aiRef5">
+                  <img src={referenceImage} alt="" />
+                  <span>{referenceName}</span>
+                  <button
+                    type="button"
+                    disabled={running}
+                    aria-label="移除参考图"
+                    onClick={() => {
+                      attachVersion.current++;
+                      setReferenceImage("");
+                      setReferenceName("");
+                      setRemixFrom(undefined);
+                    }}
+                  >
+                    <X />
+                  </button>
+                </span>
               )}
-            </details>
-            <div className="aiComposerFoot5">
-              {canConfigureAI && (
-                <button
-                  type="button"
-                  className="line5"
-                  disabled={
-                    running ||
-                    !ready ||
-                    (!demo && !service.capabilities.referenceImage)
-                  }
-                  onClick={pickReference}
-                >
-                  <ImagePlus /> 添加参考图
-                </button>
+              <details className="aiMemory5">
+                <summary>
+                  会话固定要求
+                  {project.memory?.length ? `（${project.memory.length}）` : ""}
+                </summary>
+                <div className="aiMemoryRow5">
+                  <input
+                    aria-label="会话固定要求"
+                    disabled={running || !ready}
+                    maxLength={120}
+                    placeholder="例如：保留蓝色围巾、不要阴影"
+                    value={memoryInput}
+                    onChange={(e) => setMemoryInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addMemory();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="line5"
+                    disabled={running || !ready || !memoryInput.trim()}
+                    onClick={addMemory}
+                  >
+                    固定
+                  </button>
+                </div>
+                {project.memory && project.memory.length > 0 && (
+                  <div className="flow5">
+                    {project.memory.map((m) => (
+                      <span key={m} className="aiRef5">
+                        <span>{m}</span>
+                        <button
+                          type="button"
+                          disabled={running}
+                          aria-label={`移除固定要求 ${m}`}
+                          onClick={() => removeMemory(m)}
+                        >
+                          <X />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </details>
+              <div className="aiComposerFoot5">
+                {canConfigureAI && (
+                  <button
+                    type="button"
+                    className="line5"
+                    disabled={
+                      running ||
+                      !ready ||
+                      (!demo && !service.capabilities.referenceImage)
+                    }
+                    onClick={pickReference}
+                  >
+                    <ImagePlus /> 添加参考图
+                  </button>
+                )}
+                <small>
+                  {demo
+                    ? "固定示例 · 不调用模型"
+                    : service.name + " · 单次请求可能计费"}
+                </small>
+                {running ? (
+                  <button
+                    key="cancel"
+                    type="button"
+                    className="line5"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      stop();
+                    }}
+                  >
+                    取消请求
+                  </button>
+                ) : (
+                  <button
+                    key="generate"
+                    type="submit"
+                    className="solid5"
+                    disabled={!ready || !project.prompt.trim()}
+                  >
+                    <Sparkles /> 生成候选
+                  </button>
+                )}
+              </div>
+              {failure && (
+                <p role="alert" className="aiNotice5">
+                  {failure}
+                </p>
               )}
-              <small>
-                {demo
-                  ? "固定示例 · 不调用模型"
-                  : service.name + " · 单次请求可能计费"}
-              </small>
-              {running ? (
-                <button
-                  key="cancel"
-                  type="button"
-                  className="line5"
-                  onClick={(event) => {
-                    event.preventDefault();
-                    stop();
-                  }}
-                >
-                  取消请求
-                </button>
-              ) : (
-                <button
-                  key="generate"
-                  type="submit"
-                  className="solid5"
-                  disabled={!ready || !project.prompt.trim()}
-                >
-                  <Sparkles /> 生成候选
-                </button>
+              {message && (
+                <small className="aiMessage5" role="status">
+                  {realPending && <AIStatusSpark />}
+                  {message}
+                </small>
               )}
-            </div>
-            {failure && (
-              <p role="alert" className="aiNotice5">
-                {failure}
-              </p>
-            )}
-            {message && (
-              <small className="aiMessage5" role="status">
-                {realPending && <AIStatusSpark />}
-                {message}
-              </small>
-            )}
-          </form>
+            </form>
+          )}
         </section>
         <section
           className="aiCanvasPanel5"

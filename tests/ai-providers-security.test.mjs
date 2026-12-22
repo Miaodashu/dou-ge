@@ -432,3 +432,163 @@ test("compileBeadPrompt incorporates target, grid size, color cap, pinned memory
   assert.match(p, /透明干净/);
   assert.match(p, /局部修改/);
 });
+
+// The image-to-image transport dialect is vendor-specific and getting it wrong
+// produces a 404 that reads like "model not found", so it is worth pinning.
+//
+// Volcengine (Ark) and SiliconFlow have no /images/edits endpoint at all: they
+// accept the reference image inside the JSON body of /images/generations. Only
+// OpenAI implements the multipart /images/edits contract.
+//
+// This test also covers the two new optional fields, because a negative prompt
+// that is silently dropped is invisible in the output -- the model just keeps
+// adding watermarks and nobody can tell the field was never sent.
+test("image-to-image uses each vendor's real transport and forwards negatives", async (t) => {
+  const pngBytes = makeRealPng(16, 16);
+  const pngB64 = pngBytes.toString("base64");
+  const refDataUrl = "data:image/png;base64," + pngB64;
+  const seen = [];
+  const capture = [];
+
+  const handler = aiService(
+    async (url, init = {}) => {
+      seen.push({ url, init });
+      if (init.method === "GET") return Response.json({ data: [] });
+      if (url.endsWith("/v1/images/edits")) {
+        const form = init.body;
+        capture.push({
+          kind: "edits-multipart",
+          url,
+          isForm: form instanceof FormData,
+          prompt: form instanceof FormData ? form.get("prompt") : null,
+          negative:
+            form instanceof FormData ? form.get("negative_prompt") : null,
+          strength: form instanceof FormData ? form.get("strength") : null,
+        });
+        return Response.json({ data: [{ b64_json: pngB64 }] });
+      }
+      if (url.endsWith("/images/generations")) {
+        const body = JSON.parse(init.body);
+        capture.push({ kind: "generations-json", url, body });
+        return Response.json({ data: [{ b64_json: pngB64 }] });
+      }
+      return Response.json(
+        { error: "unexpected path " + url },
+        { status: 404 },
+      );
+    },
+    { dashscopeOptions: { pollIntervalMs: 1, maxPolls: 2 } },
+  );
+
+  const server = createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const origin = "http://127.0.0.1:" + server.address().port;
+
+  const call = async (path, body, token = "") => {
+    const res = await fetch(origin + "/api/studio/" + path, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        "X-Douge": "studio",
+        "Content-Type": "application/json",
+        "X-Studio-Session": token,
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, doc: await res.json() };
+  };
+
+  // Connect each vendor, then generate with a reference image and negatives.
+  const run = async (service, model) => {
+    const tested = await call("test", {
+      service,
+      model,
+      key: "sk-test-key-123456",
+    });
+    assert.equal(tested.status, 200, `${service} connect: ${tested.doc.error}`);
+    capture.length = 0;
+    const gen = await call(
+      "generate",
+      {
+        prompt: "把这张拼豆照片还原成一张扁平图纸",
+        negativePrompt: "文字，水印，透视，美化",
+        strength: 0.45,
+        image: refDataUrl,
+        confirm: true,
+      },
+      tested.doc.token,
+    );
+    assert.equal(gen.status, 200, `${service} generate: ${gen.doc.error}`);
+    return capture[0];
+  };
+
+  // 1. Volcengine: JSON on /images/generations, reference inline, no /images/edits.
+  const volc = await run("Volcengine", "doubao-seededit-3-0-i2i-250628");
+  assert.equal(volc.kind, "generations-json");
+  assert.ok(
+    volc.url.includes("/images/generations"),
+    "Ark must not be sent to /images/edits",
+  );
+  assert.ok(
+    !seen.some((s) => s.url.includes("/images/edits")),
+    "no /images/edits request may be made for Volcengine",
+  );
+  assert.match(volc.body.image, /^data:image\/png;base64,/);
+  assert.equal(volc.body.negative_prompt, "文字，水印，透视，美化");
+  assert.equal(volc.body.strength, 0.45);
+
+  // 2. SiliconFlow: same dialect as Ark, even though it looks OpenAI-compatible.
+  const sf = await run("SiliconFlow", "Kwai-Kolors/Kolors");
+  assert.equal(sf.kind, "generations-json");
+  assert.ok(sf.url.includes("/images/generations"));
+  assert.match(sf.body.image, /^data:image\/png;base64,/);
+  assert.equal(sf.body.negative_prompt, "文字，水印，透视，美化");
+
+  // 3. OpenAI: real multipart /images/edits contract; omits unknown negative_prompt/strength fields and folds negatives into prompt.
+  const oai = await run("OpenAI", "gpt-image-1");
+  assert.equal(oai.kind, "edits-multipart");
+  assert.ok(oai.isForm, "OpenAI reference upload must stay multipart");
+  assert.equal(oai.negative, null);
+  assert.equal(oai.strength, null);
+  assert.match(String(oai.prompt), /Avoid:\s*文字，水印，透视，美化/);
+
+  // 4. Bounds are enforced at the gateway, not left to the vendor to reject.
+  const tested = await call("test", {
+    service: "OpenAI",
+    model: "gpt-image-1",
+    key: "sk-test-key-123456",
+  });
+  const tooLong = await call(
+    "generate",
+    {
+      prompt: "x",
+      negativePrompt: "水".repeat(601),
+      confirm: true,
+    },
+    tested.doc.token,
+  );
+  assert.equal(tooLong.status, 400);
+  assert.match(tooLong.doc.error, /600/);
+
+  // NaN cannot cross a JSON boundary -- JSON.stringify turns it into `null`,
+  // which the gateway correctly reads as "not set". So the rejection cases are
+  // the values that survive serialisation: out-of-band numbers and wrong types.
+  for (const strength of [0.1, 0.95, -1, "0.5", true]) {
+    const bad = await call(
+      "generate",
+      { prompt: "x", strength, confirm: true },
+      tested.doc.token,
+    );
+    assert.equal(bad.status, 400, `strength ${strength} must be rejected`);
+    assert.match(bad.doc.error, /0\.2|0\.9/);
+  }
+
+  // `null` means "the caller did not set it", and must still generate.
+  const unset = await call(
+    "generate",
+    { prompt: "x", strength: null, negativePrompt: null, confirm: true },
+    tested.doc.token,
+  );
+  assert.equal(unset.status, 200);
+});

@@ -1,0 +1,261 @@
+// Structural repair of a scanned draft.
+//
+// These tests encode the two failure modes that actually showed up on the real
+// 哪吒 fixture, both of which are easy to reintroduce:
+//   1. folding colours strictly by population erases deliberate accents (the
+//      yellow sash covers ~30 cells while noise shades cover a handful each);
+//   2. a fill rule with no budget smears across open board and invents a figure.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { buildSync } from "esbuild";
+import { fileURLToPath } from "node:url";
+
+const { outputFiles } = buildSync({
+  stdin: {
+    contents:
+      "export * from './draft-repair';export * from './color';export * from './structure'",
+    resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
+  },
+  bundle: true,
+  write: false,
+  format: "esm",
+});
+const { repairScannedGrid, craftScore, paletteCodes, paletteOklab } =
+  await import(
+    "data:text/javascript;base64," +
+      Buffer.from(outputFiles[0].contents).toString("base64")
+  );
+
+const idx = (code) => {
+  const i = paletteCodes.indexOf(code);
+  assert.ok(i >= 0, `missing palette code ${code}`);
+  return i;
+};
+
+const BLACK = idx("H7");
+const RED = idx("F15");
+// Stand-ins for "perceptually close but distinct" plastics.
+const YELLOW = idx("A5");
+const YELLOW_NEAR = idx("A20");
+
+// Build a solid rectangle of one colour.
+function rect(grid, w, x0, y0, x1, y1, id) {
+  for (let y = y0; y <= y1; y++)
+    for (let x = x0; x <= x1; x++) grid[y * w + x] = id;
+}
+
+test("a rare but distinct accent colour survives colour folding", () => {
+  const w = 21,
+    h = 21;
+  const grid = new Array(w * h).fill(-1);
+  rect(grid, w, 3, 3, 17, 17, BLACK);
+  // A small accent band: 30 cells, deliberately much rarer than the noise below.
+  rect(grid, w, 8, 8, 12, 13, YELLOW);
+
+  // Sprinkle one- and two-cell specks of a *near duplicate* of the body colour.
+  // These are the classifier-noise shapes that folding is meant to remove.
+  const speck = idx("H16");
+  const specks = [
+    [5, 5],
+    [15, 5],
+    [5, 15],
+    [15, 15],
+    [10, 5],
+  ];
+  for (const [x, y] of specks) grid[y * w + x] = speck;
+
+  const before = new Set(grid.filter((v) => v >= 0)).size;
+  const rep = repairScannedGrid(grid, w, h, paletteOklab, { maxColors: 2 });
+
+  assert.ok(
+    rep.grid.includes(YELLOW),
+    "the 30-cell accent must survive: folding by population alone erases it",
+  );
+  assert.ok(
+    rep.colorsAfter < before,
+    `near-duplicate specks should fold away (${before} -> ${rep.colorsAfter})`,
+  );
+});
+
+test("near-identical shades merge while distinct hues stay apart", () => {
+  const w = 15,
+    h = 15;
+  const grid = new Array(w * h).fill(-1);
+  rect(grid, w, 2, 2, 12, 12, BLACK);
+  // A5 and A20 are ~0.038 apart in Oklab: the same plastic, measured twice.
+  rect(grid, w, 4, 4, 6, 6, YELLOW);
+  rect(grid, w, 8, 4, 10, 6, YELLOW_NEAR);
+
+  const rep = repairScannedGrid(grid, w, h, paletteOklab, { maxColors: 1 });
+  const kept = new Set(rep.grid.filter((v) => v >= 0));
+  assert.ok(
+    kept.has(YELLOW) || kept.has(YELLOW_NEAR),
+    "one of the two close shades must remain",
+  );
+  assert.ok(
+    !(kept.has(YELLOW) && kept.has(YELLOW_NEAR)),
+    "the two close shades must not both survive when the budget is one colour",
+  );
+});
+
+test("an isolated speck of noise inside the figure is filled from its neighbours", () => {
+  const w = 19,
+    h = 19;
+  const grid = new Array(w * h).fill(-1);
+  rect(grid, w, 3, 3, 15, 15, BLACK);
+  // A single missed bead deep inside the figure -- the exact shape the peg/bead
+  // classifier leaves behind on a translucent board.
+  grid[9 * w + 9] = -1;
+
+  const rep = repairScannedGrid(grid, w, h, paletteOklab, {
+    fillNeighbours: 5,
+  });
+  assert.equal(rep.filled, 1, "exactly the one interior hole should be filled");
+  assert.equal(
+    rep.grid[9 * w + 9],
+    BLACK,
+    "the hole takes its neighbours' colour",
+  );
+});
+
+test("open board is never filled: a silhouette edge is not a hole", () => {
+  const w = 19,
+    h = 19;
+  const grid = new Array(w * h).fill(-1);
+  rect(grid, w, 3, 3, 9, 15, BLACK);
+
+  const rep = repairScannedGrid(grid, w, h, paletteOklab, {
+    fillNeighbours: 5,
+  });
+  // Every cell to the right of the figure has at most 3 bead neighbours, so the
+  // rule must not grow the figure sideways.
+  for (let y = 0; y < h; y++) {
+    for (let x = 11; x < w; x++) {
+      assert.equal(rep.grid[y * w + x], -1, `cell ${x},${y} must stay empty`);
+    }
+  }
+});
+
+test("the change budget stops a wrong threshold from smearing the board", () => {
+  const w = 31,
+    h = 31;
+  // Checkerboard-ish sparse draft: half the cells empty, so almost every empty
+  // cell has >= 5 bead neighbours. Without a budget this fills the whole board.
+  const grid = new Array(w * h).fill(-1);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      if ((x + y) % 3 !== 0) grid[y * w + x] = BLACK;
+    }
+  }
+  const beadsBefore = grid.filter((v) => v >= 0).length;
+  const rep = repairScannedGrid(grid, w, h, paletteOklab, {
+    fillNeighbours: 4,
+    maxChangeRatio: 0.1,
+  });
+  assert.ok(
+    rep.filled <= Math.max(24, Math.round(beadsBefore * 0.1)),
+    `filled ${rep.filled} exceeded the budget for ${beadsBefore} beads`,
+  );
+});
+
+test("craftScore ranks a clean chart above a sprawling one", () => {
+  const w = 25,
+    h = 25;
+  const clean = new Array(w * h).fill(-1);
+  rect(clean, w, 4, 4, 20, 20, BLACK);
+
+  const sprawl = new Array(w * h).fill(-1);
+  // One centre block plus a detached island, plus a scatter of single beads.
+  rect(sprawl, w, 4, 4, 12, 12, BLACK);
+  rect(sprawl, w, 17, 17, 21, 21, BLACK);
+  for (let k = 0; k < 8; k++) sprawl[(2 + k * 2) * w + 23] = RED;
+
+  const a = craftScore(clean, w, h);
+  const b = craftScore(sprawl, w, h);
+  assert.ok(
+    a.total > b.total,
+    `clean chart should outscore the sprawl (${a.total} vs ${b.total})`,
+  );
+  assert.equal(a.parts, 1, "a single solid block is one part");
+  assert.ok(b.parts > 1, "a detached island must be reported as a second part");
+});
+
+// --- The three contracts added after the old scorer graded a bead lattice 87 ----
+//
+// These are regression tests for a measurement, not for a preference. Each one
+// fails on the implementation that shipped before this session, and each was
+// written because a number on screen disagreed with the picture next to it.
+
+test("a chart made only of disconnected single beads is unbuildable, not merely low-scoring", () => {
+  const w = 30,
+    h = 30;
+  const grid = new Array(w * h).fill(-1);
+  for (let y = 2; y < h - 2; y += 3)
+    for (let x = 2; x < w - 2; x += 3) grid[y * w + x] = BLACK;
+
+  const s = craftScore(grid, w, h);
+  // The old scorer reported parts:1, strays:0 and 87/100 here, because it only
+  // counted components of >= 4 cells -- and the board is entirely 1-cell parts.
+  assert.ok(s.parts > 20, `expected many components, got ${s.parts}`);
+  assert.equal(s.strays, s.parts, "every component here is a stray");
+  assert.ok(s.mainShare < 0.1, `no main figure exists (share ${s.mainShare})`);
+  // The contract: below the 86 threshold assist.ts and wash.ts use, so neither
+  // will call this "good enough to build".
+  assert.ok(
+    s.total < 60,
+    `a bead lattice must not look buildable (got ${s.total})`,
+  );
+});
+
+test("ordinary classifier speckle does not condemn a usable draft", () => {
+  const w = 40,
+    h = 40;
+  const grid = new Array(w * h).fill(-1);
+  rect(grid, w, 6, 6, 33, 33, BLACK);
+  // 2.4% speckle, the rate the real 哪吒 scan actually shows. This is the case a
+  // flat per-bead penalty got wrong: it charged the full cap and pushed a
+  // repairable draft into "barely worth repairing".
+  let placed = 0;
+  for (let y = 2; y < h - 1 && placed < 26; y += 5)
+    for (let x = 2; x < w - 1 && placed < 26; x += 5) {
+      grid[y * w + x] = RED;
+      placed++;
+    }
+
+  const s = craftScore(grid, w, h);
+  assert.ok(
+    s.mainShare > 0.9,
+    `the figure should dominate (share ${s.mainShare})`,
+  );
+  // 90, not 80: the flat-penalty version scored 85 here, which lands on the wrong
+  // side of the 86 "good enough" line. Asserting 80 would pass on the very
+  // implementation this test exists to reject.
+  assert.ok(
+    s.total >= 90,
+    `speckle alone must not sink a good figure (got ${s.total})`,
+  );
+});
+
+test("removing a stray bead moves the score, even on a small chart", () => {
+  // The resolution bug, pinned. Two beads out of ~250 is a 0.8% share; a cheap
+  // slope rounded that to zero and the repair button reported "96 -> 96", which
+  // a user reads as "the button did nothing".
+  const w = 24,
+    h = 24;
+  const withSpecks = new Array(w * h).fill(-1);
+  rect(withSpecks, w, 3, 3, 18, 18, BLACK);
+  withSpecks[2 * w + 21] = RED;
+  withSpecks[21 * w + 2] = RED;
+  const clean = withSpecks.slice();
+  clean[2 * w + 21] = -1;
+  clean[21 * w + 2] = -1;
+
+  const dirty = craftScore(withSpecks, w, h);
+  const tidy = craftScore(clean, w, h);
+  assert.equal(dirty.strays, 2);
+  assert.equal(tidy.strays, 0);
+  assert.ok(
+    tidy.total > dirty.total,
+    `clearing 2 strays must be visible (${dirty.total} -> ${tidy.total})`,
+  );
+});

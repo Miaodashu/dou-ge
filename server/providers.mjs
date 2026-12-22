@@ -73,6 +73,22 @@ function createOpenAICompatibleAdapter({
   models,
   allowedImageHosts,
   probeMode = "model_endpoint",
+  // How a reference image is transmitted for this vendor.
+  //
+  //   "edits_multipart"   -- POST /v1/images/edits as multipart/form-data.
+  //                          This is the real OpenAI contract and only OpenAI
+  //                          (and OpenAI-shaped proxies) implement it.
+  //   "generations_json"  -- POST /v1/images/generations as JSON, carrying the
+  //                          reference as a data URL in `image` and the
+  //                          negatives in `negative_prompt`.
+  //
+  // Volcengine (Ark) and SiliconFlow both speak the second dialect: they accept
+  // an `image` field on /images/generations and have no /images/edits endpoint
+  // at all. Sending multipart to a non-existent path returns a 404 that reads
+  // like "model not found", which is why this has to be explicit per vendor
+  // rather than guessed from the model name.
+  editTransport = "edits_multipart",
+  supportsNegativePrompt = editTransport === "generations_json",
 }) {
   const cleanBase = assertSafeHttpsUrl(baseUrl).href.replace(/\/$/, "");
 
@@ -82,6 +98,7 @@ function createOpenAICompatibleAdapter({
       return {
         referenceImage: !!preset.referenceImage,
         transparentBg: !!preset.transparentBg,
+        negativePrompt: supportsNegativePrompt,
         mode: "sync",
       };
     }
@@ -92,6 +109,7 @@ function createOpenAICompatibleAdapter({
         !lower.includes("t2i") &&
         !lower.includes("schnell"),
       transparentBg: lower.startsWith("gpt-image-"),
+      negativePrompt: supportsNegativePrompt,
       mode: "sync",
     };
   }
@@ -126,6 +144,8 @@ function createOpenAICompatibleAdapter({
       prompt,
       reference,
       transparent,
+      negativePrompt,
+      strength,
       request,
       signal,
       allowTinyTestStub = false,
@@ -136,11 +156,54 @@ function createOpenAICompatibleAdapter({
         err.status = 400;
         throw err;
       }
+      const negative =
+        typeof negativePrompt === "string" && negativePrompt.trim()
+          ? negativePrompt.trim()
+          : "";
+      // Only forward `strength` when the caller set it: OpenAI rejects unknown
+      // fields, and an absent value must stay absent rather than become a
+      // default the vendor then validates.
+      const hasStrength =
+        typeof strength === "number" &&
+        Number.isFinite(strength) &&
+        strength > 0;
+
       let res;
-      if (reference) {
+      if (reference && editTransport === "generations_json") {
+        // Volcengine / SiliconFlow dialect: a single JSON POST, reference as a
+        // data URL. There is no multipart path to fall back to here.
+        const payload = {
+          model,
+          prompt,
+          n: 1,
+          response_format: "b64_json",
+          image: `data:${reference.mime};base64,${reference.bytes.toString("base64")}`,
+        };
+        if (negative) payload.negative_prompt = negative;
+        if (hasStrength) payload.strength = strength;
+        if (transparent) payload.background = "transparent";
+        res = await request(cleanBase + "/images/generations", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          redirect: "error",
+          signal,
+        });
+      } else if (reference) {
+        const effectivePrompt =
+          !supportsNegativePrompt && negative
+            ? `${prompt}\nAvoid: ${negative}`
+            : prompt;
         const form = new FormData();
         form.set("model", model);
-        form.set("prompt", prompt);
+        form.set("prompt", effectivePrompt);
+        if (supportsNegativePrompt && negative)
+          form.set("negative_prompt", negative);
+        if (supportsNegativePrompt && hasStrength)
+          form.set("strength", String(strength));
         if (caps.transparentBg && transparent) {
           form.set("background", "transparent");
         }
@@ -157,7 +220,14 @@ function createOpenAICompatibleAdapter({
           signal,
         });
       } else {
-        const payload = { model, prompt, n: 1 };
+        const effectivePrompt =
+          !supportsNegativePrompt && negative
+            ? `${prompt}\nAvoid: ${negative}`
+            : prompt;
+        const payload = { model, prompt: effectivePrompt, n: 1 };
+        if (supportsNegativePrompt && negative)
+          payload.negative_prompt = negative;
+        if (supportsNegativePrompt && hasStrength) payload.strength = strength;
         const lower = model.toLowerCase();
         // gpt-image-1 forbids response_format and natively returns b64_json;
         // dall-e-3 and OpenAI-compatible vendors default to URL unless b64_json is requested.
@@ -221,12 +291,17 @@ function createGeminiAdapter() {
       return {
         referenceImage: preset.referenceImage,
         transparentBg: preset.transparentBg,
+        // Gemini has no negative-prompt field, so the client must fold the
+        // negatives into the text. ai.mjs also folds them server-side for this
+        // adapter, which covers clients that do not know the flag.
+        negativePrompt: false,
         mode: "sync",
       };
     }
     return {
       referenceImage: !String(model).toLowerCase().startsWith("imagen-"),
       transparentBg: false,
+      negativePrompt: false,
       mode: "sync",
     };
   };
@@ -260,6 +335,7 @@ function createGeminiAdapter() {
       model,
       prompt,
       reference,
+      negativePrompt,
       request,
       signal,
       allowTinyTestStub = false,
@@ -272,6 +348,13 @@ function createGeminiAdapter() {
         err.status = 400;
         throw err;
       }
+      // Gemini has no negative-prompt field, so the negatives have to travel
+      // inside the text or they are simply lost. Appending them as an explicit
+      // "avoid" list is the closest equivalent the model understands.
+      const text =
+        typeof negativePrompt === "string" && negativePrompt.trim()
+          ? `${prompt}\n避免出现：${negativePrompt.trim()}`
+          : prompt;
       if (model.toLowerCase().startsWith("imagen-")) {
         const res = await request(
           `${baseUrl}/models/${encodeURIComponent(model)}:predict`,
@@ -282,7 +365,7 @@ function createGeminiAdapter() {
               "Content-Type": "application/json",
             },
             body: JSON.stringify({
-              instances: [{ prompt }],
+              instances: [{ prompt: text }],
               parameters: { sampleCount: 1, aspectRatio: "1:1" },
             }),
             redirect: "error",
@@ -299,7 +382,7 @@ function createGeminiAdapter() {
         return parseBase64Field(b64, { allowTinyTestStub });
       }
 
-      const parts = [{ text: prompt }];
+      const parts = [{ text }];
       if (reference) {
         parts.push({
           inlineData: {
@@ -382,6 +465,8 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
     capabilities: () => ({
       referenceImage: false,
       transparentBg: false,
+      // 万相 accepts native negatives on the async synthesis endpoint.
+      negativePrompt: true,
       mode: "async_poll",
     }),
     async probe({ apiKey, request, signal }) {
@@ -397,7 +482,14 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
         throw err;
       }
     },
-    async submitTask({ apiKey, model, prompt, request, signal }) {
+    async submitTask({
+      apiKey,
+      model,
+      prompt,
+      negativePrompt,
+      request,
+      signal,
+    }) {
       const submitRes = await request(
         `${apiBase}/services/aigc/text2image/image-synthesis`,
         {
@@ -410,7 +502,13 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
           body: JSON.stringify({
             model,
             input: { prompt },
-            parameters: { size: "1024*1024", n: 1 },
+            parameters: {
+              size: "1024*1024",
+              n: 1,
+              // 万相 accepts native negatives; forwarding them keeps the
+              // anti-beautify rules from being silently dropped on this vendor.
+              ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
+            },
           }),
           redirect: "error",
           signal,
@@ -464,7 +562,15 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
       }
       return { done: false };
     },
-    async generate({ apiKey, model, prompt, reference, request, signal }) {
+    async generate({
+      apiKey,
+      model,
+      prompt,
+      negativePrompt,
+      reference,
+      request,
+      signal,
+    }) {
       if (reference) {
         const err = new Error(
           "通义万相当前预设仅支持文字生图，请移除参考图或切换模型",
@@ -476,6 +582,7 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
         apiKey,
         model,
         prompt,
+        negativePrompt,
         request,
         signal,
       });
@@ -522,10 +629,13 @@ export function createProviderRegistry({
     createGeminiAdapter(),
     createOpenAICompatibleAdapter({
       id: "Volcengine",
-      label: "火山方舟（豆包 Seedream）",
+      label: "火山方舟（豆包 Seedream / SeedEdit）",
       baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
       defaultModel: "doubao-seedream-3-0-t2i-250415",
       allowCustomModel: true,
+      // Ark has no /images/edits: image-to-image goes through
+      // /images/generations with an `image` field.
+      editTransport: "generations_json",
       allowedImageHosts: [
         "volces.com",
         "byteimg.com",
@@ -533,6 +643,12 @@ export function createProviderRegistry({
       ],
       probeMode: "models_list",
       models: [
+        {
+          id: "doubao-seededit-3-0-i2i-250628",
+          label: "豆包 SeedEdit 3.0（图生图修图）",
+          referenceImage: true,
+          transparentBg: false,
+        },
         {
           id: "doubao-seedream-3-0-t2i-250415",
           label: "豆包 Seedream 3.0（可填 ep- 接入点）",
@@ -548,6 +664,9 @@ export function createProviderRegistry({
       baseUrl: "https://api.siliconflow.cn/v1",
       defaultModel: "Kwai-Kolors/Kolors",
       allowCustomModel: true,
+      // Same dialect as Ark: reference images ride inside the JSON body of
+      // /images/generations, not a multipart /images/edits.
+      editTransport: "generations_json",
       allowedImageHosts: ["siliconflow.cn", "scdn.io"],
       probeMode: "models_list",
       models: [

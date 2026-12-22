@@ -21,6 +21,9 @@ export type ProviderOption = {
 export type AICapabilities = {
   referenceImage: boolean;
   transparentBg: boolean;
+  // Whether this vendor accepts a separate `negative_prompt` field. When false
+  // the caller has to fold negatives into the prompt text or they are lost.
+  negativePrompt?: boolean;
 };
 
 const defaultCapabilities = (model: string): AICapabilities => {
@@ -215,6 +218,10 @@ export function AI({
             ? {
                 referenceImage: !!v.capabilities.referenceImage,
                 transparentBg: !!v.capabilities.transparentBg,
+                // Absent means "unknown", and the safe assumption is that the
+                // vendor does not support it: folding negatives into the prompt
+                // always works, while a rejected field fails the whole request.
+                negativePrompt: v.capabilities.negativePrompt === true,
               }
             : currentCaps;
         session = {

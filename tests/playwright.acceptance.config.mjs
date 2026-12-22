@@ -5,7 +5,7 @@ import { origin } from "./e2e-support.mjs";
 export default defineConfig({
   testDir: ".",
   testMatch:
-    /(studio|ai-studio|ai-preview-history|ai-split|runner-reliability)\.spec\.js$/,
+    /(studio|ai-studio|ai-wash|ai-preview-history|ai-split|runner-reliability|board-scan)\.spec\.js$/,
   use: {
     baseURL: origin,
     launchOptions: process.env.DOUGE_CHROMIUM_EXECUTABLE

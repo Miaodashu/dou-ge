@@ -166,6 +166,36 @@ export function aiService(request = fetch, options = {}) {
         return reply(400, { error: "请检查提示词并确认生成" });
       }
 
+      // Optional negative prompt. Bounded because it is forwarded verbatim to
+      // the vendor: an unbounded field is an easy way to inflate a request past
+      // the vendor's own body limit and get an opaque 413 back.
+      let negativePrompt = "";
+      if (b.negativePrompt !== undefined && b.negativePrompt !== null) {
+        if (
+          typeof b.negativePrompt !== "string" ||
+          b.negativePrompt.length > 600
+        ) {
+          return reply(400, { error: "反向提示词需为 600 字以内的文本" });
+        }
+        negativePrompt = b.negativePrompt.trim();
+      }
+
+      // Optional img2img guidance. Rejected rather than clamped when out of
+      // band: a caller asking for strength 1.5 has a bug, and silently running
+      // 0.9 would hide it behind a plausible-looking result.
+      let strength;
+      if (b.strength !== undefined && b.strength !== null) {
+        if (
+          typeof b.strength !== "number" ||
+          !Number.isFinite(b.strength) ||
+          b.strength < 0.2 ||
+          b.strength > 0.9
+        ) {
+          return reply(400, { error: "重绘强度需在 0.2 至 0.9 之间" });
+        }
+        strength = b.strength;
+      }
+
       const lease = genGuard.acquire(token);
       if (!lease.ok) return reply(429, { error: lease.reason });
       releaseGuard = lease.release;
@@ -207,6 +237,8 @@ export function aiService(request = fetch, options = {}) {
         apiKey: v.key,
         model: v.model,
         prompt: b.prompt.trim(),
+        negativePrompt,
+        strength,
         reference,
         transparent: b.transparent === true,
         request,
