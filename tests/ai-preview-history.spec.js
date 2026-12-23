@@ -27,6 +27,7 @@ for (const width of [1440, 390]) {
     await expect(
       p.getByRole("heading", { name: "AI 工作室", exact: true }),
     ).toBeVisible();
+    await button(p, "从想法生成").click();
     const history = p.locator(".aiRounds5");
     const viewer = p.locator(".aiViewer5");
     const preview = viewer.locator(".aiViewport5");

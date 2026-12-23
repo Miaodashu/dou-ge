@@ -47,6 +47,12 @@ let session = {
   capabilities: defaultCapabilities("gpt-image-1"),
 };
 
+// Monotonic generation counter for the connected provider session. A request
+// captures this value before the user confirms; if the session is cleared or
+// reconnected while the request is being prepared, the stale capture is refused
+// instead of silently sending the photo to a different vendor.
+let sessionEpoch = 0;
+
 export const canConfigureAI =
   import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1" &&
   ["127.0.0.1", "localhost"].includes(window.location.hostname);
@@ -55,8 +61,11 @@ export async function callAI(
   action: string,
   body: unknown,
   signal?: AbortSignal,
+  expectedEpoch?: number,
 ) {
   if (!canConfigureAI) throw Error("此预览仅支持本机演示");
+  if (expectedEpoch !== undefined && expectedEpoch !== sessionEpoch)
+    throw Error("服务连接已变更，请重新确认后再生成");
   const res = await fetch("/api/studio/" + action, {
     method: "POST",
     headers: {
@@ -80,6 +89,7 @@ export const currentAIService = () => ({
   name: session.label || session.service,
   model: session.model,
   capabilities: session.capabilities,
+  epoch: sessionEpoch,
 });
 
 function normalizeProviders(doc: {
@@ -231,6 +241,7 @@ export function AI({
           token: v.token,
           capabilities: caps,
         };
+        sessionEpoch++;
         E(false);
         G("");
         A(false);
@@ -239,6 +250,7 @@ export function AI({
       }
       if (action === "clear") {
         session.token = "";
+        sessionEpoch++;
         G("");
         N("连接已清除");
         A(true);

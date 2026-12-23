@@ -210,33 +210,49 @@ export function pickBestCraftCandidate(
 
 ```ts
 export type RestyleCardId = "pet-chibi" | "portrait-q" | "line-clean";
+export type PromptDialect = "affirmative" | "split_negative";
+
+export const LIMITS = {
+  prompt: 2200, // 服务端 prompt 长度上限
+  negative: 600, // 服务端 negativePrompt 长度上限
+  strengthMin: 0.2,
+  strengthMax: 0.9,
+} as const;
 
 export type RestyleCard = {
   id: RestyleCardId;
   title: string;
   subtitle: string;
-  recommendedMaxColors: number;
+  recommendedMaxColors: number; // 选卡时同步到前端颜色上限
+  strength: number; // 卡片声明的 Img2Img 重绘力度（pet-chibi 0.68 / portrait-q 0.6 / line-clean 0.35）
   buildPrompts: (opts: {
     size: number;
     isPendant: boolean;
     keepNote?: string; // 用户填写的单行特征保留备注，如 "保留红项圈和左耳白斑"
-    dialect: "affirmative" | "split_negative";
+    dialect: PromptDialect;
   }) => {
-    prompt: string; // 纯正向重构指令
-    negativePrompt?: string; // 原生负向排除词（仅供 split_negative 方言厂商）
+    prompt: string; // 纯正向重构指令，dialect === "affirmative" 时已折入「避免出现：…」
+    negativePrompt?: string; // 仅 split_negative 方言返回独立负向词
+    strength: number; // 与卡片 strength 一致
   };
 };
 
-export type ExternalSpellTemplate = {
-  id: string;
-  category: "萌宠挂件" | "Q版头像" | "像素道具" | "装饰小画";
-  title: string;
-  previewHint: string;
-  renderCopyText: (size: number, subjectPlaceholder: string) => string;
-};
+export type SpellTarget = "repair" | "cartoonify" | "clean-lines";
+
+export const EXTERNAL_SPELLS: Record<
+  SpellTarget,
+  { label: string; blurb: string }
+>;
+
+// 按目标格数生成可一键复制的豆包 / 即梦结构化提示词
+export function externalSpell(
+  target: SpellTarget,
+  cols: number,
+  rows: number,
+): string;
 
 export const RESTYLE_CARDS: readonly RestyleCard[];
-export const EXTERNAL_SPELLS: readonly ExternalSpellTemplate[];
+export function restyleCard(id: RestyleCardId): RestyleCard;
 ```
 
 ### 3. 后端 `ImageProviderAdapter` 协议扩展（`server/providers.mjs` & `server/ai.mjs`）
@@ -280,14 +296,14 @@ export const EXTERNAL_SPELLS: readonly ExternalSpellTemplate[];
 
 ### Phase 1：上线「实拍拼豆板逆向还原图纸」（纯前端零成本 · 裂变获客首选）
 
-- [ ] 实现 `src/algorithm/board-scan.ts`：四角单应性透视拉直（3×3 Homography）、圆环避孔去反光采样、空钉 vs 白豆环孔分类器、二维光照阴影拉平与一键锚点豆白平衡校色（详见 **[board-scan-spec.md](board-scan-spec.md)**）；
-- [ ] 实现 `src/studio/BoardScan.tsx`：首页新增「实拍还原图纸」入口，提供带局部放大镜的四角对齐框、板规快选（`29×29` / `52×52`）与实时识别微调，一键转入画布补全或分享。
+- [x] 实现 `src/algorithm/board-scan.ts`：四角单应性透视拉直（3×3 Homography）、圆环避孔去反光采样、空钉 vs 白豆环孔分类器、二维光照阴影拉平与一键锚点豆白平衡校色（详见 **[board-scan-spec.md](board-scan-spec.md)**）；
+- [x] 实现 `src/studio/BoardScan.tsx`：首页新增「实拍还原图纸」入口，提供带局部放大镜的四角对齐框、板规快选（`29×29` / `52×52`）与实时识别微调，一键转入画布补全或分享。
 
 ### Phase 2：将「AI 创作」改造为「AI 洗图与来图萌化台」
 
-- [ ] 新增 `src/algorithm/craft-harness.ts`：落地 **主体自动裁边满框（Auto-Trim）** 与 **5 维 `CraftScore` 本地多参数自动择优**；
-- [ ] 新增 `src/studio/prompt-registry.ts`：内置「豆包/即梦拼豆生图咒语锦囊」+ 3 张受控 Img2Img 萌化重构卡，升级 `providers.mjs` 支持正负向方言分离；
-- [ ] 重构 `src/studio/AIStudio.tsx` 为「AI 洗图与萌化台」（伪像素免费极速洗图 + 照片平涂萌化重构 Before/After 对照）。
+- [x] 新增 `src/algorithm/craft-harness.ts`：落地 **主体自动裁边满框（Auto-Trim）** 与 **5 维 `CraftScore` 本地多参数自动择优**；
+- [x] 新增 `src/studio/prompt-registry.ts`：内置「豆包/即梦拼豆生图咒语锦囊」+ 3 张受控 Img2Img 萌化重构卡，升级 `providers.mjs` 支持正负向方言分离；
+- [x] 重构 `src/studio/AIStudio.tsx` 为「AI 洗图与萌化台」（伪像素免费极速洗图 + 照片平涂萌化重构 Before/After 对照）。
 
 ### Phase 3：点数兑换闭环与多品牌耗材联动
 

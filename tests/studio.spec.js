@@ -319,6 +319,7 @@ test("mock AI setup, canceled generation and recovery, no credentials in browser
   await click(p, "测试连接");
   await expect(p.getByText("已连接，本次会话有效期 30 分钟")).toBeVisible();
   await click(p.getByRole("dialog", { name: "AI 服务设置" }), "关闭");
+  await btn(p, "从想法生成").click();
   const prompt = p.getByLabel("描述你的拼豆构想");
   await prompt.fill("取消测试");
   await choose(p, "添加参考图", {

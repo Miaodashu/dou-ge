@@ -7,7 +7,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildSync } from "esbuild";
-import { fileURLToPath } from "node:url";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import vm from "node:vm";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
 
 const { outputFiles } = buildSync({
   stdin: {
@@ -214,4 +219,228 @@ test("the good-enough threshold stops the button from being a slot machine", () 
   assert.equal(washNeedsWork({ total: WASH_GOOD_ENOUGH - 1 }), true);
   assert.equal(washNeedsWork({ total: WASH_GOOD_ENOUGH }), false);
   assert.equal(washNeedsWork({ total: 99 }), false);
+});
+
+const runnerBundle = buildSync({
+  stdin: {
+    contents: "export * from './wash-runner'",
+    resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+  },
+  bundle: true,
+  write: false,
+  format: "esm",
+});
+// The pipeline instantiates a Worker with `new URL("./engine.ts", import.meta.url)`,
+// which needs a hierarchical module URL; import the bundle from a real temp file.
+const runnerDir = mkdtempSync(join(tmpdir(), "douge-wash-"));
+const runnerFile = join(runnerDir, "wash-runner.mjs");
+writeFileSync(runnerFile, runnerBundle.outputFiles[0].contents);
+const {
+  limitEdge,
+  chooseRestyleDialect,
+  restylePipelineKey,
+  runWashPipeline,
+} = await import(pathToFileURL(runnerFile).href);
+rmSync(runnerDir, { recursive: true, force: true });
+
+test("limitEdge bounds the long edge and rejects invalid dimensions", () => {
+  assert.deepEqual(limitEdge(2048, 1024, 1024), { width: 1024, height: 512 });
+  assert.deepEqual(limitEdge(500, 300, 1024), { width: 500, height: 300 });
+  assert.deepEqual(limitEdge(1, 4000, 1024), { width: 1, height: 1024 });
+  assert.throws(() => limitEdge(0, 100, 1024), /图片尺寸无效/);
+  assert.throws(() => limitEdge(100, -1, 1024), /图片尺寸无效/);
+});
+
+test("chooseRestyleDialect only splits negatives when the vendor supports it", () => {
+  assert.equal(chooseRestyleDialect(true), "split_negative");
+  assert.equal(chooseRestyleDialect(false), "affirmative");
+  assert.equal(chooseRestyleDialect(undefined), "affirmative");
+});
+
+test("restylePipelineKey changes with size, colors, and pendant mode", () => {
+  assert.equal(restylePipelineKey(24, 10, true), "24-10-pendant");
+  assert.equal(restylePipelineKey(32, 12, false), "32-12-board");
+  assert.notEqual(
+    restylePipelineKey(24, 10, true),
+    restylePipelineKey(24, 10, false),
+  );
+});
+
+// End-to-end guards for the real pipeline (P1-02 / P1-03). The engine runs in an
+// in-memory "Worker" backed by the real bundled algorithm, and just enough canvas
+// DOM exists to decode and run the pipeline without a browser.
+const engineBundle = buildSync({
+  stdin: {
+    contents: "import './engine'",
+    resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
+  },
+  bundle: true,
+  write: false,
+  format: "iife",
+});
+const engineSelf = {
+  postMessage(v) {
+    this.result = v;
+  },
+};
+vm.runInNewContext(engineBundle.outputFiles[0].text, { self: engineSelf });
+class NodeImage {
+  constructor() {
+    this._loaded = null;
+    this.naturalWidth = 0;
+    this.naturalHeight = 0;
+  }
+  set src(value) {
+    this._src = value;
+  }
+  get src() {
+    return this._src;
+  }
+  get width() {
+    return this.naturalWidth;
+  }
+  get height() {
+    return this.naturalHeight;
+  }
+  async decode() {
+    const im = await loadImage(this._src);
+    this._loaded = im;
+    this.naturalWidth = im.width;
+    this.naturalHeight = im.height;
+  }
+}
+globalThis.document = {
+  createElement(tag) {
+    if (tag !== "canvas") throw Error("unsupported element " + tag);
+    const canvas = createCanvas(1, 1);
+    const getContext = canvas.getContext.bind(canvas);
+    canvas.getContext = (type, options) => {
+      const ctx = getContext(type, options);
+      if (type === "2d" && !ctx.__dougePatched) {
+        const drawImage = ctx.drawImage.bind(ctx);
+        ctx.drawImage = (img, ...rest) =>
+          drawImage(img && img._loaded ? img._loaded : img, ...rest);
+        ctx.__dougePatched = true;
+      }
+      return ctx;
+    };
+    return canvas;
+  },
+};
+globalThis.Image = NodeImage;
+globalThis.Worker = class {
+  constructor() {
+    this.onmessage = null;
+    this.onerror = null;
+    this.onmessageerror = null;
+  }
+  postMessage(data) {
+    engineSelf.postMessage = (result) => this.onmessage?.({ data: result });
+    try {
+      engineSelf.onmessage({ data });
+    } catch (e) {
+      this.onerror?.(e);
+    }
+  }
+  terminate() {}
+};
+
+function sampleDataUrl() {
+  const c = createCanvas(160, 160);
+  const g = c.getContext("2d");
+  g.fillStyle = "#ffffff";
+  g.fillRect(0, 0, 160, 160);
+  g.fillStyle = "#2f6f9f";
+  g.beginPath();
+  g.ellipse(80, 80, 44, 48, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = "#f0c14b";
+  g.beginPath();
+  g.ellipse(80, 94, 22, 16, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = "#241c33";
+  g.beginPath();
+  g.ellipse(66, 70, 6, 8, 0, 0, Math.PI * 2);
+  g.fill();
+  g.beginPath();
+  g.ellipse(94, 70, 6, 8, 0, 0, Math.PI * 2);
+  g.fill();
+  return c.toDataURL("image/png");
+}
+
+test("maxColors caps every candidate, including the merge plan (P1-03)", async () => {
+  const src = sampleDataUrl();
+  const result = await runWashPipeline({
+    beforeSource: src,
+    afterSource: src,
+    size: 24,
+    maxColors: 2,
+    isPendant: true,
+  });
+  assert.equal(result.candidates.length, 4);
+  for (const candidate of result.candidates) {
+    assert.ok(
+      candidate.cfg.max <= 2,
+      `${candidate.plan.id} raised maxColors to ${candidate.cfg.max}`,
+    );
+    const used = new Set(candidate.grid.filter((n) => n >= 0)).size;
+    assert.ok(
+      used <= 2,
+      `${candidate.plan.id} used ${used} colors despite maxColors=2`,
+    );
+  }
+});
+
+test("a pendant request above 36 cells still yields all four plans (P1-02)", async () => {
+  const src = sampleDataUrl();
+  const result = await runWashPipeline({
+    beforeSource: src,
+    afterSource: src,
+    size: 52,
+    maxColors: 10,
+    isPendant: true,
+  });
+  assert.equal(result.candidates.length, 4);
+  for (const candidate of result.candidates) {
+    assert.equal(candidate.cfg.w, 52);
+    assert.equal(candidate.cfg.mini, false);
+  }
+});
+
+test("a fully transparent image fails instead of reporting a zero-bead wash (P2-03)", async () => {
+  const c = createCanvas(160, 160);
+  const blank = c.toDataURL("image/png");
+  await assert.rejects(
+    () =>
+      runWashPipeline({
+        beforeSource: blank,
+        afterSource: blank,
+        size: 24,
+        maxColors: 8,
+        isPendant: true,
+      }),
+    /未识别出有效豆块/,
+  );
+});
+
+const demoBundle = buildSync({
+  stdin: {
+    contents: "export * from './ai-demo'",
+    resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+  },
+  bundle: true,
+  write: false,
+  format: "esm",
+});
+const { demoRestyleCandidate } = await import(
+  "data:text/javascript;base64," +
+    Buffer.from(demoBundle.outputFiles[0].text).toString("base64")
+);
+
+test("the offline demo redraw is a decodable flat PNG with a white margin", async () => {
+  const url = demoRestyleCandidate("pet-chibi");
+  assert.match(url, /^data:image\/png;base64,/);
+  const im = await loadImage(url);
+  assert.equal(im.width, 384);
+  assert.equal(im.height, 384);
 });

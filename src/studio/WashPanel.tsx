@@ -12,231 +12,155 @@
 //
 // Everything here runs on the main thread in a `Runner` worker. No network.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ImagePlus, Sparkles, Wand2, X } from "lucide-react";
-import { Runner, load, type Config } from "../algorithm/runner";
-import { connectShort } from "../algorithm/pendant";
-import {
-  pickWash,
-  scoreWashCandidate,
-  washNeedsWork,
-  washPlans,
-  washSummary,
-  type WashCandidate,
-} from "../algorithm/wash";
-import {
-  autoTrimSubjectFrame,
-  evaluateCraftScore,
-} from "../algorithm/craft-harness";
+import type { Config } from "../algorithm/runner";
+import { washNeedsWork, washSummary } from "../algorithm/wash";
 import { stats } from "../render/render";
 import { Preview, pickFile } from "./common";
 import { imageFile } from "./model";
+import {
+  WashCancelledError,
+  runWashPipeline,
+  type WashPipelineResult,
+} from "./wash-runner";
 
-export type WashResult = {
-  before: number[];
-  after: number[];
-  afterCfg: Config;
-  afterMode: number;
-  trimmed: boolean;
-  beforeScore: ReturnType<typeof evaluateCraftScore>;
-  afterScore: ReturnType<typeof evaluateCraftScore>;
-  planLabel: string;
-  summary: string;
-  // Every candidate, so the UI can offer the runner-up without re-running.
-  candidates: Array<WashCandidate & { cfg: Config }>;
-};
+export type WashResult = WashPipelineResult;
 
 export function WashPanel({
   image,
+  name,
   size,
+  maxColors,
   isPendant,
+  ready,
   onImage,
   onAccept,
+  onSwitchRestyle,
+  onOpenSpell,
   busy,
+  onBusyChange,
 }: {
   // The uploaded source, as a data URL. Owned by the parent so the AI-restyle
   // mode can share it.
   image: string;
+  // The file name is owned by the parent too, so switching tabs and coming back
+  // does not lose the label or the remove button.
+  name: string;
   size: number;
+  maxColors: number;
   isPendant: boolean;
+  ready: boolean;
   onImage: (data: string, name: string) => void;
   // "Enter the editor with this grid."
   onAccept: (grid: number[], ms: number, cfg: Config, mode: number) => void;
+  // Hand the already-uploaded photo to Mode B without a second upload/network.
+  onSwitchRestyle?: (image: string, name: string) => void;
+  onOpenSpell?: () => void;
   busy: boolean;
+  onBusyChange?: (busy: boolean) => void;
 }) {
-  const [name, setName] = useState("");
   const [running, setRunning] = useState(false);
+  const [adopting, setAdopting] = useState(false);
   const [failure, setFailure] = useState("");
   const [result, setResult] = useState<WashResult | null>(null);
-  const [elapsed, setElapsed] = useState(0);
   const [choice, setChoice] = useState<"after" | "before">("after");
   const attempt = useRef(0);
-  const runner = useRef<Runner | null>(null);
+  const pickSeq = useRef(0);
+  const mountedRef = useRef(true);
+  const taskRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    onBusyChange?.(running || adopting);
+    return () => onBusyChange?.(false);
+  }, [running, adopting, onBusyChange]);
 
   // Any change to the source or the grid invalidates the wash: the scores were
-  // measured on a different reading.
+  // measured on a different reading. Abort the running pipeline too so the
+  // running flag can never stick after a mid-wash parameter change.
   useEffect(() => {
     attempt.current++;
+    taskRef.current?.abort();
+    taskRef.current = null;
+    setRunning(false);
     setResult(null);
     setFailure("");
     setChoice("after");
-  }, [image, size, isPendant]);
+  }, [image, size, maxColors, isPendant]);
 
-  useEffect(
-    () => () => {
-      runner.current?.dispose();
-      runner.current = null;
-    },
-    [],
-  );
-
-  const base = useMemo<Config>(() => {
-    const w = size;
-    return {
-      w,
-      h: w,
-      max: isPendant ? 8 : 16,
-      ink: 65,
-      remove: true,
-      outline: true,
-      shadows: true,
-      mini: isPendant,
-      frame: { zoom: 1, x: 0.5, y: 0.5 },
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      attempt.current++;
+      pickSeq.current++;
+      taskRef.current?.abort();
+      taskRef.current = null;
     };
-  }, [size, isPendant]);
+  }, []);
 
-  async function adopt(file: File) {
-    const id = attempt.current;
+  async function adopt(file: File, seq: number) {
+    setAdopting(true);
     try {
       const data = await imageFile(file);
-      if (id !== attempt.current) return;
+      if (!mountedRef.current || seq !== pickSeq.current) return;
       setFailure("");
-      setName(file.name);
       onImage(data, file.name);
     } catch (e) {
-      setFailure(e instanceof Error ? e.message : "读取图片失败");
+      if (mountedRef.current && seq === pickSeq.current)
+        setFailure(e instanceof Error ? e.message : "读取图片失败");
+    } finally {
+      if (mountedRef.current && seq === pickSeq.current) setAdopting(false);
     }
   }
 
   function choose() {
-    pickFile(adopt, setFailure);
+    if (!ready || running || busy || adopting) return;
+    // Allocate the sequence before the picker opens: if the panel unmounts or
+    // the user picks again while this dialog is still open, a late onchange
+    // callback is dropped at the entry instead of landing in a wrong session.
+    const seq = ++pickSeq.current;
+    pickFile(
+      (file) => {
+        if (!mountedRef.current || seq !== pickSeq.current)
+          return Promise.resolve();
+        return adopt(file, seq);
+      },
+      (err) => {
+        if (mountedRef.current && seq === pickSeq.current) setFailure(err);
+      },
+    );
   }
 
   async function run() {
     if (!image || running) return;
-    const id = attempt.current;
+    const id = ++attempt.current;
+    const ctrl = new AbortController();
+    taskRef.current = ctrl;
     setRunning(true);
     setFailure("");
-    const started = performance.now();
-    const engine = new Runner();
-    runner.current = engine;
     try {
-      // 1. Decode a bounded working raster to compute auto-trim framing and
-      // detect whether the input is a pseudo-pixel image needing walk-cut snap.
-      const decoded = await load(image);
-      if (id !== attempt.current) return;
-      const probeScale = Math.min(
-        1,
-        512 /
-          Math.max(
-            1,
-            decoded.naturalWidth || decoded.width,
-            decoded.naturalHeight || decoded.height,
-          ),
-      );
-      const pw = Math.max(
-        1,
-        Math.round((decoded.naturalWidth || decoded.width) * probeScale),
-      );
-      const ph = Math.max(
-        1,
-        Math.round((decoded.naturalHeight || decoded.height) * probeScale),
-      );
-      const probeCanvas = document.createElement("canvas");
-      probeCanvas.width = pw;
-      probeCanvas.height = ph;
-      const probeCtx = probeCanvas.getContext("2d", {
-        willReadFrequently: true,
-      });
-      const trim = probeCtx
-        ? (() => {
-            probeCtx.drawImage(decoded, 0, 0, pw, ph);
-            const rgba = probeCtx.getImageData(0, 0, pw, ph).data;
-            return autoTrimSubjectFrame(rgba, pw, ph, base.w, base.h);
-          })()
-        : {
-            trimmed: false,
-            occupancyBefore: 1,
-            frame: base.frame,
-            detectedGrid: undefined,
-          };
-
-      // The "before" reading is the mode-7 conversion with the plainest possible
-      // config (untrimmed full frame, zero extra tolerance).
-      const plain: Config = { ...base, bgTolerance: 0, minBeads: 0, max: 64 };
-      const plainRun = await engine.run(image, plain);
-      if (id !== attempt.current) return;
-      const before = plainRun.grids[7] ?? [];
-      if (!before.length) throw Error("没有得到图纸");
-
-      // Run each plan with the auto-trimmed frame (and grid snap if pseudo-pixel detected).
-      const candidates: Array<WashCandidate & { cfg: Config }> = [];
-      for (const plan of washPlans({ mini: isPendant })) {
-        const cfg: Config = {
-          ...base,
-          frame: trim.frame,
-          snap: trim.detectedGrid ? true : plan.patch.snap,
-          ...plan.patch,
-        };
-        if (plan.patch.max !== undefined) cfg.max = plan.patch.max;
-        const out = await engine.run(image, cfg);
-        if (id !== attempt.current) return;
-        const raw = out.grids[plan.mode] ?? [];
-        if (!raw.length) continue;
-        const grid =
-          isPendant && plan.mode === 9 ? connectShort(raw, cfg.w, []) : raw;
-        candidates.push({
-          ...scoreWashCandidate(plan, grid, cfg.w, cfg.h, {
-            isPendant,
-            removeBg: true,
-          }),
-          cfg,
-        });
-      }
-      if (id !== attempt.current) return;
-      if (!candidates.length) throw Error("所有洗图方案都没能生成图纸");
-
-      const picked = pickWash(candidates);
-      const best =
-        candidates.find((c) => c.plan.id === picked?.plan.id) ?? candidates[0];
-      const beforeScore = evaluateCraftScore(before, base.w, base.h, {
+      const next = await runWashPipeline({
+        beforeSource: image,
+        afterSource: image,
+        size,
+        maxColors,
         isPendant,
-        removeBg: true,
+        signal: ctrl.signal,
+        isCancelled: () => id !== attempt.current,
       });
-      setResult({
-        before,
-        after: best.grid,
-        afterCfg: best.cfg,
-        afterMode: best.plan.mode,
-        trimmed: trim.trimmed,
-        beforeScore,
-        afterScore: best.score,
-        planLabel: best.plan.label,
-        summary: washSummary(beforeScore, best.score),
-        candidates,
-      });
-      setElapsed(Math.round(performance.now() - started));
+      if (id !== attempt.current) return;
+      setResult(next);
       setChoice("after");
     } catch (e) {
-      if (id === attempt.current)
+      if (id === attempt.current && !(e instanceof WashCancelledError))
         setFailure(
           e instanceof Error ? e.message : "本机洗图失败，请换一张图片",
         );
     } finally {
-      if (id === attempt.current) {
+      if (taskRef.current === ctrl) {
+        taskRef.current = null;
         setRunning(false);
-        runner.current = null;
-        engine.dispose();
       }
     }
   }
@@ -281,23 +205,37 @@ export function WashPanel({
         <button
           type="button"
           className="line5"
-          disabled={running || busy}
+          disabled={!ready || running || busy || adopting}
           onClick={choose}
         >
           <ImagePlus /> {image ? "更换图片" : "选择图片"}
         </button>
       </div>
-      {name && image && (
+      {onOpenSpell && (
+        <button
+          type="button"
+          className="line5"
+          disabled={running || busy || adopting}
+          onClick={onOpenSpell}
+        >
+          还没有图？打开豆包 / 即梦拼豆生图咒语锦囊
+        </button>
+      )}
+      {image && (
         <span className="aiRef5">
           <img src={image} alt="" />
-          <span>{name}</span>
+          <span>{name || "已选图片"}</span>
           <button
             type="button"
             aria-label="移除待洗图片"
             disabled={running}
             onClick={() => {
               attempt.current++;
-              setName("");
+              pickSeq.current++;
+              taskRef.current?.abort();
+              taskRef.current = null;
+              setAdopting(false);
+              setRunning(false);
               onImage("", "");
             }}
           >
@@ -309,7 +247,7 @@ export function WashPanel({
         <button
           type="button"
           className="solid5"
-          disabled={running || busy}
+          disabled={!ready || running || busy || adopting}
           onClick={choose}
         >
           <ImagePlus /> 选择本机图片开始洗图
@@ -319,7 +257,7 @@ export function WashPanel({
         <button
           type="button"
           className="solid5"
-          disabled={running || busy}
+          disabled={!ready || running || busy}
           onClick={() => void run()}
           aria-busy={running}
         >
@@ -373,7 +311,7 @@ export function WashPanel({
           </div>
           <p className="washSummary5" role="status">
             {result.summary}
-            {elapsed ? ` · 本机用时 ${elapsed} ms` : ""}
+            {result.elapsed ? ` · 本机用时 ${result.elapsed} ms` : ""}
           </p>
           <div className="washPlans5" role="group" aria-label="洗图方案">
             {result.candidates.map((candidate, i) => (
@@ -392,17 +330,36 @@ export function WashPanel({
             ))}
           </div>
           {washNeedsWork(result.afterScore) && (
-            <p className="aiMessage5">
-              这张图纸的可拼性只有 {result.afterScore.total}{" "}
-              分，结构问题本机改不动。 可以换「照片萌化重构」让模型重画轮廓。
-            </p>
+            <div className="washNeeds5">
+              <p className="aiMessage5">
+                这张图纸的可拼性只有 {result.afterScore.total}{" "}
+                分，结构问题本机改不动。 可以换「照片萌化重构」让模型重画轮廓。
+              </p>
+              {onSwitchRestyle && (
+                <button
+                  type="button"
+                  className="line5"
+                  disabled={running || busy}
+                  onClick={() =>
+                    onSwitchRestyle(image, name || "待重构照片")
+                  }
+                >
+                  换照片萌化重构
+                </button>
+              )}
+            </div>
           )}
           <button
             type="button"
             className="solid5"
             disabled={running || busy || !result.after.some((n) => n >= 0)}
             onClick={() =>
-              onAccept(result.after, elapsed, result.afterCfg, result.afterMode)
+              onAccept(
+                result.after,
+                result.elapsed,
+                result.afterCfg,
+                result.afterMode,
+              )
             }
           >
             进入像素编辑

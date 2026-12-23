@@ -779,11 +779,35 @@
 }
 
 /* --- Job switcher: local wash vs idea generation ------------------------- */
+.studio5 .aiJobBar5 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+}
 .studio5 .aiJobTabs5 {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 8px;
+  min-width: 0;
+}
+.studio5 .aiSpellTrigger5 {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--line5, rgba(0, 0, 0, 0.12));
+  border-radius: 999px;
+  background: transparent;
+  font-size: 12px;
+  cursor: pointer;
+}
+.studio5 .aiSpellTrigger5 svg {
+  width: 14px;
+  height: 14px;
 }
 .studio5 .aiJobTabs5 button {
   padding: 5px 10px;
@@ -798,4 +822,177 @@
   background: rgba(38, 148, 108, 0.1);
   color: #1c6b4f;
   font-weight: 600;
+}
+
+/* --- Mode B: photo restyle ----------------------------------------------- */
+.studio5 .restyle5 {
+  min-width: 0;
+}
+.studio5 .restyleCards5 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.studio5 .restyleCards5 button {
+  display: grid;
+  gap: 3px;
+  text-align: start;
+  justify-items: start;
+  align-content: start;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line5, rgba(0, 0, 0, 0.12));
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+}
+.studio5 .restyleCards5 button[aria-pressed="true"] {
+  border-color: #26946c;
+  box-shadow: 0 0 0 2px rgba(38, 148, 108, 0.18);
+  background: rgba(38, 148, 108, 0.08);
+}
+.studio5 .restyleCards5 b {
+  font-size: 12px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.studio5 .restyleCards5 small,
+.studio5 .restyleCards5 span {
+  font-size: 10px;
+  line-height: 1.4;
+  opacity: 0.72;
+  overflow-wrap: anywhere;
+}
+.studio5 .restyleNote5 {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+}
+.studio5 .restyleNote5 input {
+  width: 100%;
+  min-width: 0;
+}
+.studio5 .washNeeds5 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid rgba(178, 104, 46, 0.35);
+  border-radius: 10px;
+  background: rgba(240, 180, 90, 0.12);
+}
+.studio5 .washNeeds5 p {
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 0;
+}
+.studio5 .restyleViewer5 {
+  min-width: 0;
+}
+.studio5 .restyleScore5 {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid #bac7da;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.studio5 .restyleScore5 > b {
+  font-size: 13px;
+}
+.studio5 .restyleScore5 > p {
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.78;
+}
+.studio5 .restyleTotals5 {
+  font-weight: 600;
+  color: #1c6b4f;
+  overflow-wrap: anywhere;
+}
+.studio5 .restyleFacts5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  min-width: 0;
+}
+.studio5 .restyleFacts5 span {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--ai-deep, #dfe4ec);
+  white-space: nowrap;
+}
+.studio5 .restylePlans5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.studio5 .spell5 {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  max-width: 100%;
+}
+.studio5 .spell5 p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.78;
+  overflow-wrap: anywhere;
+}
+.studio5 .spellTargets5,
+.studio5 .spellSizes5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.studio5 .spellTargets5 button,
+.studio5 .spellSizes5 button {
+  font-size: 12px;
+  padding: 5px 10px;
+  border: 1px solid var(--line5, rgba(0, 0, 0, 0.12));
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  min-height: 34px;
+}
+.studio5 .spellTargets5 button[aria-pressed="true"],
+.studio5 .spellSizes5 button[aria-pressed="true"] {
+  border-color: #26946c;
+  background: rgba(38, 148, 108, 0.1);
+  color: #1c6b4f;
+  font-weight: 600;
+}
+.studio5 .spell5 small {
+  font-size: 11px;
+  opacity: 0.72;
+  overflow-wrap: anywhere;
+}
+.studio5 .spell5 textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  resize: vertical;
+  font-size: 12px;
+  line-height: 1.55;
+  background: var(--neo-base);
+  border-color: #aab7cb;
+  box-shadow: var(--neo-inset-small);
+}
+@media (max-width: 710px) {
+  .studio5 .restyleCards5 {
+    grid-template-columns: 1fr;
+  }
+  .studio5 .restyleFacts5 span {
+    white-space: normal;
+  }
 }

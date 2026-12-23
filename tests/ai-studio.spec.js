@@ -34,6 +34,7 @@ async function openStudio(p) {
   await expect(
     p.getByRole("heading", { name: "AI 工作室", exact: true }),
   ).toBeVisible();
+  await button(p, "从想法生成").click();
   expect(decodeURIComponent(new URL(p.url()).hash)).toBe("#AI 创作");
 }
 
@@ -120,6 +121,7 @@ test("new session does not save a Work; reopen restores the prior session", asyn
   await button(p, "生成候选").click();
   await button(p, "选择候选 2").click();
   await button(p, "新建会话").click();
+  await button(p, "从想法生成").click();
   await expect(description(p)).toHaveValue("");
   expect(await works(p)).toHaveLength(0);
 

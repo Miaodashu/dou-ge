@@ -79,12 +79,14 @@ export function NumberBox({
   on,
   min = 1,
   max = 128,
+  disabled = false,
 }: {
   label: string;
   value: number;
   on: (n: number) => void;
   min?: number;
   max?: number;
+  disabled?: boolean;
 }) {
   return (
     <label className="num5">
@@ -95,6 +97,7 @@ export function NumberBox({
         aria-label={label}
         min={min}
         max={max}
+        disabled={disabled}
         defaultValue={value}
         onKeyDown={(e) => {
           if (e.key === "Enter") e.currentTarget.blur();

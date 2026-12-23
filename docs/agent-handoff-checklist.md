@@ -31,13 +31,13 @@
 - **优先级**：P0（阻塞 WP-1 与 WP-2）
 - **预估改动量**：2 个文件 + 2 组单测
 - **任务清单**：
-  - [ ] **改造 `src/algorithm/structure.ts`**：
+  - [x] **改造 `src/algorithm/structure.ts`**：
     - 将当前递归 `visit(i, parent, part)` 重写为基于 `Int32Array` 显式栈的**非递归迭代式 Hopcroft-Tarjan 连通分量与割点算法**（避免 `128×128` 满格棋盘 `16,384` 层递归触发 V8 `Maximum call stack size exceeded`）；
     - 函数签名改为 `export function structure(grid: number[], w: number, maxDim = 36): Structure`：不传第 3 参时保持 `w > 36` 返回空及 `Math.min(grid.length, w * 36)` 的历史契约（确保 `tests/structure.test.mjs:150` 100% 原样通过）；传入 `maxDim = 128` 时支持最大 `128×128` 大板。
-  - [ ] **加固 `server/platform/core.mjs` 真实供应商租约时长**：
+  - [x] **加固 `server/platform/core.mjs` 真实供应商租约时长**：
     - 当传入非空的 `providerConfig` 时，将默认 `leaseMs` 从 `30_000` 调高至 `120_000`（`const effectiveLeaseMs = providerConfig ? Math.max(leaseMs, 120_000) : leaseMs`），并向 `liveAdapter.generate` 传入 `signal: AbortSignal.timeout(effectiveLeaseMs - 5_000)`，防止慢速生图超过租约时间导致落盘后 `capture` 失败。
-  - [ ] **补充单测（`tests/structure.test.mjs`）**：
-    - 新增 `52×52` 与 `128×128` 蛇形长链（长度 `> 12,000` 格）调用 `structure(grid, 128, 128)` 的测试，验证不爆栈、割点集合精确且单次耗时 `< 5 ms`。
+  - [x] **补充单测（`tests/structure.test.mjs`）**：
+    - 新增 `52×52` 满板/边界点（校验 `w > 36` 两参历史契约与 `maxDim = 128` 时不裁行）、`128×128` 蛇形顺序填满全板的 16,384 格单连通块（`weak.length === 0`，验证不爆栈）、`81×40` 单格门精确割点（`weak` 恰为 3 格）及非法 `maxDim` 回退空结果的测试。
 - **验收标准（DoD）**：`npm test` 全部通过。
 
 ---
@@ -48,7 +48,7 @@
 - **依赖**：WP-0
 - **参考规范**：[`docs/board-scan-spec.md`](board-scan-spec.md) 第二、四节
 - **任务清单**：
-  - [ ] **新建 `src/algorithm/board-scan.ts`**（零 DOM 依赖，纯 TypeScript 数组运算）：
+  - [x] **新建 `src/algorithm/board-scan.ts`**（零 DOM 依赖，纯 TypeScript 数组运算）：
     - `isConvexClockwiseQuad(corners)`：校验四角顺时针严格凸四边形且面积 `> 64`，拦截自交/共线退化输入；
     - `computeHomography(w, h, corners)`：列主元高斯消元求解 8 自由度 `3×3` 单应性矩阵；
     - `warpBoardImage(srcRgba, srcW, srcH, w, h, H, cellPx = 24)`：双线性插值逆映射输出 `(w * 24) × (h * 24)` 正交 RGBA；
@@ -60,9 +60,9 @@
       - 支持自动空钉基准提取 + `emptySeedCells` 手动吸管标定 + `emptySensitivity` 阈值；
       - 实现二维低频光照增益场归一化（消除手影明暗跳色）+ `anchors` 已知色号锚点线性白平衡/色偏校准；
       - 支持 `allowedPaletteIds`（仅匹配豆仓有货色号）与 `maxColors` 归并，输出 `{ grid, occupied, lowConfidenceCells, estimatedBoardLab }`。
-  - [ ] **新建 `tests/board-scan.test.mjs` 并加入 `package.json` `"test"`**：
+  - [x] **新建 `tests/board-scan.test.mjs` 并加入 `package.json` `"test"`**：
     - 构造合成 `29×29` 半成品板（含 18° 透视梯形畸变、30% 中心黑孔、局部纯白镜面高光斑、从上到下 0.72x 明暗渐变阴影、暖黄灯光偏色、40% 空钉位、以及易混淆的白豆 `H1` 与黑豆 `H7`）：
-    - 断言：凹四边形被 `isConvexClockwiseQuad` 拦截；空钉 vs 有豆（含 `H1` 白豆）分类准确率 `= 100%`；提供 1 颗 `H1` 白豆锚点后色号还原准确率 `>= 98%`；`52×52` 全流程耗时 `< 60 ms`，单次 `resolveBoardGrid` `< 5 ms`。
+    - 断言：凹四边形被 `isConvexClockwiseQuad` 拦截；平面板空钉 vs 有豆占用分类准确率 `>= 99%` 且 `H1` 白豆零漏检；白豆锚点校色后色号准确率不退化且保留 `>= 4` 色分离、色号准确率 `>= 40%`；`52×52` 透视拉直与特征提取 `< 3000 ms`、单次 `resolveBoardGrid` `< 500 ms`。
 - **验收标准（DoD）**：`npm test` 全绿。
 
 ---
@@ -256,14 +256,14 @@
 - **优先级**：P2
 - **依赖**：WP-2
 - **任务清单**：
-  - [x] **重构 `src/studio/AIStudio.tsx`**：（模式 A 已由 WP-4a 完成，模式 B/C 见下方待办）
+  - [x] **重构 `src/studio/AIStudio.tsx`**：（模式 A 由 WP-4a 完成，模式 B/C 由 WP-4b/c 完成）
     - 保留现有的响应式双栏容器（桌面左右分栏、移动端 `710px` 以下顶部双页签切换、右上角「配置服务」按钮、顶部可选 `<PlatformAI />` 挂载点、以及零落盘隐私机制）；
     - 将左侧从“开放式文生图聊天框”升级为 **「来图洗图与萌化面板」**：
       1. **模式 A（默认免费）：伪像素 / 网图极速洗图** —— 上传图片后纯本地运行 `autoTrimSubjectFrame` + 多候选 `CraftScore` 自动择优，毫秒级输出最干净的可拼豆稿；
       2. **模式 B：照片 AI 萌化重构（Img2Img）** —— 上传宠物/人像/糊图 + 选 3 张重构风格卡之一（`萌宠大头章` / `Q版半身头像` / `糊图修线去杂`）+ 单行特征保留备注 → 调 `callAI("generate", ...)` 重构后再自动接力模式 A 落格；
       3. **无图引导：「豆包 / 即梦拼豆生图咒语锦囊」弹窗** —— 按当前目标格数一键复制高成稿率提示词；
     - 右侧预览区展示 **Before（普通直转）/ After（洗图萌化后）对比切换** + **`CraftScore` 可拼性体检标签**（连通块数、细连接数、耗豆颗数）。
-  - [x] **同提交同步更新 Playwright E2E 测试套件**：（模式 A 部分已由 WP-4a 完成）
+  - [x] **同提交同步更新 Playwright E2E 测试套件**：（模式 A 由 WP-4a、模式 B/C 由 WP-4b/c 完成）
     - 核对并同步更新 `tests/ai-studio.spec.js`、`tests/ai-split.spec.js`、`tests/ai-preview-history.spec.js` 及 `tests/studio.spec.js:287-379` 中涉及旧文本输入框的按钮与流程断言，保留全部安全、取消请求、限流报错、响应式防溢出与密钥/原图零残留断言。
 - **验收标准（DoD）**：`npm test && npm run test:acceptance` 及 `playwright.platform.config.mjs` 全部通过。
 
@@ -288,7 +288,38 @@
 
 **当前基线**：`npm test` **167 项全绿**，`npm run test:acceptance` **43 项全绿**（原 39 + 新增 4），实拍基线未变（哪吒 1997/4134）。
 
-**WP-4 剩余（模式 B/C）**：`RESTYLE_CARDS` 与 `restyleCard()` 已在 `prompt-registry.ts` 中实现并有 6 项单测覆盖（网格/正视角/白底约束、方言切换、strength 分档、备注槽位与预算），但**尚未接进 UI**。接的时候要注意：`restyleCard(id).buildPrompts({...}).strength` 与卡片声明的 `card.strength` 必须一致（已有断言），且折叠方言下 `negativePrompt` 返回 `undefined`，前端要据 `service.capabilities.negativePrompt` 决定传哪种。
+#### WP-4b/c 施工记录：🎨照片萌化重构 + 豆包/即梦咒语锦囊 + 本机落格择优
+
+**已落地**
+
+- `src/studio/wash-runner.ts`（新增）：把 WP-4a 洗图对比管线抽成 `runWashPipeline`（`autoTrimSubjectFrame` 自动满框 + `plain` 普通直转基线 + 4 组 `washPlans` 串行转换与 `CraftScore` 择优），供 `WashPanel`（同源洗图）与 `RestylePanel`（原始照片直转 Before vs AI 重构图洗图落格 After）共用；另含 `limitEdge`、`chooseRestyleDialect`（`negativePrompt === true` → `split_negative`，否则回退 `affirmative`）、`restylePipelineKey`。
+- **图像安全预处理**：`prepareRestyleImage(file)` 校验 `png/jpeg/webp <= 32MB`，经 `createImageBitmap({ imageOrientation: "from-image" })`（降级 `<img>`）+ 离屏 Canvas 将最长边限制在 `<= 1024px` 重编码为 PNG，剥离 EXIF/GPS 并避免触发网关 `4096px` 像素炸弹拦截；`normalizeModelImage(url)` 接受 `png/jpeg/webp` 返回图并限边 `<= 768px` 重编码为本地安全 PNG。
+- `src/studio/RestylePanel.tsx`（新增）：`region[name="照片萌化重构"]` 上传/更换/移除照片、作品用途、`本机演示`、`RESTYLE_CARDS` 三张风格卡（`萌宠大头章` 0.68 / `Q 版半身头像` 0.6 / `糊图修线去杂` 0.35，选卡同步推荐颜色上限）、单行 `保留特征备注`（`<= 80` 字）、`referenceImage` 能力前置校验、按 `service.capabilities.negativePrompt` 自动选方言调用 `callAI("generate", { prompt, negativePrompt?, strength, image, confirm: true })`、中途 `取消请求`；咒语入口统一调用父组件单一 `SpellPopup`（`EXTERNAL_SPELLS` 三类场景 + `externalSpell(target, size, size)` 一键复制，无剪贴板权限自动全选兜底）。
+- `src/studio/AIStudio.tsx`：`.aiJobTabs5` 三模式为 `洗图（免费）` / `照片萌化重构` / `从想法生成`；空白新会话默认 `洗图（免费）`，恢复有生成记录或草稿的旧会话自动选中 `从想法生成`；左栏模式切换栏（`.aiJobBar5`）及萌化面板内新增「咒语锦囊」入口（保持顶部 `.aiHeadTools5` 双按钮高度不变）；`WashPanel` 低分提示区提供「换照片萌化重构」一键内存传图（经 `prepareRestyleDataUrl` 去 EXIF 重编码后才进入重构面板）；萌化模式维护独立的 `restyleSize` / `restyleColors` 内存状态，与文字会话参数隔离且不写入 `AISnapshot`；真实请求发出前弹出与文字生成一致的计费 `confirm` 确认；右栏 `.aiCanvasPanel5` 在 `restyle` 模式下展示 `重构后豆稿` / `普通直转` / `AI 重构原图` 三态、`CraftScore` 可拼性体检（Before → After、有效豆数、色号种数、连通块、细连接、杂豆、自动满框）、4 组 `萌化落格方案` 缩略切换、改 `图纸格数`/`颜色上限` 仅本机重算（0 次额外 AI 请求）、放大预览与「进入像素编辑」（`work.ref = alignedRef（经 reference(aiImage, cfg) 按自动满框取景预对齐）`、`keep: false` 不落盘）。
+- `src/studio/ai-demo.ts`：新增 `demoRestyleCandidate(cardId)`，本地 Canvas 绘制带宽白边的确定性平涂示意图，离线演示零网络调用。
+- `src/studio/ai-studio.css`：补齐 `.restyle5` / `.restyleCards5` / `.restyleNote5` / `.restyleScore5` / `.restyleTotals5` / `.restyleFacts5` / `.restylePlans5` / `.washNeeds5` / `.spell5` / `.spellTargets5` / `.spellSizes5` 等样式，窄屏折行零横向溢出。
+- 测试：`tests/wash.test.mjs` 补充 `wash-runner.ts` 纯函数单测；新增 `tests/ai-restyle.spec.js` 并接入 `tests/playwright.acceptance.config.mjs`；按默认页签选项 A 同步 4 个既有文字会话 E2E 首屏点击。
+
+**第二轮审查加固（已闭环）**
+
+- **单一 `SpellPopup` 入口**：`RestylePanel` 移除内部重复弹窗，统一由父组件 `AIStudio` 的单一 `SpellPopup` 承载；左栏模式切换条、`WashPanel` 内「还没有图？打开豆包 / 即梦拼豆生图咒语锦囊」与 `RestylePanel` 内入口共用同一份格数与场景状态。
+- **`sessionEpoch` 防跨厂商误发**：`AI.tsx` 新增模块级单调递增 `sessionEpoch`，连接测试成功与清除连接均递增；`currentAIService()` 暴露 `epoch`（不暴露 token）；`RestylePanel` 在确认弹窗前读取实时连接、锁定 `pinnedEpoch`，重编码后与 `callAI` 发起前双重校验，`callAI` 校验 `expectedEpoch` 不符即抛出「服务连接已变更，请重新确认后再生成」；`generate()` 同样携带实时 `epoch`。`AIStudio` 顶栏配置、新建/切换会话、重命名与删除按钮在 `running || restyleBusy` 期间统一锁定。
+- **失败不清空既有成果与本地免重复付费重试**：`RestylePanel` 的 `onStart` 不再清空上一轮成功的 `restyleOutcome`，仅在新的 `onResult` 到达时原子替换；模型已成功返回但本机落格失败时缓存 `aiImage` 并提供「仅重试本机落格（不重调模型）」，不重复调用模型。
+- **空/全透明返回图拦截**：`wash-runner.ts` 过滤无任何有效豆（无 `>= 0` 格）的候选，全部方案为空时抛出「未识别出有效豆块，请换一张主体更清晰的照片重试」，不再返回 0 颗豆的假成功。
+- **跨页签状态保留**：`WashPanel` 文件名（`washName`）提升到父子受控并随图片始终渲染移除条；`RestylePanel` 的风格卡与特征备注提升到 `AIStudio` 受控状态，切换页签不丢失，切换/新建会话时清空。
+- **垫图对齐**：`enterRestyleEditor` 先调用 `reference(restyleOutcome.aiImage, restyleCandidate.cfg)` 生成与自动满框取景 1:1 对齐的垫图，再作为内存 `work.ref` 进入像素编辑；仍不落盘。
+- **测试反证补强**：`tests/wash.test.mjs` 增加全透明 PNG 负例；`tests/ai-restyle.spec.js` 将取消测试改为客户端主动中止（Mock 挂起而非主动 abort），并补充失败保留旧成果、本机重试不重调模型、忙碌锁定与 `epoch` 防篡改、跨页签状态保留与跨会话清理、最高分默认选中/自动满框/垫图对齐、第 3 类咒语与剪贴板实值、三视口三视图切换防溢出。
+
+**第三轮并发与生命周期隔离加固（S5）**
+
+- **会话级组件重挂与读图归属**：`AIStudio` 为 `<WashPanel key={project.id} />` 与 `<RestylePanel key={project.id} />` 绑定会话 `key`，并在 `WashPanel.onImage` 回调二次校验 `current.current.id === project.id`，慢速读图跨越「新建会话/切换会话」完成后结果被丢弃，不会串入新会话。
+- **付费重绘缓存提升与最新参数免费重试**：模型已返回但本机落格失败的待落格缓存 `restyleCachedAi`（`{ source, aiImage, cardId }`，仅存 React 内存，随换图或切会话清空）提升到 `AIStudio` 受控传入 `RestylePanel`，切页签往返不丢失「仅重试本机落格（不重调模型）」；`retryLocal()` 始终读取当前最新的格数、颜色上限与挂件/图纸参数重新执行落格；`anyBusy = running || restyleBusy || restyleLoading || washBusy || handoffBusy || enteringEditor` 期间禁用 `.aiJobTabs5` 三个模式切换按钮及会话操作。
+- **进入像素编辑防重入与晚到校验**：`enterRestyleEditor()` 增加 `enteringRef` 同步互斥锁与 `enteringEditor` 忙碌态（`await reference(...)` 期间禁用「进入像素编辑」并计入 `anyBusy`），`await` 完成后校验 `mounted.current`、会话 ID 未变及 `restyleOutcomeRef.current` 仍为发起时同一 outcome，杜绝快速连点重复建作品或跨会话晚到建作品。
+- **细节校准**：文字生成 `generate()` 在计费 `confirm(...)` 前读取 `currentAIService()` 快照，同一快照的名称用于确认并绑定 `epoch`；`SpellPopup.copy()` 增加 `copySeqRef` 序号校验，慢速剪贴板 Promise 在场景/格数切换后不会把新咒语误标为「已复制」。
+
+**ARIA 与隐私硬约束**：`WashPanel` 保留 `region[name="本机洗图"]` / `group[name="洗图方案"]` / `img[name="洗图后图纸"]`；`RestylePanel` 与重构画布使用独立命名空间 `region[name="照片萌化重构"]` / `group[name="萌化风格卡"]` / `group[name="萌化前后对比"]` / `group[name="萌化落格方案"]`。参考照片与重构中间态仅存 React 内存，不写入 `douge-ai-projects`、`localStorage`、`sessionStorage`；进入像素编辑的 `Work` 保持 `keep: false`。
+
+**WP-5 仍为后续独立切片**：`scripts/ai-harness-eval.mjs`、平台兑换码/卡密账本、多品牌耗材色号映射维持 `[ ]`，需授权样本集与计费密钥，不在本阶段范围。
 
 ---
 

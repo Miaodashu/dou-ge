@@ -47,6 +47,7 @@ async function start(page, context, width) {
   await expect(
     page.getByRole("heading", { name: "AI 工作室", exact: true }),
   ).toBeVisible();
+  await button(page, "从想法生成").click();
   return async () => {
     expect(unexpected).toEqual([]);
     expect(dialogs).toBe(0);
