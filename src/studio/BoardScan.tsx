@@ -13,6 +13,7 @@ import {
   type QuadCorners,
 } from "../algorithm/board-scan";
 import { paletteCodes, paletteHex } from "../algorithm/color";
+import { rotateRgba90Clockwise } from "../algorithm/image-rotate";
 import { callAI, currentAIService } from "./AI";
 import {
   gridFromRepairedImages,
@@ -45,6 +46,39 @@ const SIZE_PRESETS: { label: string; w: number; h: number }[] = [
   { label: "50×50", w: 50, h: 50 },
   { label: "28×28", w: 28, h: 28 },
 ];
+
+const SPEC_26 = "MARD · 2.6 mm";
+const SPEC_5 = "MARD · 5 mm";
+
+// 29×29 and 28×28 are the standard 5 mm pegboards; the denser 52×52/50×50
+// presets are 2.6 mm. Presets update the bead spec automatically, and the user
+// can still override it explicitly.
+function specForSize(w: number, h: number): string {
+  return (w === 29 && h === 29) || (w === 28 && h === 28) ? SPEC_5 : SPEC_26;
+}
+
+// Downscale a data URL so the request body stays under the gateway's image
+// limit. Returns the original URL when it already fits or cannot be decoded.
+async function limitImageDataUrl(
+  url: string,
+  maxEdge = 1024,
+): Promise<string> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("图片解码失败"));
+    el.src = url;
+  });
+  if (Math.max(img.width, img.height) <= maxEdge) return url;
+  const scale = maxEdge / Math.max(img.width, img.height);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(img.width * scale));
+  canvas.height = Math.max(1, Math.round(img.height * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return url;
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/png");
+}
 
 type Step = 1 | 2 | 3;
 
@@ -125,7 +159,7 @@ const CORNER_LABELS = ["左上", "右上", "右下", "左下"];
 export function BoardScan({
   close,
   create,
-  spec = "MARD · 2.6 mm",
+  spec,
   stock = {},
 }: {
   close: () => void;
@@ -158,6 +192,9 @@ export function BoardScan({
 
   const [cols, setCols] = useState(29);
   const [rows, setRows] = useState(29);
+  const [specChoice, setSpecChoice] = useState(
+    () => spec ?? specForSize(29, 29),
+  );
   const [kind, setKind] = useState<BoardScanKind>("pegboard_wip");
 
   const [corners, setCorners] = useState<QuadCorners | null>(null);
@@ -170,9 +207,9 @@ export function BoardScan({
   const [limitColors, setLimitColors] = useState(false);
   const [emptySeeds, setEmptySeeds] = useState<number[]>([]);
   const [anchors, setAnchors] = useState<AnchorCalibration[]>([]);
-  const [pickMode, setPickMode] = useState<
-    "none" | "empty" | "white" | "black"
-  >("none");
+  const [pickMode, setPickMode] = useState<"none" | "empty" | "color">("none");
+  const [anchorColor, setAnchorColor] = useState("H1");
+  const [repairKind, setRepairKind] = useState<"ai" | "local" | null>(null);
   const [cachedScan, setCachedScan] = useState<{
     features: CellFeature[];
     cols: number;
@@ -192,10 +229,10 @@ export function BoardScan({
   const stockedIds = useMemo(() => {
     const ids: number[] = [];
     for (let i = 0; i < paletteHex.length && i < 4096; i++) {
-      if ((stock[spec + "/" + paletteCodes[i]] ?? 0) > 0) ids.push(i);
+      if ((stock[specChoice + "/" + paletteCodes[i]] ?? 0) > 0) ids.push(i);
     }
     return ids.length ? ids : undefined;
-  }, [stock, spec]);
+  }, [stock, specChoice]);
 
   const [result, setResult] = useState<BoardScanResult | null>(null);
   const [warpedUrl, setWarpedUrl] = useState("");
@@ -207,8 +244,17 @@ export function BoardScan({
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   // --- step 1: pick a photo ------------------------------------------------
+  const cancelRepair = useCallback(() => {
+    if (repairTask.current) {
+      repairTask.current.abort();
+      repairTask.current = null;
+      setBusy(false);
+    }
+  }, []);
+
   const pick = useCallback(async (file: File | undefined) => {
     if (!file) return;
+    cancelRepair();
     setError("");
     setBusy(true);
     try {
@@ -225,7 +271,7 @@ export function BoardScan({
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [cancelRepair]);
 
   useEffect(() => {
     return () => {
@@ -403,9 +449,34 @@ export function BoardScan({
     setLoupe(null);
   }
 
+  // Rotate the decoded pixels clockwise and re-centre the corner handles for the
+  // new dimensions. A phone shot held sideways lands 90° off often enough that
+  // dragging four corners by hand is otherwise the main reason people give up.
+  function rotatePhoto() {
+    if (!pixels) return;
+    cancelRepair();
+    const next = rotateRgba90Clockwise(
+      pixels.rgba,
+      pixels.width,
+      pixels.height,
+    );
+    setPixels(next);
+    setCorners(defaultCorners(next.width, next.height));
+    setResult(null);
+    setWarpedUrl("");
+    setCachedScan(null);
+    setEmptySeeds([]);
+    setAnchors([]);
+    setPickMode("none");
+    setRepaired(null);
+    setRepairKind(null);
+    setRepairError("");
+  }
+
   // --- step 3: rectified preview -------------------------------------------
   function runScan() {
     if (!pixels || !corners) return;
+    cancelRepair();
     setError("");
     setBusy(true);
     try {
@@ -429,6 +500,9 @@ export function BoardScan({
       setEmptySeeds([]);
       setAnchors([]);
       setPickMode("none");
+      setRepaired(null);
+      setRepairKind(null);
+      setRepairError("");
       setCachedScan({ features, cols, rows });
       const res = resolveBoardGrid(features, cols, rows, {
         scanKind: kind,
@@ -480,6 +554,7 @@ export function BoardScan({
         }),
       );
       setRepaired(null);
+      setRepairKind(null);
       setRepairError("");
     } catch {
       /* keep previous result */
@@ -558,13 +633,36 @@ export function BoardScan({
       setRepairError("当前连接的模型不支持参考图修图，请切换支持改绘的模型。");
       return;
     }
+    if (
+      !confirm(
+        "将向 " +
+          svc.name +
+          " 发送拉直后的实拍图进行 AI 修图（2 次采样），可能产生费用。确认调用？",
+      )
+    )
+      return;
 
+    const epoch = svc.epoch;
+    const hadLocal = repairKind === "local" && !!repaired;
     const ctrl = new AbortController();
     repairTask.current = ctrl;
     setBusy(true);
     setRepairError("");
+    let sendUrl = warpedUrl;
+    try {
+      sendUrl = await limitImageDataUrl(warpedUrl, 1024);
+    } catch {
+      /* keep the original data URL if it cannot be decoded */
+    }
+    if (ctrl.signal.aborted) {
+      if (repairTask.current === ctrl) {
+        repairTask.current = null;
+        setBusy(false);
+      }
+      return;
+    }
     const input = {
-      warped: warpedUrl,
+      warped: sendUrl,
       cols,
       rows,
       grid: result.grid,
@@ -584,7 +682,7 @@ export function BoardScan({
         : undefined,
     });
     const prompt = repairPromptFor(facts);
-    const body = repairRequest(prompt, warpedUrl, {
+    const body = repairRequest(prompt, sendUrl, {
       flatten: !svc.capabilities.negativePrompt,
     });
 
@@ -592,7 +690,7 @@ export function BoardScan({
     let failure = "";
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const out = await callAI("generate", body, ctrl.signal);
+        const out = await callAI("generate", body, ctrl.signal, epoch);
         if (ctrl.signal.aborted) return;
         const image = (out as { image?: string }).image;
         if (image) images.push(image);
@@ -611,15 +709,22 @@ export function BoardScan({
       });
       if (ctrl.signal.aborted) return;
       if (!outcome.image) {
-        setRepaired(null);
+        if (!hadLocal) {
+          setRepaired(null);
+          setRepairKind(null);
+        }
         setRepairError(outcome.reason ?? "AI 修图未生效，已保留本地识别结果");
       } else {
         setRepaired(outcome);
+        setRepairKind("ai");
         if (outcome.fellBack && outcome.reason) setRepairError(outcome.reason);
       }
     } catch (e) {
       if (ctrl.signal.aborted) return;
-      setRepaired(null);
+      if (!hadLocal) {
+        setRepaired(null);
+        setRepairKind(null);
+      }
       setRepairError(e instanceof Error ? e.message : "AI 修图失败");
     } finally {
       if (repairTask.current === ctrl) {
@@ -637,7 +742,27 @@ export function BoardScan({
     stockOnly,
     stockedIds,
     previewCells,
+    repairKind,
+    repaired,
   ]);
+
+  // Pure local structural repair: fill interior holes and fold near-duplicate
+  // colours. It needs no API key and no network, so it is a first-class action
+  // rather than a hidden fallback behind a failed AI call.
+  function runLocalRepair() {
+    if (!result) return;
+    setRepairError("");
+    setRepaired(
+      localRepair({
+        warped: warpedUrl,
+        cols,
+        rows,
+        grid: result.grid,
+        allowedPaletteIds: stockOnly ? stockedIds : undefined,
+      }),
+    );
+    setRepairKind("local");
+  }
 
   // --- render --------------------------------------------------------------
   return (
@@ -675,9 +800,25 @@ export function BoardScan({
                     onClick={() => {
                       setCols(p.w);
                       setRows(p.h);
+                      setSpecChoice(specForSize(p.w, p.h));
                     }}
                   >
                     {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="scan-row">
+              <span>豆径规格</span>
+              <div className="scan-chips" role="group" aria-label="豆径规格">
+                {[SPEC_26, SPEC_5].map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    aria-pressed={specChoice === s}
+                    onClick={() => setSpecChoice(s)}
+                  >
+                    {s === SPEC_5 ? "5 mm" : "2.6 mm"}
                   </button>
                 ))}
               </div>
@@ -690,11 +831,11 @@ export function BoardScan({
                 min={4}
                 max={128}
                 value={cols}
-                onChange={(e) =>
-                  setCols(
-                    Math.max(4, Math.min(128, Number(e.target.value) || 0)),
-                  )
-                }
+                onChange={(e) => {
+                  const w = Math.max(4, Math.min(128, Number(e.target.value) || 0));
+                  setCols(w);
+                  setSpecChoice(specForSize(w, rows));
+                }}
               />
               <label htmlFor="scan-h">高（格）</label>
               <input
@@ -703,11 +844,11 @@ export function BoardScan({
                 min={4}
                 max={128}
                 value={rows}
-                onChange={(e) =>
-                  setRows(
-                    Math.max(4, Math.min(128, Number(e.target.value) || 0)),
-                  )
-                }
+                onChange={(e) => {
+                  const h = Math.max(4, Math.min(128, Number(e.target.value) || 0));
+                  setRows(h);
+                  setSpecChoice(specForSize(cols, h));
+                }}
               />
             </div>
             <div className="scan-row">
@@ -771,9 +912,20 @@ export function BoardScan({
               <button
                 type="button"
                 className="line5"
-                onClick={() => setStep(1)}
+                onClick={() => {
+                  cancelRepair();
+                  setStep(1);
+                }}
               >
                 上一步
+              </button>
+              <button
+                type="button"
+                className="line5"
+                onClick={rotatePhoto}
+                disabled={busy}
+              >
+                顺时针旋转 90°
               </button>
               <button
                 type="button"
@@ -819,15 +971,32 @@ export function BoardScan({
                 <figure>
                   <div
                     className="scan-grid"
-                    style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}
+                    data-picking={pickMode !== "none" ? "true" : "false"}
+                    style={{
+                      gridTemplateColumns: `repeat(${cols}, 1fr)`,
+                      aspectRatio: `${cols} / ${rows}`,
+                    }}
                   >
                     {previewCells.map((v, i) => {
                       const low =
                         !repaired && result.lowConfidenceCells.includes(i);
+                      const seed = emptySeeds.includes(i);
+                      const anchor = anchors.some((a) => a.cellIndex === i);
+                      const pale = v >= 0 && isPaleColor(v);
+                      const cls = [
+                        low ? "low" : "",
+                        seed ? "seed" : "",
+                        anchor ? "anchor" : "",
+                        pale ? "pale" : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ");
                       return (
                         <span
                           key={i}
-                          className={low ? "low" : undefined}
+                          className={cls || undefined}
+                          data-seed={seed ? "true" : undefined}
+                          data-anchor={anchor ? "true" : undefined}
                           style={{
                             ...(v >= 0 ? { background: colorOf(v) } : {}),
                             ...(pickMode !== "none"
@@ -841,8 +1010,7 @@ export function BoardScan({
                                 prev.includes(i) ? prev : [...prev, i],
                               );
                             } else {
-                              const code = pickMode === "white" ? "H1" : "H7";
-                              const pid = paletteCodes.indexOf(code);
+                              const pid = paletteCodes.indexOf(anchorColor);
                               if (pid >= 0) {
                                 setAnchors((prev) => [
                                   ...prev.filter((a) => a.cellIndex !== i),
@@ -874,21 +1042,57 @@ export function BoardScan({
                 </button>
                 <button
                   type="button"
-                  aria-pressed={pickMode === "white"}
-                  onClick={() =>
-                    setPickMode(pickMode === "white" ? "none" : "white")
-                  }
+                  aria-pressed={pickMode === "color" && anchorColor === "H1"}
+                  onClick={() => {
+                    setAnchorColor("H1");
+                    setPickMode(
+                      pickMode === "color" && anchorColor === "H1"
+                        ? "none"
+                        : "color",
+                    );
+                  }}
                 >
                   指认白豆 H1
                 </button>
                 <button
                   type="button"
-                  aria-pressed={pickMode === "black"}
-                  onClick={() =>
-                    setPickMode(pickMode === "black" ? "none" : "black")
-                  }
+                  aria-pressed={pickMode === "color" && anchorColor === "H7"}
+                  onClick={() => {
+                    setAnchorColor("H7");
+                    setPickMode(
+                      pickMode === "color" && anchorColor === "H7"
+                        ? "none"
+                        : "color",
+                    );
+                  }}
                 >
                   指认黑豆 H7
+                </button>
+                <label className="scan-anchor-pick">
+                  <span>校色色号</span>
+                  <select
+                    aria-label="校色锚点色号"
+                    value={anchorColor}
+                    onChange={(e) => {
+                      setAnchorColor(e.target.value);
+                      setPickMode("color");
+                    }}
+                  >
+                    {paletteCodes.map((code) => (
+                      <option key={code} value={code}>
+                        {code}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  aria-pressed={pickMode === "color"}
+                  onClick={() =>
+                    setPickMode(pickMode === "color" ? "none" : "color")
+                  }
+                >
+                  指认所选色 {anchorColor}
                 </button>
                 {(emptySeeds.length > 0 || anchors.length > 0) && (
                   <button
@@ -908,16 +1112,28 @@ export function BoardScan({
               {cols} × {rows} 格　{occupied} 颗　{colorsUsed} 色
               {lowConf > 0 && `　${lowConf} 格把握不大（虚线标出）`}
               {repaired &&
-                `　AI 修图后　可拼性 ${repaired.scoreBefore} → ${repaired.scoreAfter}`}
+                `　${repairKind === "local" ? "本机修补后" : "AI 修图后"}　可拼性 ${repaired.scoreBefore} → ${repaired.scoreAfter}`}
             </p>
             <div className="scan-repair">
+              <button
+                type="button"
+                className="line5"
+                onClick={runLocalRepair}
+                disabled={busy || !result}
+              >
+                本机结构修补
+              </button>
               <button
                 type="button"
                 className="line5"
                 onClick={runRepair}
                 disabled={busy || !warpedUrl}
               >
-                {busy ? "AI 修图中…" : repaired ? "再修一次" : "AI 修图"}
+                {busy
+                  ? "AI 修图中…"
+                  : repaired && repairKind === "ai"
+                    ? "再修一次"
+                    : "AI 修图"}
               </button>
               {busy && repairTask.current && (
                 <button
@@ -941,18 +1157,21 @@ export function BoardScan({
                   className="line5"
                   onClick={() => {
                     setRepaired(null);
+                    setRepairKind(null);
                     setRepairError("");
                   }}
                 >
-                  撤销修图
+                  {repairKind === "local" ? "撤销修补" : "撤销修图"}
                 </button>
               )}
               <span className="scan-hint">
                 {repaired
-                  ? repaired.fellBack
-                    ? "AI 结果不如本地识别，已保留本地豆稿；可再试一次"
-                    : `已按 AI 结果重排豆稿${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
-                  : "把拉直图交给 AI 修轮廓与断口，再重新落格"}
+                  ? repairKind === "local"
+                    ? "已在本机补洞、折叠近色；不联网，可随时撤销"
+                    : repaired.fellBack
+                      ? "AI 结果不如本地识别，已保留本地豆稿；可再试一次"
+                      : `已按 AI 结果重排豆稿${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
+                  : "本机结构修补免费离线；AI 修图需连接服务并可能计费"}
               </span>
             </div>
             {repairError && (
@@ -1033,7 +1252,10 @@ export function BoardScan({
               <button
                 type="button"
                 className="line5"
-                onClick={() => setStep(2)}
+                onClick={() => {
+                  cancelRepair();
+                  setStep(2);
+                }}
               >
                 重放四角
               </button>
@@ -1046,7 +1268,7 @@ export function BoardScan({
                     cols,
                     rows,
                     warpedUrl || undefined,
-                    spec,
+                    specChoice,
                   )
                 }
               >
@@ -1063,4 +1285,14 @@ export function BoardScan({
 // Palette hex per palette id, for painting the preview grid.
 function colorOf(id: number): string {
   return paletteHex[id] ?? "#888";
+}
+
+// High-luminance beads need an inner frame to stay visible against white paper.
+function isPaleColor(id: number): boolean {
+  const hex = paletteHex[id];
+  if (!hex || hex.length < 7) return false;
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 >= 235;
 }

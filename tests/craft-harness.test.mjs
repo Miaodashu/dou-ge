@@ -10,8 +10,18 @@
 //      worse than none, because it silently picks the wrong candidate.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { buildSync } from "esbuild";
 import { fileURLToPath } from "node:url";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createCanvas } from "@napi-rs/canvas";
 import { drawFrame } from "../src/render/frame.mjs";
 
@@ -441,4 +451,57 @@ test("pickBestCraftCandidate returns the highest scoring entry", () => {
     "first",
   );
   assert.throws(() => pickBestCraftCandidate([]));
+});
+
+test("offline harness eval CLI writes a report and refuses unsafe reruns", () => {
+  const dir = mkdtempSync(join(tmpdir(), "douge-eval-cli-"));
+  try {
+    const script = fileURLToPath(
+      new URL("../scripts/ai-harness-eval.mjs", import.meta.url),
+    );
+    const run = (args) =>
+      spawnSync(process.execPath, [script, ...args], {
+        encoding: "utf8",
+        timeout: 120_000,
+      });
+    const out = join(dir, "out");
+    const ok = run([out]);
+    assert.equal(ok.status, 0, ok.stderr || ok.stdout);
+    const summaryPath = join(out, "summary.json");
+    const reportPath = join(out, "ai-benchmark-report.html");
+    assert.ok(existsSync(summaryPath), "summary.json must be written");
+    assert.ok(existsSync(reportPath), "report HTML must be written");
+    const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+    assert.equal(summary.network, false);
+    assert.ok(summary.samples.length >= 6, `only ${summary.samples.length} samples`);
+    assert.ok(
+      summary.averages.washTotal > summary.averages.plainTotal,
+      `wash ${summary.averages.washTotal} must beat plain ${summary.averages.plainTotal}`,
+    );
+    const html = readFileSync(reportPath, "utf8");
+    assert.match(html, /<html/);
+    assert.ok(!/https?:\/\//.test(html), "report must be self-contained");
+    for (const row of summary.samples) {
+      assert.ok(row.plain && row.wash);
+      assert.equal(typeof row.elapsedMs, "number");
+      assert.equal(typeof row.wash.partsCount, "number");
+    }
+
+    const overwrite = run([out]);
+    assert.notEqual(overwrite.status, 0, "must refuse to overwrite reports");
+    assert.match(overwrite.stderr + overwrite.stdout, /拒绝覆盖|已存在/);
+
+    const manifest = join(dir, "remote.json");
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        samples: [{ id: "R1", path: "https://example.com/a.png" }],
+      }),
+    );
+    const remote = run([join(dir, "out2"), "--manifest", manifest]);
+    assert.notEqual(remote.status, 0, "remote manifest paths must be refused");
+    assert.match(remote.stderr + remote.stdout, /拒绝远程|本地路径/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -55,6 +55,9 @@ export type WashPipelineOptions = {
   afterSource: string;
   size: number;
   maxColors?: number;
+  // Optional stocked-palette filter (palette indices). When non-empty every
+  // candidate is restricted to colours the user actually has on hand.
+  allowed?: number[];
   isPendant: boolean;
   isCancelled?: () => boolean;
   // Optional abort signal so a cancelled / superseded run terminates the
@@ -79,6 +82,25 @@ export function chooseRestyleDialect(
   negativePrompt: boolean | undefined,
 ): PromptDialect {
   return negativePrompt === true ? "split_negative" : "affirmative";
+}
+
+// Re-select one of the four wash plans without re-running the pipeline. Shared
+// by the compact left panel and the large right-hand stage so both stay in sync.
+export function applyWashCandidate(
+  result: WashPipelineResult,
+  index: number,
+): WashPipelineResult {
+  const candidate = result.candidates[index];
+  if (!candidate) return result;
+  return {
+    ...result,
+    after: candidate.grid,
+    afterCfg: candidate.cfg,
+    afterMode: candidate.plan.mode,
+    afterScore: candidate.score,
+    planLabel: candidate.plan.label,
+    summary: washSummary(result.beforeScore, candidate.score),
+  };
 }
 
 export function restylePipelineKey(
@@ -209,6 +231,7 @@ export async function runWashPipeline({
   afterSource,
   size,
   maxColors,
+  allowed,
   isPendant,
   isCancelled,
   signal,
@@ -237,6 +260,7 @@ export async function runWashPipeline({
     shadows: true,
     mini: effectivePendant,
     frame: { zoom: 1, x: 0.5, y: 0.5 },
+    ...(allowed?.length ? { allowed } : {}),
   };
   try {
     check();

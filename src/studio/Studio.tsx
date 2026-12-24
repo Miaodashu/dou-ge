@@ -376,7 +376,9 @@ export function Studio() {
               <Follow {...desk} />
             )}
           </div>
-          {output && <Output p={p} db={db} close={() => O(false)} />}
+          {output && (
+            <Output p={p} db={db} update={save} close={() => O(false)} />
+          )}
         </div>
       ) : (
         <div className="shell5">
@@ -417,7 +419,7 @@ export function Studio() {
           </nav>
           <div className="stage5" key={page}>
             {page === "AI 创作" ? (
-              <AIStudio onCreate={create} />
+              <AIStudio onCreate={create} db={db} />
             ) : page === "豆仓" ? (
               <Store {...shared} />
             ) : page === "数据实验室" ? (
@@ -793,7 +795,7 @@ export function Studio() {
       {scan && (
         <BoardScan
           close={() => T(null)}
-          spec={scan.old?.spec ?? specs[0]}
+          spec={scan.old?.spec}
           stock={db.stock}
           create={(grid, w, h, warped, spec) => {
             const old = scan.old;
@@ -826,6 +828,7 @@ export function Studio() {
                 spec,
                 bw: w,
                 bh: h,
+                board: 0,
                 stage: "创作",
               });
               T(null);

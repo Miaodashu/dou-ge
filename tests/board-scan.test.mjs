@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 
 const { outputFiles } = buildSync({
   stdin: {
-    contents: "export * from './board-scan';export * from './color'",
+    contents:
+      "export * from './board-scan';export * from './color';export * from './image-rotate'",
     resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
   },
   bundle: true,
@@ -22,6 +23,7 @@ const {
   paletteRgb,
   paletteOklab,
   rgbToOklab,
+  rotateRgba90Clockwise,
 } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
@@ -797,6 +799,28 @@ test("52x52 boards stay inside the latency budget", () => {
   // regression that turns this quadratic will blow past them.
   assert.ok(full < 3000, `warp+features took ${full.toFixed(0)}ms`);
   assert.ok(resolve < 500, `resolveBoardGrid took ${resolve.toFixed(0)}ms`);
+});
+
+test("rotateRgba90Clockwise swaps dimensions and moves pixels clockwise", () => {
+  // 2 wide x 3 tall; label each pixel with its original index.
+  const width = 2,
+    height = 3;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    rgba[i * 4] = i;
+    rgba[i * 4 + 1] = 10 + i;
+    rgba[i * 4 + 2] = 100 + i;
+    rgba[i * 4 + 3] = 255;
+  }
+  const out = rotateRgba90Clockwise(rgba, width, height);
+  assert.equal(out.width, 3);
+  assert.equal(out.height, 2);
+  // old (0,0) -> new (2,0); old (1,0) -> new (2,1); old (0,2) -> new (0,0).
+  const at = (x, y) => out.rgba[(y * out.width + x) * 4];
+  assert.equal(at(2, 0), 0);
+  assert.equal(at(2, 1), 1);
+  assert.equal(at(0, 0), 4);
+  assert.equal(at(0, 1), 5);
 });
 
 test("rgbToOklab takes byte values, not normalised ones", () => {

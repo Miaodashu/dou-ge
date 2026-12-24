@@ -161,6 +161,12 @@ async function connectAI(p) {
   await btn(p, "首页").click();
 }
 
+// AI repair now asks for billing confirmation before sending. Existing repair
+// tests accept it; the cancel path has its own test below.
+function acceptDialogs(p) {
+  p.on("dialog", (d) => d.accept());
+}
+
 // Mock the studio endpoints.
 //
 // `images` is either one PNG body or a list: the repair flow samples the model
@@ -427,6 +433,7 @@ test("AI repair replaces the draft with the model's chart and can be undone", as
   await mockAI(p, flatChart(SOLID_BLACK), bodies);
   await p.goto("/");
   await connectAI(p);
+  acceptDialogs(p);
   const dialog = await scanBoard(p);
 
   // Before any repair: the local reading of the fixture, and no undo affordance.
@@ -492,6 +499,7 @@ test("the better of two model draws wins", async ({ page: p }) => {
   await mockAI(p, [flatChart(BLANK), flatChart(SOLID_BLACK)], bodies);
   await p.goto("/");
   await connectAI(p);
+  acceptDialogs(p);
   const dialog = await scanBoard(p);
 
   await btn(dialog, "AI 修图").click();
@@ -517,6 +525,7 @@ test("an unusable model result falls back instead of destroying the draft", asyn
   await mockAI(p, flatChart(BLANK), bodies);
   await p.goto("/");
   await connectAI(p);
+  acceptDialogs(p);
   const dialog = await scanBoard(p);
 
   await btn(dialog, "AI 修图").click();
@@ -542,6 +551,7 @@ test("re-scanning after a repair drops back to the local reading", async ({
   await mockAI(p, flatChart(SOLID_BLACK), bodies);
   await p.goto("/");
   await connectAI(p);
+  acceptDialogs(p);
   const dialog = await scanBoard(p);
 
   await btn(dialog, "AI 修图").click();
@@ -570,6 +580,7 @@ test("a failing AI call reports the error and keeps the local draft usable", asy
   });
   await p.goto("/");
   await connectAI(p);
+  acceptDialogs(p);
   const dialog = await scanBoard(p);
 
   await btn(dialog, "AI 修图").click();
@@ -598,6 +609,7 @@ test("vendors without a negative-prompt field get the negatives folded in", asyn
   });
   await p.goto("/");
   await connectAI(p);
+  acceptDialogs(p);
   const dialog = await scanBoard(p);
 
   await btn(dialog, "AI 修图").click();
@@ -644,4 +656,289 @@ test("the no-key fallback hands over a prompt sized for this board", async ({
   });
   expect(overflow.doc).toBeLessThanOrEqual(1);
   expect(overflow.inner).toBeLessThanOrEqual(1);
+});
+
+test("grid calibration accepts empty pegs and arbitrary palette anchors", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+  const grid = dialog.locator(".scan-grid");
+  const cells = grid.locator("span");
+
+  // No pick mode: the grid must not intercept taps.
+  await expect(grid).toHaveAttribute("data-picking", "false");
+
+  await dialog.getByRole("button", { name: /吸取空钉位/ }).click();
+  await expect(grid).toHaveAttribute("data-picking", "true");
+  await cells.nth(0).click();
+  await expect(
+    dialog.getByRole("button", { name: /吸取空钉位（1）/ }),
+  ).toBeVisible();
+  await expect(cells.nth(0)).toHaveAttribute("data-seed", "true");
+
+  await btn(dialog, "清除标定").click();
+  await expect(
+    dialog.getByRole("button", { name: /吸取空钉位（1）/ }),
+  ).toHaveCount(0);
+
+  // Any MARD code can be used as a colour anchor, not only H1/H7.
+  await dialog.getByLabel("校色锚点色号").selectOption("F5");
+  await expect(
+    dialog.getByRole("button", { name: /指认所选色 F5/ }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await cells.nth(1).click();
+  await expect(cells.nth(1)).toHaveAttribute("data-anchor", "true");
+});
+
+test("local structural repair works without an API key and can be undone", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+  await expect(btn(dialog, "本机结构修补")).toBeVisible();
+  await btn(dialog, "本机结构修补").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
+  await expect(btn(dialog, "撤销修补")).toBeVisible();
+  await btn(dialog, "撤销修补").click();
+  await expect(dialog.locator(".scan-stats")).not.toContainText("本机修补后");
+});
+
+test("AI repair asks for confirmation and sends nothing when cancelled", async ({
+  page: p,
+}) => {
+  const bodies = [];
+  await mockAI(p, flatChart(SOLID_BLACK), bodies);
+  await p.goto("/");
+  await connectAI(p);
+  const dialog = await scanBoard(p);
+
+  p.once("dialog", (d) => d.dismiss());
+  await btn(dialog, "AI 修图").click();
+  await p.waitForTimeout(100);
+  expect(bodies).toHaveLength(0);
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+});
+
+test("board preset links bead spec and rotation updates dimensions", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  const spec = dialog.getByRole("group", { name: "豆径规格" });
+
+  await dialog.getByRole("button", { name: "52×52", exact: true }).click();
+  await expect(
+    spec.getByRole("button", { name: "2.6 mm", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await dialog.getByRole("button", { name: "29×29", exact: true }).click();
+  await expect(
+    spec.getByRole("button", { name: "5 mm", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  const canvas = createCanvas(600, 400);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, 600, 400);
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "wide.png",
+    mimeType: "image/png",
+    buffer: canvas.toBuffer("image/png"),
+  });
+  await expect(dialog.getByText(/左上 \(24, 16\)/)).toBeVisible();
+  await btn(dialog, "顺时针旋转 90°").click();
+  await expect(dialog.getByText(/左上 \(16, 24\)/)).toBeVisible();
+});
+
+test("non-square board preview keeps the cols/rows aspect ratio", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("12");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  const box = await dialog.locator(".scan-grid").boundingBox();
+  expect(box.width / box.height).toBeCloseTo(8 / 12, 1);
+});
+
+test("re-scanning a multi-board work resets to the first board without crashing", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  let dialog = await scanBoard(p);
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+
+  const flow = p.getByRole("group", { name: "作品流程" });
+  await flow.getByRole("button", { name: "跟拼", exact: true }).click();
+  await saved(p);
+  await p.getByLabel("板宽").fill("4");
+  await p.getByLabel("板宽").press("Enter");
+  await p.getByLabel("板高").fill("4");
+  await p.getByLabel("板高").press("Enter");
+  await p.getByLabel("切换板").selectOption("3");
+  await saved(p);
+
+  await flow.getByRole("button", { name: "创作", exact: true }).click();
+  await saved(p);
+  await btn(p, "显示").click();
+  await btn(p, "重新框选实拍照片").click();
+  dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+
+  await flow.getByRole("button", { name: "跟拼", exact: true }).click();
+  await expect(p.locator(".follow5")).toBeVisible();
+  await expect(p.getByLabel("切换板")).toHaveValue("0");
+});
+
+test("default photo scan links 29×29 to 5 mm stock and saves the 5 mm spec", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await p.evaluate(async () => {
+    const m = await import("/src/studio/model.ts");
+    const r = await import("/src/render/render.ts");
+    const current = await m.readDB();
+    const spec = "MARD · 5 mm";
+    await m.commit(current.rev, {
+      ...current,
+      rev: current.rev + 1,
+      stock: {
+        ...current.stock,
+        [m.stockKey(spec, r.codes.indexOf("H7"))]: 100,
+        [m.stockKey(spec, r.codes.indexOf("A4"))]: 100,
+      },
+    });
+  });
+  await p.reload();
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  const presets = dialog.getByRole("group", { name: "板规" });
+  await expect(
+    presets.getByRole("button", { name: "29×29", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  const spec = dialog.getByRole("group", { name: "豆径规格" });
+  await expect(
+    spec.getByRole("button", { name: "5 mm", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+
+  await dialog.getByLabel("仅用豆仓有货色号").check();
+  const stats = dialog.locator(".scan-stats");
+  await expect
+    .poll(async () => {
+      const text = (await stats.textContent()) ?? "";
+      const n = Number(text.match(/(\d+) 色/)?.[1] ?? 0);
+      return n >= 1 && n <= 2;
+    })
+    .toBe(true);
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.spec).toBe("MARD · 5 mm");
+  const allowed = ["H7", "A4"].map((c) => Object.keys(palette).indexOf(c));
+  const used = [...new Set(work.grid.filter((v) => v >= 0))];
+  expect(used.length).toBeGreaterThan(0);
+  for (const id of used) expect(allowed).toContain(id);
+});
+
+test("a failed AI repair keeps an existing local structural repair", async ({
+  page: p,
+}) => {
+  await mockAI(p, flatChart(SOLID_BLACK), [], {
+    status: 429,
+    error: "测试限流",
+  });
+  await p.goto("/");
+  await connectAI(p);
+  acceptDialogs(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "本机结构修补").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
+
+  await btn(dialog, "AI 修图").click();
+  await expect(dialog.getByRole("alert")).toContainText("测试限流");
+  await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
+  await expect(btn(dialog, "撤销修补")).toBeVisible();
+});
+
+test("rotating after starting AI repair aborts the request without stale writes", async ({
+  page: p,
+}) => {
+  const failed = [];
+  p.on("requestfailed", (request) => {
+    if (request.url().endsWith("/api/studio/generate")) failed.push(request);
+  });
+  await p.route("**/api/studio/*", async (r) => {
+    const name = r.request().url().split("/").at(-1);
+    if (name === "options")
+      return r.fulfill({ json: { services: ["OpenAI"] } });
+    if (name === "test")
+      return r.fulfill({
+        json: {
+          token: "mock-token",
+          capabilities: {
+            referenceImage: true,
+            transparentBg: false,
+            negativePrompt: true,
+          },
+        },
+      });
+    if (name === "generate") {
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      await r.abort("aborted").catch(() => {});
+      return;
+    }
+    return r.fulfill({ json: { ok: true } });
+  });
+  await p.goto("/");
+  await connectAI(p);
+  acceptDialogs(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "AI 修图").click();
+  await expect(btn(dialog, "取消请求")).toBeVisible();
+  await btn(dialog, "重放四角").click();
+  await expect(
+    dialog.getByRole("heading", { name: /对齐四个角/ }),
+  ).toBeVisible();
+  await btn(dialog, "顺时针旋转 90°").click();
+  await expect
+    .poll(() => failed.length, { timeout: 3000 })
+    .toBeGreaterThanOrEqual(1);
+  await p.waitForTimeout(200);
+  await expect(
+    dialog.getByRole("heading", { name: /对齐四个角/ }),
+  ).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).toHaveCount(0);
 });

@@ -12,6 +12,7 @@
     "platform:worker": "node server/platform/main.mjs worker",
     "test:platform": "node --test tests/platform.test.mjs",
     "preview:board-scan": "node scripts/board-scan-preview.mjs",
+    "eval:harness": "node scripts/ai-harness-eval.mjs",
     "dev:platform": "node scripts/dev-platform.mjs"
   },
   "keywords": [],

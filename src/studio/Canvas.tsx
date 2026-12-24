@@ -23,8 +23,9 @@ import {
   Settings2,
   Sparkles,
 } from "lucide-react";
-import { colors, codes, stats } from "../render/render";
+import { colors, codes, stats, nearWhite } from "../render/render";
 import { structure } from "../algorithm/structure";
+import { pairs } from "../algorithm/smart";
 import {
   CATEGORIES,
   candidate,
@@ -104,7 +105,8 @@ export function Canvas({
     [compare, B] = useState(false),
     [marks, M] = useState(false),
     [tuneCat, setTuneCat] = useState<Category>("动漫"),
-    [cleanStrength, setCleanStrength] = useState(55);
+    [cleanStrength, setCleanStrength] = useState(55),
+    [offset, setOffset] = useState({ dx: "1", dy: "0" });
   const [draft, D] = useState<number[]>(),
     [selection, S] = useState<ReturnType<typeof box>>(),
     [pending, F] = useState<ReturnType<typeof move>>();
@@ -581,6 +583,11 @@ export function Canvas({
                       y = Math.floor(i / w) * s;
                     ctx.fillStyle = colors[id];
                     ctx.fillRect(x, y, s, s);
+                    if (nearWhite[id]) {
+                      ctx.strokeStyle = "#6f858c";
+                      ctx.lineWidth = 2;
+                      ctx.strokeRect(x + 4, y + 4, s - 8, s - 8);
+                    }
                     if (labels) {
                       ctx.fillStyle =
                         parseInt(colors[id].slice(3, 5), 16) > 140
@@ -649,6 +656,32 @@ export function Canvas({
         </div>
         {selection && (
           <div className="strip5">
+            <label>
+              水平
+              <input
+                aria-label="水平偏移"
+                type="number"
+                step={1}
+                value={offset.dx}
+                onChange={(e) =>
+                  setOffset((v) => ({ ...v, dx: e.target.value }))
+                }
+                style={{ width: 52 }}
+              />
+            </label>
+            <label>
+              垂直
+              <input
+                aria-label="垂直偏移"
+                type="number"
+                step={1}
+                value={offset.dy}
+                onChange={(e) =>
+                  setOffset((v) => ({ ...v, dy: e.target.value }))
+                }
+                style={{ width: 52 }}
+              />
+            </label>
             {["移动选区", "复制", "水平翻转", "垂直翻转"].map((t) => (
               <button
                 key={t}
@@ -656,13 +689,11 @@ export function Canvas({
                   let dx = 0,
                     dy = 0;
                   if (t === "移动选区" || t === "复制") {
-                    const input = prompt(
-                      "水平、垂直偏移格数，负数向左或向上",
-                      "1,0",
-                    );
-                    if (!input) return;
-                    [dx, dy] = input.split(/[,，]/).map(Number);
-                    if (!Number.isInteger(dx) || !Number.isInteger(dy))
+                    if (!offset.dx.trim() || !offset.dy.trim())
+                      return notify("请输入两个整数");
+                    dx = Number(offset.dx);
+                    dy = Number(offset.dy);
+                    if (!Number.isSafeInteger(dx) || !Number.isSafeInteger(dy))
                       return notify("请输入两个整数");
                   }
                   F(move(g, w, selection, dx, dy, t));
@@ -851,6 +882,43 @@ export function Canvas({
                           ? `净化${selection ? "选区" : "全图"}杂色 · ${denoiseCount} 格`
                           : `${selection ? "选区" : "全图"}无孤立杂色`}
                       </button>
+                      {(() => {
+                        const mergePairs = pairs(p.grid, w);
+                        if (!mergePairs.length) return null;
+                        return (
+                          <div
+                            className="stack5"
+                            role="group"
+                            aria-label="相近杂色合并建议"
+                          >
+                            <small>相近杂色一键合并（可撤销）：</small>
+                            {mergePairs.map(({ from, to }) => {
+                              const next = p.grid.map((v) =>
+                                v === from ? to : v,
+                              );
+                              const changed = countChanged(p.grid, next);
+                              return (
+                                <button
+                                  key={from + "-" + to}
+                                  type="button"
+                                  className="line5"
+                                  disabled={!changed}
+                                  onClick={() => {
+                                    if (!changed) return;
+                                    paint(next);
+                                    notify(
+                                      `已将 ${codes[from]} 合并到 ${codes[to]}（${changed} 格）`,
+                                    );
+                                  }}
+                                >
+                                  <Chip id={from} /> → <Chip id={to} /> 合并{" "}
+                                  {changed} 格
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                     </>
                   );
                 })()}

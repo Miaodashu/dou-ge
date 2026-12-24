@@ -684,3 +684,221 @@ test("single-piece hanger size advice flags genuine gaps without changing the ch
   await expect(p.getByRole("spinbutton", { name: "宽", exact: true })).toHaveValue("24");
   expect((await db(p)).works).toHaveLength(0);
 });
+
+test("auto-trim fills the frame and edits keep the 5 mm physical size", async ({
+  page: p,
+}) => {
+  const canvas = createCanvas(400, 400);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, 400, 400);
+  ctx.fillStyle = "#c0392b";
+  ctx.fillRect(300, 280, 70, 70);
+  await p.goto("/");
+  await click(p, "图片转图");
+  const dialog = p.getByRole("dialog", { name: "图片转图" });
+  const upload = p.waitForEvent("filechooser");
+  await dialog.getByRole("button", { name: "选择本机图片", exact: true }).click();
+  await (await upload).setFiles({
+    name: "wide-margin.png",
+    mimeType: "image/png",
+    buffer: canvas.toBuffer("image/png"),
+  });
+  await dialog.locator("summary", { hasText: "取景与线条" }).click();
+  const zoom = dialog.getByLabel("放大", { exact: true });
+  await expect(zoom).toHaveValue("100");
+  await dialog.getByRole("button", { name: "自动裁边满框", exact: true }).click();
+  await expect
+    .poll(async () => Number(await zoom.inputValue()))
+    .toBeGreaterThan(100);
+  await click(dialog, "关闭");
+
+  const dataUrl = canvas.toDataURL("image/png");
+  await p.evaluate(async (url) => {
+    const m = await import("/src/studio/model.ts");
+    const current = await m.readDB();
+    const work = {
+      ...m.createWork(
+        "五毫米稿",
+        m.config(64),
+        new Array(64 * 64).fill(-1),
+        "图片转图",
+      ),
+      spec: "MARD · 5 mm",
+      keep: true,
+      source: url,
+    };
+    await m.commit(current.rev, {
+      ...current,
+      rev: current.rev + 1,
+      works: [work],
+    });
+  }, dataUrl);
+  await p.reload();
+  await click(p, "继续上次作品：五毫米稿");
+  await saved(p);
+  await click(p, "显示");
+  await click(p, "重新取景与转图");
+  const retake = p.getByRole("dialog", { name: "重新生成方案" });
+  await expect(
+    retake.getByText(/64 × 64 格.*约 32\.0 × 32\.0 cm/),
+  ).toBeVisible({ timeout: 20_000 });
+  await click(retake, "关闭");
+});
+
+test("retouch merges close colours with undo and moves a selection inline", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  const ids = await p.evaluate(async () => {
+    const r = await import("/src/render/render.ts");
+    const m = await import("/src/studio/model.ts");
+    const a4 = r.codes.indexOf("A4"),
+      a15 = r.codes.indexOf("A15");
+    const w = 8,
+      h = 8;
+    const grid = Array.from({ length: w * h }, (_, i) =>
+      i % w < 4 ? a4 : a15,
+    );
+    const current = await m.readDB();
+    await m.commit(current.rev, {
+      ...current,
+      rev: current.rev + 1,
+      works: [m.createWork("近色整理", m.config(w), grid, "自由绘制")],
+    });
+    return { a4, a15 };
+  });
+  await p.reload();
+  await click(p, "继续上次作品：近色整理");
+  await saved(p);
+  await p.getByRole("button", { name: "精修", exact: true }).click();
+  const merges = p.getByRole("group", { name: "相近杂色合并建议" });
+  await expect(merges).toBeVisible();
+  await merges.getByRole("button").first().click();
+  await expect
+    .poll(async () => {
+      const grid = (await db(p)).works[0].grid;
+      return new Set(grid.filter((v) => v >= 0)).size;
+    })
+    .toBe(1);
+  await click(p, "撤销");
+  await expect
+    .poll(async () => {
+      const grid = (await db(p)).works[0].grid;
+      return new Set(grid.filter((v) => v >= 0)).size;
+    })
+    .toBe(2);
+
+  await p.getByRole("button", { name: "框选", exact: true }).click();
+  const box = await p.locator(".paint5").boundingBox();
+  const at = (cx, cy) => ({
+    x: box.x + ((cx + 0.5) * box.width) / 8,
+    y: box.y + ((cy + 0.5) * box.height) / 8,
+  });
+  const from = at(0, 0),
+    to = at(1, 1);
+  await p.mouse.move(from.x, from.y);
+  await p.mouse.down();
+  await p.mouse.move(to.x, to.y);
+  await p.mouse.up();
+  await p.getByLabel("水平偏移", { exact: true }).fill("");
+  await p.getByLabel("垂直偏移", { exact: true }).fill("");
+  await click(p, "移动选区");
+  await expect(p.getByRole("status")).toContainText("请输入两个整数");
+  await expect(p.getByRole("dialog", { name: "确认选区变换" })).toHaveCount(0);
+  await p.getByLabel("水平偏移", { exact: true }).fill("5");
+  await p.getByLabel("垂直偏移", { exact: true }).fill("5");
+  const before = (await db(p)).works[0].grid;
+  await click(p, "移动选区");
+  const confirm = p.getByRole("dialog", { name: "确认选区变换" });
+  await expect(confirm).toBeVisible();
+  await click(confirm, "应用");
+  await expect
+    .poll(
+      async () =>
+        JSON.stringify((await db(p)).works[0].grid) !==
+        JSON.stringify(before),
+    )
+    .toBe(true);
+  expect(ids.a4).toBeGreaterThanOrEqual(0);
+});
+
+test("follow switches focus on another bead colour and blocks edits when locked", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  const ids = await p.evaluate(async () => {
+    const r = await import("/src/render/render.ts");
+    const m = await import("/src/studio/model.ts");
+    const dark = r.codes.indexOf("H7"),
+      red = r.codes.indexOf("F15");
+    const w = 6,
+      h = 6;
+    const grid = Array.from({ length: w * h }, (_, i) =>
+      i % w < 3 ? dark : i % w === 3 && i < 2 * w ? -1 : red,
+    );
+    const current = await m.readDB();
+    await m.commit(current.rev, {
+      ...current,
+      rev: current.rev + 1,
+      works: [m.createWork("跟拼切色", m.config(w), grid, "自由绘制")],
+    });
+    return { dark, red };
+  });
+  await p.reload();
+  await click(p, "继续上次作品：跟拼切色");
+  await saved(p);
+  await click(p, "跟拼");
+  await expect(p.locator(".follow5")).toBeVisible();
+  const redCell = p
+    .locator(".board5 button")
+    .filter({ hasText: "F15" })
+    .first();
+  await redCell.click();
+  await expect.poll(async () => (await db(p)).works[0].focus).toBe(ids.red);
+  await click(p, "锁画布");
+  const darkCell = p
+    .locator(".board5 button")
+    .filter({ hasText: "H7" })
+    .first();
+  await expect(darkCell).toBeDisabled();
+  await expect.poll(async () => (await db(p)).works[0].focus).toBe(ids.red);
+  expect(ids.dark).toBeGreaterThanOrEqual(0);
+});
+
+test("export dialog switches board sizes inline and the lab has no dead link", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await p.evaluate(async () => {
+    const r = await import("/src/render/render.ts");
+    const m = await import("/src/studio/model.ts");
+    const grid = new Array(64 * 64).fill(-1);
+    grid[0] = r.codes.indexOf("H7");
+    const current = await m.readDB();
+    await m.commit(current.rev, {
+      ...current,
+      rev: current.rev + 1,
+      works: [m.createWork("大板导出", m.config(64), grid, "自由绘制")],
+    });
+  });
+  await p.reload();
+  await click(p, "继续上次作品：大板导出");
+  await saved(p);
+  await click(p, "导出");
+  const dialog = p.getByRole("dialog", { name: "导出作品" });
+  await expect(dialog.getByText(/9 页/)).toBeVisible();
+  await expect(
+    dialog.getByRole("checkbox", { name: /显示邻板拼接校准边/ }),
+  ).toBeVisible();
+  await click(dialog, "整图单页");
+  await expect(dialog.getByText(/1 页/)).toBeVisible();
+  await click(dialog, "52×52");
+  await expect(dialog.getByText(/4 页/)).toBeVisible();
+  await click(dialog, "关闭");
+  await click(p, "返回作品库");
+  await p.getByRole("button", { name: "数据实验室", exact: true }).click();
+  await expect(p.getByRole("heading", { name: "数据实验室" })).toBeVisible();
+  await expect(p.locator('a[href="/?lab=1"]')).toHaveCount(0);
+  await expect(p.getByText("算法对照与批量测试")).toHaveCount(0);
+});

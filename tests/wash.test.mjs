@@ -240,6 +240,7 @@ const {
   chooseRestyleDialect,
   restylePipelineKey,
   runWashPipeline,
+  applyWashCandidate,
 } = await import(pathToFileURL(runnerFile).href);
 rmSync(runnerDir, { recursive: true, force: true });
 
@@ -405,6 +406,73 @@ test("a pendant request above 36 cells still yields all four plans (P1-02)", asy
     assert.equal(candidate.cfg.w, 52);
     assert.equal(candidate.cfg.mini, false);
   }
+});
+
+test("allowed restricts every candidate to stocked palette colours", async () => {
+  const src = sampleDataUrl();
+  const allowed = ["H7", "F15"]
+    .map((code) => paletteCodes.indexOf(code))
+    .filter((i) => i >= 0);
+  assert.equal(allowed.length, 2);
+  const result = await runWashPipeline({
+    beforeSource: src,
+    afterSource: src,
+    size: 24,
+    maxColors: 8,
+    allowed,
+    isPendant: true,
+  });
+  for (const candidate of result.candidates) {
+    for (const id of candidate.grid) {
+      if (id >= 0)
+        assert.ok(
+          allowed.includes(id),
+          `${candidate.plan.id} used unstocked colour ${id}`,
+        );
+    }
+  }
+});
+
+test("applyWashCandidate switches the active plan without rerunning", () => {
+  const beforeScore = {
+    total: 50,
+    partsCount: 2,
+    weakBridges: 2,
+    confettiCount: 5,
+  };
+  const result = {
+    before: [0, 0],
+    after: [0, 0],
+    afterCfg: { w: 2, h: 2 },
+    afterMode: 7,
+    beforeScore,
+    afterScore: { ...beforeScore, total: 60 },
+    planLabel: "标准精细",
+    summary: "before",
+    candidates: [
+      {
+        plan: { id: "clean", label: "标准精细", mode: 7, note: "" },
+        grid: [0, 0],
+        cfg: { w: 2, h: 2 },
+        score: { ...beforeScore, total: 60 },
+      },
+      {
+        plan: { id: "merge", label: "少色归并", mode: 7, note: "" },
+        grid: [1, -1],
+        cfg: { w: 2, h: 2, max: 4 },
+        score: { ...beforeScore, total: 72, partsCount: 1 },
+      },
+    ],
+    elapsed: 1,
+  };
+  const next = applyWashCandidate(result, 1);
+  assert.deepEqual(next.after, [1, -1]);
+  assert.equal(next.planLabel, "少色归并");
+  assert.equal(next.afterMode, 7);
+  assert.equal(next.afterScore.total, 72);
+  assert.deepEqual(next.afterCfg, { w: 2, h: 2, max: 4 });
+  assert.match(next.summary, /72/);
+  assert.equal(applyWashCandidate(result, 99), result);
 });
 
 test("a fully transparent image fails instead of reporting a zero-bead wash (P2-03)", async () => {

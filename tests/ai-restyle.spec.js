@@ -1684,6 +1684,151 @@ test("free wash respects the colour cap from the inspector", async ({
   expect(state.calls).toBe(0);
 });
 
+test("stocked-palette filter restricts every restyle candidate to on-hand colours", async ({
+  page: p,
+}) => {
+  const state = {};
+  await mockStudio(p, state);
+  await p.setViewportSize({ width: 1440, height: 900 });
+  await p.goto("/");
+  await p.evaluate(async () => {
+    const m = await import("/src/studio/model.ts");
+    const r = await import("/src/render/render.ts");
+    const db = await m.readDB();
+    const spec = "MARD · 2.6 mm";
+    const idx = (code) => r.codes.indexOf(code);
+    await m.commit(db.rev, {
+      ...db,
+      rev: db.rev + 1,
+      stock: {
+        ...db.stock,
+        [m.stockKey(spec, idx("H7"))]: 100,
+        [m.stockKey(spec, idx("F15"))]: 100,
+      },
+    });
+  });
+  await p.reload();
+  await openStudio(p);
+  const stockToggle = p.getByLabel(/仅用豆仓有货色号/);
+  await expect(stockToggle).toBeVisible();
+  await expect(stockToggle).not.toBeChecked();
+  await stockToggle.check();
+  await openRestyle(p);
+  await uploadPhoto(p, subjectPhoto());
+  await button(p, "开始萌化重构").click();
+  await expect(resultGroup(p)).toBeVisible({ timeout: 30_000 });
+  await button(p, "进入像素编辑").click();
+  await expect(p).toHaveURL(/#work\//, { timeout: 30_000 });
+  const used = await p.evaluate(async () => {
+    const m = await import("/src/studio/model.ts");
+    const r = await import("/src/render/render.ts");
+    const works = (await m.readDB()).works;
+    const allowed = ["H7", "F15"].map((c) => r.codes.indexOf(c));
+    return {
+      allowed,
+      used: [...new Set(works[0].grid.filter((id) => id >= 0))],
+    };
+  });
+  expect(used.used.length).toBeGreaterThan(0);
+  for (const id of used.used) expect(used.allowed).toContain(id);
+  expect(state.generations).toBe(0);
+});
+
+test("toggling the stocked-palette filter invalidates cached restyle and create results", async ({
+  page: p,
+}) => {
+  const state = {};
+  await mockStudio(p, state);
+  await p.setViewportSize({ width: 1440, height: 900 });
+  await p.goto("/");
+  await p.evaluate(async () => {
+    const m = await import("/src/studio/model.ts");
+    const r = await import("/src/render/render.ts");
+    const db = await m.readDB();
+    const spec = "MARD · 2.6 mm";
+    const idx = (code) => r.codes.indexOf(code);
+    await m.commit(db.rev, {
+      ...db,
+      rev: db.rev + 1,
+      stock: {
+        ...db.stock,
+        [m.stockKey(spec, idx("H7"))]: 100,
+        [m.stockKey(spec, idx("F15"))]: 100,
+      },
+    });
+  });
+  await p.reload();
+  await openStudio(p);
+  await connect(p);
+  await openRestyle(p);
+  await uploadPhoto(p, subjectPhoto());
+  await button(p, "开始萌化重构").click();
+  await expect(resultGroup(p)).toBeVisible({ timeout: 30_000 });
+  const enter = button(p, "进入像素编辑");
+  await expect(enter).toBeEnabled();
+
+  const toggle = p.getByLabel(/仅用豆仓有货色号/);
+  await toggle.check();
+  // The unrestricted cached outcome is immediately stale: entering is blocked
+  // until the stocked-only recompute lands.
+  await expect(enter).toBeDisabled();
+  await expect(enter).toBeEnabled({ timeout: 30_000 });
+
+  // Same invalidation contract for the create-mode preview cache.
+  await button(p, "从想法生成").click();
+  await p.getByLabel("本机演示").check();
+  await p.getByLabel("描述你的拼豆构想", { exact: true }).fill("测试缓存失效");
+  await button(p, "生成候选").click();
+  await expect(
+    p.getByRole("img", { name: "拼豆图纸预览" }),
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(enter).toBeEnabled();
+  await toggle.uncheck();
+  await expect(enter).toBeDisabled();
+  await expect(enter).toBeEnabled({ timeout: 30_000 });
+  expect(state.generations).toBe(1);
+});
+
+test("changing size mid-recompute keeps only the latest reading", async ({
+  page: p,
+}) => {
+  const state = {};
+  await mockStudio(p, state);
+  await p.setViewportSize({ width: 1440, height: 900 });
+  await openStudio(p);
+  await connect(p);
+  await openRestyle(p);
+  await uploadPhoto(p, subjectPhoto());
+  await button(p, "开始萌化重构").click();
+  await expect(resultGroup(p)).toBeVisible({ timeout: 30_000 });
+  await p
+    .getByRole("region", { name: "照片萌化重构" })
+    .getByRole("group", { name: "作品用途" })
+    .getByRole("button", { name: "普通图纸", exact: true })
+    .click();
+  const size = () => p.getByLabel("图纸格数", { exact: true });
+  await size().fill("32");
+  await size().press("Tab");
+  await p.waitForTimeout(25);
+  await size().fill("40");
+  await size().press("Tab");
+  await expect(
+    p.getByText("正在按新参数本机重算，不会再次调用 AI。"),
+  ).toHaveCount(0, { timeout: 30_000 });
+  await expect(size()).toHaveValue("40");
+  await expect(p.locator(".restyleViewer5 figcaption")).toContainText(
+    "40 × 40 格",
+  );
+  await button(p, "进入像素编辑").click();
+  await expect(p).toHaveURL(/#work\//, { timeout: 30_000 });
+  const works = await p.evaluate(
+    async () => (await (await import("/src/studio/model.ts")).readDB()).works,
+  );
+  expect(works).toHaveLength(1);
+  expect(works[0].cfg.w).toBe(40);
+  expect(state.generations).toBe(1);
+});
+
 test("a slow clipboard write does not label a newly switched spell as copied", async ({
   page: p,
 }) => {

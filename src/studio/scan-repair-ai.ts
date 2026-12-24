@@ -291,7 +291,9 @@ export async function gridFromRepairedImages(
     ? new Set(input.allowedPaletteIds)
     : undefined;
   const before = craftScore(input.grid, cols, rows);
-  const baseline = input.baselineScore ?? before.total;
+  const local = localRepair(input);
+  const baseline =
+    input.baselineScore ?? Math.max(before.total, local.scoreAfter);
 
   let best: Scored | null = null;
   let bestImage = "";
@@ -317,7 +319,7 @@ export async function gridFromRepairedImages(
   if (!best) {
     // Nothing usable came back. Keep the local reading and say why.
     return {
-      ...localRepair(input),
+      ...local,
       candidates,
       fellBack: true,
       reason:
@@ -328,8 +330,21 @@ export async function gridFromRepairedImages(
     };
   }
 
-  // Even a plausible candidate can be no better than the local draft. Reporting
-  // a score that did not move is more honest than silently claiming success.
+  // Even a plausible candidate can be no better than the local draft. In that
+  // case the local repaired grid must be kept for real -- returning the model's
+  // grid while only flagging `fellBack` silently shipped the worse chart.
+  if (best.score <= baseline) {
+    return {
+      ...local,
+      scoreBefore: before.total,
+      candidates,
+      fellBack: true,
+      reason:
+        input.failureReason ??
+        "AI 修图结果未超过本地基准，已保留本地豆稿",
+    };
+  }
+
   return {
     grid: best.grid,
     image: bestImage,
@@ -338,7 +353,7 @@ export async function gridFromRepairedImages(
     colors: best.colors,
     beads: best.beads,
     candidates,
-    fellBack: best.score <= baseline,
+    fellBack: false,
   };
 }
 

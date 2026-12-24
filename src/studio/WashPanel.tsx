@@ -15,12 +15,13 @@
 import { useEffect, useRef, useState } from "react";
 import { ImagePlus, Sparkles, Wand2, X } from "lucide-react";
 import type { Config } from "../algorithm/runner";
-import { washNeedsWork, washSummary } from "../algorithm/wash";
+import { washNeedsWork } from "../algorithm/wash";
 import { stats } from "../render/render";
 import { Preview, pickFile } from "./common";
 import { imageFile } from "./model";
 import {
   WashCancelledError,
+  applyWashCandidate,
   runWashPipeline,
   type WashPipelineResult,
 } from "./wash-runner";
@@ -32,14 +33,18 @@ export function WashPanel({
   name,
   size,
   maxColors,
+  allowed,
   isPendant,
   ready,
   onImage,
   onAccept,
   onSwitchRestyle,
   onOpenSpell,
+  onTarget,
   busy,
   onBusyChange,
+  result: controlledResult,
+  onResult,
 }: {
   // The uploaded source, as a data URL. Owned by the parent so the AI-restyle
   // mode can share it.
@@ -49,6 +54,7 @@ export function WashPanel({
   name: string;
   size: number;
   maxColors: number;
+  allowed?: number[];
   isPendant: boolean;
   ready: boolean;
   onImage: (data: string, name: string) => void;
@@ -57,18 +63,31 @@ export function WashPanel({
   // Hand the already-uploaded photo to Mode B without a second upload/network.
   onSwitchRestyle?: (image: string, name: string) => void;
   onOpenSpell?: () => void;
+  onTarget?: (target: "pendant" | "pattern") => void;
   busy: boolean;
   onBusyChange?: (busy: boolean) => void;
+  // Controlled result so the parent can mirror the same wash on its large stage.
+  result?: WashResult | null;
+  onResult?: (result: WashResult | null) => void;
 }) {
   const [running, setRunning] = useState(false);
   const [adopting, setAdopting] = useState(false);
   const [failure, setFailure] = useState("");
-  const [result, setResult] = useState<WashResult | null>(null);
+  const [localResult, setLocalResult] = useState<WashResult | null>(null);
+  const controlled = onResult !== undefined;
+  const result = controlled ? (controlledResult ?? null) : localResult;
+  const onResultRef = useRef(onResult);
+  onResultRef.current = onResult;
+  function applyResult(next: WashResult | null) {
+    if (onResultRef.current) onResultRef.current(next);
+    else setLocalResult(next);
+  }
   const [choice, setChoice] = useState<"after" | "before">("after");
   const attempt = useRef(0);
   const pickSeq = useRef(0);
   const mountedRef = useRef(true);
   const taskRef = useRef<AbortController | null>(null);
+  const allowedKey = allowed?.join(",") ?? "";
 
   useEffect(() => {
     onBusyChange?.(running || adopting);
@@ -83,10 +102,11 @@ export function WashPanel({
     taskRef.current?.abort();
     taskRef.current = null;
     setRunning(false);
-    setResult(null);
+    applyResult(null);
     setFailure("");
     setChoice("after");
-  }, [image, size, maxColors, isPendant]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [image, size, maxColors, isPendant, allowedKey]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -145,12 +165,13 @@ export function WashPanel({
         afterSource: image,
         size,
         maxColors,
+        allowed,
         isPendant,
         signal: ctrl.signal,
         isCancelled: () => id !== attempt.current,
       });
       if (id !== attempt.current) return;
-      setResult(next);
+      applyResult(next);
       setChoice("after");
     } catch (e) {
       if (id === attempt.current && !(e instanceof WashCancelledError))
@@ -169,15 +190,7 @@ export function WashPanel({
     if (!result) return;
     const candidate = result.candidates[index];
     if (!candidate) return;
-    setResult({
-      ...result,
-      after: candidate.grid,
-      afterCfg: candidate.cfg,
-      afterMode: candidate.plan.mode,
-      afterScore: candidate.score,
-      planLabel: candidate.plan.label,
-      summary: washSummary(result.beforeScore, candidate.score),
-    });
+    applyResult(applyWashCandidate(result, index));
     setChoice("after");
   }
 
@@ -211,6 +224,23 @@ export function WashPanel({
           <ImagePlus /> {image ? "更换图片" : "选择图片"}
         </button>
       </div>
+      {onTarget && (
+        <div className="aiInputHead5">
+          <div role="group" aria-label="作品用途">
+            {(["pendant", "pattern"] as const).map((target) => (
+              <button
+                key={target}
+                type="button"
+                disabled={running || busy || adopting}
+                aria-pressed={isPendant === (target === "pendant")}
+                onClick={() => onTarget(target)}
+              >
+                {target === "pendant" ? "小挂件" : "普通图纸"}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {onOpenSpell && (
         <button
           type="button"
@@ -228,7 +258,7 @@ export function WashPanel({
           <button
             type="button"
             aria-label="移除待洗图片"
-            disabled={running}
+            disabled={running || busy}
             onClick={() => {
               attempt.current++;
               pickSeq.current++;
@@ -301,11 +331,12 @@ export function WashPanel({
                 role="img"
                 aria-label={choice === "after" ? "洗图后图纸" : "洗图前图纸"}
               >
-                {shown && <Preview g={shown} w={size} />}
+                {shown && <Preview g={shown} w={result.afterCfg.w} />}
               </div>
               <figcaption>
-                {choice === "after" ? result.planLabel : "普通直转"} · {size} ×{" "}
-                {size} 格 · {colours} 色 · {beads} 颗豆
+                {choice === "after" ? result.planLabel : "普通直转"} ·{" "}
+                {result.afterCfg.w} × {result.afterCfg.h} 格 · {colours} 色 ·{" "}
+                {beads} 颗豆
               </figcaption>
             </figure>
           </div>
@@ -318,11 +349,12 @@ export function WashPanel({
               <button
                 key={candidate.plan.id}
                 type="button"
+                disabled={running || busy}
                 aria-pressed={i === bestIndex}
                 onClick={() => usePlan(i)}
                 title={candidate.plan.note}
               >
-                <Preview g={candidate.grid} w={size} />
+                <Preview g={candidate.grid} w={candidate.cfg.w} />
                 <span>
                   {candidate.plan.label} · {candidate.score.total}
                 </span>

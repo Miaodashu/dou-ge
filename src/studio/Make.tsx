@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { hashGrid } from "../algorithm/quality";
 import { boards } from "../storage/boards";
-import { codes, colors, stats, paint } from "../render/render";
+import { codes, colors, stats, paint, nearWhite } from "../render/render";
 import {
   type Shared,
   type Desk,
@@ -513,7 +513,8 @@ export function Follow({ p, update }: Desk) {
     [zoom, Z] = useState(1);
   const { w, h } = p.cfg,
     plates = boards(w, h, p.bw, p.bh),
-    part = plates[p.board],
+    boardIndex = Math.max(0, Math.min(plates.length - 1, p.board)),
+    part = plates[boardIndex],
     cols = Math.min(p.bw, w - (part[0] % w));
   const items = stats(part.map((i) => p.grid[i])),
     focus = items.some(([id]) => id === p.focus) ? p.focus : items[0]?.[0];
@@ -590,18 +591,26 @@ export function Follow({ p, update }: Desk) {
                       ((i % w) + 1) +
                       " 列"
                     }
-                    disabled={locked || id < 0 || id !== focus}
+                    disabled={locked || id < 0}
                     style={{
                       background: colors[id],
                       opacity: id === focus ? 1 : 0.23,
+                      boxShadow:
+                        id >= 0 && nearWhite[id]
+                          ? "inset 0 0 0 3px #6f858c"
+                          : undefined,
                     }}
-                    onClick={() =>
+                    onClick={() => {
+                      if (id !== focus) {
+                        update({ ...p, focus: id });
+                        return;
+                      }
                       mark(
                         done.has(i)
                           ? p.done.filter((j) => j !== i)
                           : [...p.done, i],
-                      )
-                    }
+                      );
+                    }}
                   >
                     {id >= 0 && <span>{done.has(i) ? "✓" : codes[id]}</span>}
                   </button>
@@ -626,7 +635,7 @@ export function Follow({ p, update }: Desk) {
         </div>
         <select
           aria-label="切换板"
-          value={p.board}
+          value={boardIndex}
           onChange={(e) => update({ ...p, board: +e.target.value })}
         >
           {plates.map((_, i) => (
@@ -685,19 +694,69 @@ export function Follow({ p, update }: Desk) {
 export function Output({
   p,
   db,
+  update,
   close,
 }: {
   p: Work;
   db: DB;
+  update?: (next: Work) => void;
   close: () => void;
 }) {
   const [mirror, M] = useState(false),
     [original, O] = useState(false),
-    [index, I] = useState(0);
+    [index, I] = useState(0),
+    [seamOn, S] = useState(true);
   const { w, h } = p.cfg,
     parts = boards(w, h, p.bw, p.bh),
+    safeIndex = Math.max(0, Math.min(parts.length - 1, index)),
     src = original ? p.original : p.grid;
   const g = mirror ? src.map((_, i) => src[i + w - 1 - 2 * (i % w)]) : src;
+  const multi = parts.length > 1;
+  const boardCols = Math.ceil(w / p.bw),
+    boardRows = Math.ceil(h / p.bh);
+  function setBoard(bw: number, bh: number) {
+    if (!update) return;
+    if (bw === p.bw && bh === p.bh) return;
+    update({ ...p, bw, bh, board: 0 });
+    I(0);
+  }
+  function seamFor(part: number[] | undefined) {
+    if (!part || !multi || !seamOn) return undefined;
+    const startX = part[0] % w,
+      startY = Math.floor(part[0] / w),
+      cols = Math.min(p.bw, w - startX),
+      rows = Math.round(part.length / cols);
+    return {
+      top:
+        startY > 0
+          ? Array.from(
+              { length: cols },
+              (_, i) => g[(startY - 1) * w + startX + i],
+            )
+          : undefined,
+      bottom:
+        startY + rows < h
+          ? Array.from(
+              { length: cols },
+              (_, i) => g[(startY + rows) * w + startX + i],
+            )
+          : undefined,
+      left:
+        startX > 0
+          ? Array.from(
+              { length: rows },
+              (_, i) => g[(startY + i) * w + startX - 1],
+            )
+          : undefined,
+      right:
+        startX + cols < w
+          ? Array.from(
+              { length: rows },
+              (_, i) => g[(startY + i) * w + startX + cols],
+            )
+          : undefined,
+    };
+  }
   const title =
     p.name +
     "-" +
@@ -713,7 +772,18 @@ export function Output({
       part = parts[k],
       cols = part ? Math.min(p.bw, w - (part[0] % w)) : w;
     const data = part ? part.map((i) => g[i]) : g;
-    paint(c, data, cols, data.length / cols, print, print);
+    const layout = print
+      ? {
+          offsetX: part ? part[0] % w : 0,
+          offsetY: part ? Math.floor(part[0] / w) : 0,
+          seam: seamFor(part),
+          boardMap:
+            part && multi
+              ? { rows: boardRows, cols: boardCols, current: k }
+              : undefined,
+        }
+      : undefined;
+    paint(c, data, cols, data.length / cols, print, print, layout);
     return c;
   }
   const has = g.some((v) => v >= 0);
@@ -761,16 +831,65 @@ export function Output({
         </label>
       </div>
       <Preview
-        g={parts[index].map((i) => g[i])}
-        w={Math.min(p.bw, w - (parts[index][0] % w))}
+        g={parts[safeIndex].map((i) => g[i])}
+        w={Math.min(p.bw, w - (parts[safeIndex][0] % w))}
         grid
       />
       <p>
         {title}　{parts.length} 页 · 从左到右、从上到下，按页缩放，非实物比例。
       </p>
+      {update && (
+        <div className="flow5">
+          <button
+            type="button"
+            aria-pressed={p.bw === 29 && p.bh === 29}
+            onClick={() => setBoard(29, 29)}
+          >
+            29×29
+          </button>
+          <button
+            type="button"
+            aria-pressed={p.bw === 52 && p.bh === 52}
+            onClick={() => setBoard(52, 52)}
+          >
+            52×52
+          </button>
+          <button
+            type="button"
+            aria-pressed={parts.length === 1}
+            onClick={() => setBoard(w, h)}
+          >
+            整图单页
+          </button>
+          <NumberBox
+            label="单板宽"
+            value={p.bw}
+            min={1}
+            max={w}
+            on={(bw) => setBoard(bw, p.bh)}
+          />
+          <NumberBox
+            label="单板高"
+            value={p.bh}
+            min={1}
+            max={h}
+            on={(bh) => setBoard(p.bw, bh)}
+          />
+        </div>
+      )}
+      {multi && (
+        <label>
+          <input
+            type="checkbox"
+            checked={seamOn}
+            onChange={() => S(!seamOn)}
+          />{" "}
+          显示邻板拼接校准边
+        </label>
+      )}
       <select
         aria-label="预览板"
-        value={index}
+        value={safeIndex}
         onChange={(e) => I(+e.target.value)}
       >
         {parts.map((_, k) => (
@@ -800,8 +919,8 @@ export function Output({
           disabled={!has}
           onClick={() =>
             download(
-              title + "-板" + (index + 1) + ".png",
-              render(index).toDataURL(),
+              title + "-板" + (safeIndex + 1) + ".png",
+              render(safeIndex).toDataURL(),
             )
           }
         >

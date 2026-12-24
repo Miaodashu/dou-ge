@@ -15,7 +15,7 @@ import {
   ScanLine,
   Shapes,
 } from "lucide-react";
-import { Runner, reference } from "../algorithm/runner";
+import { Runner, reference, type Config } from "../algorithm/runner";
 import { connectShort } from "../algorithm/pendant";
 import { structure } from "../algorithm/structure";
 import { washSummary } from "../algorithm/wash";
@@ -32,17 +32,27 @@ import {
   type AIRun,
 } from "./ai-projects";
 import { NumberBox, pickFile, Popup, Preview } from "./common";
-import { config, createWork, imageFile, layer, uid, type Work } from "./model";
+import {
+  config,
+  createWork,
+  imageFile,
+  layer,
+  stockedPaletteIds,
+  uid,
+  type DB,
+  type Work,
+} from "./model";
 import {
   RestylePanel,
   SpellPopup,
   type RestyleCachedAi,
   type RestyleOutcome,
 } from "./RestylePanel";
-import { WashPanel } from "./WashPanel";
+import { WashPanel, type WashResult } from "./WashPanel";
 import { restyleCard, type RestyleCardId } from "./prompt-registry";
 import {
   WashCancelledError,
+  applyWashCandidate,
   normalizeModelImage,
   prepareRestyleDataUrl,
   restylePipelineKey,
@@ -83,7 +93,13 @@ function formatTime(ms: number) {
     minute: "2-digit",
   }).format(ms);
 }
-export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
+export function AIStudio({
+  onCreate,
+  db,
+}: {
+  onCreate: (work: Work) => void;
+  db?: DB;
+}) {
   const [projects, setProjects] = useState<AISnapshot[]>([]);
   const [project, setProject] = useState(blank);
   const current = useRef(project);
@@ -119,6 +135,14 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   // the browser at all.
   const [washImage, setWashImage] = useState("");
   const [washName, setWashName] = useState("");
+  const [washResult, setWashResult] = useState<WashResult | null>(null);
+  const washResultRef = useRef<WashResult | null>(null);
+  washResultRef.current = washResult;
+  const [washView, setWashView] = useState<"after" | "before" | "source">(
+    "after",
+  );
+  const [stockedOnly, setStockedOnly] = useState(false);
+  const washExpandButton = useRef<HTMLButtonElement>(null);
   const [restyleTarget, setRestyleTarget] = useState<Target>("pendant");
   const restyleTargetRef = useRef<Target>("pendant");
   const [restyleSize, setRestyleSize] = useState(24);
@@ -167,6 +191,17 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   const zoom = project.zoom ?? 1;
   const snap = project.snap ?? false;
   const rings = project.target === "pendant";
+  const stocked = useMemo(
+    () => (db ? stockedPaletteIds(db.stock) : []),
+    [db],
+  );
+  const allowed = useMemo(
+    () => (stockedOnly && stocked.length >= 2 ? stocked : undefined),
+    [stockedOnly, stocked],
+  );
+  const allowedKey = allowed?.join(",") ?? "";
+  const allowedKeyRef = useRef("");
+  allowedKeyRef.current = allowedKey;
   const cfg = useMemo(() => {
     const c = config(size);
     return {
@@ -175,8 +210,9 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
       mini: rings,
       snap,
       frame: { ...c.frame, zoom },
+      ...(allowed ? { allowed } : {}),
     };
-  }, [size, maxColors, rings, zoom, snap]);
+  }, [size, maxColors, rings, zoom, snap, allowed]);
 
   function update(p: AISnapshot) {
     current.current = p;
@@ -197,6 +233,8 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
     setReferenceName("");
     setWashImage("");
     setWashName("");
+    setWashResult(null);
+    setWashView("after");
     setRemixFrom(undefined);
     setMemoryInput("");
     setMessage("");
@@ -311,7 +349,9 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
       "-" +
       rings +
       "-" +
-      snap
+      snap +
+      "-" +
+      allowedKey
     : "";
   const valid = preview?.key === key ? preview : undefined;
   const beadStats = useMemo(() => (valid ? stats(valid.grid) : []), [valid]);
@@ -362,15 +402,21 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
       job !== "restyle" ||
       !restyleImage ||
       !restyleOutcome ||
-      restyleOutcome.key === restyleKey
+      (restyleOutcome.key === restyleKey &&
+        (restyleOutcome.allowedKey ?? "") === allowedKey)
     ) {
       setRestyleLoading(false);
-      if (restyleOutcome?.key === restyleKey) setRestyleError("");
+      if (
+        restyleOutcome?.key === restyleKey &&
+        (restyleOutcome.allowedKey ?? "") === allowedKey
+      )
+        setRestyleError("");
       return;
     }
     let cancelled = false;
     const runId = ++restyleRun.current;
     const ctrl = new AbortController();
+    const startOutcome = restyleOutcome;
     setRestyleLoading(true);
     setRestyleError("");
     const timer = window.setTimeout(() => {
@@ -381,6 +427,7 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
         afterSource: restyleOutcome.aiImage,
         size: restyleSize,
         maxColors: restyleColors,
+        allowed,
         isPendant: restyleRings,
         signal: ctrl.signal,
         isCancelled: () => !live(),
@@ -388,8 +435,20 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
         .then((result) => {
           if (!live()) return;
           const prev = restyleOutcomeRef.current;
+          // P2-01: only merge into the exact outcome this recompute started
+          // from. A newer outcome landing mid-flight must never be overwritten
+          // by an older, slower reading.
+          if (prev !== startOutcome) {
+            setRestyleLoading(false);
+            return;
+          }
           if (prev)
-            updateRestyleOutcome({ ...prev, result, key: restyleKey });
+            updateRestyleOutcome({
+              ...prev,
+              result,
+              key: restyleKey,
+              allowedKey,
+            });
           setRestylePlan(null);
           setRestyleView("after");
           setRestyleLoading(false);
@@ -417,6 +476,8 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
     restyleSize,
     restyleColors,
     restyleRings,
+    allowed,
+    allowedKey,
   ]);
 
   function setRestylePhoto(data: string, photoName: string) {
@@ -692,8 +753,30 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
   const restyleFresh =
     !!restyleOutcome &&
     restyleOutcome.key === restyleKey &&
+    (restyleOutcome.allowedKey ?? "") === allowedKey &&
     !restyleLoading &&
     !restyleError;
+  const washActive = job === "wash";
+  const washSelectedIndex = washResult
+    ? Math.max(
+        0,
+        washResult.candidates.findIndex(
+          (candidate) => candidate.grid === washResult.after,
+        ),
+      )
+    : 0;
+  const washDisplayGrid =
+    washResult && washView === "before"
+      ? washResult.before
+      : washResult && washView === "after"
+        ? washResult.after
+        : undefined;
+  const washDisplayColours = washDisplayGrid
+    ? stats(washDisplayGrid).length
+    : 0;
+  const washDisplayBeads = washDisplayGrid
+    ? washDisplayGrid.filter((n) => n >= 0).length
+    : 0;
   const anyBusy =
     running ||
     restyleBusy ||
@@ -705,6 +788,11 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
     restyleFresh &&
     !!restyleCandidate &&
     restyleCandidate.grid.some((n) => n >= 0) &&
+    !enteringEditor &&
+    !anyBusy;
+  const canEnterWash =
+    !!washResult &&
+    washResult.after.some((n) => n >= 0) &&
     !enteringEditor &&
     !anyBusy;
   const activeSessionId = project.id;
@@ -732,6 +820,7 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
     const startOutcome = restyleOutcome;
     const startPlanIndex = restyleSelectedIndexRef.current;
     const startKey = restyleKey;
+    const startAllowedKey = allowedKey;
     enteringRef.current = true;
     setEnteringEditor(true);
     setEnterError("");
@@ -747,7 +836,8 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
           mounted.current &&
           current.current.id === startSessionId &&
           restyleOutcomeRef.current === startOutcome &&
-          restyleKeyRef.current === startKey
+          restyleKeyRef.current === startKey &&
+          allowedKeyRef.current === startAllowedKey
         )
           setEnterError("生成对齐垫图失败，请重试");
         return;
@@ -757,7 +847,8 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
         current.current.id !== startSessionId ||
         restyleOutcomeRef.current !== startOutcome ||
         restyleSelectedIndexRef.current !== startPlanIndex ||
-        restyleKeyRef.current !== startKey
+        restyleKeyRef.current !== startKey ||
+        allowedKeyRef.current !== startAllowedKey
       )
         return;
       const work = createWork(
@@ -771,6 +862,55 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
       work.ms = restyleOutcome.result.elapsed;
       work.ref = alignedRef;
       work.layer = { ...layer(), visible: false };
+      onCreate(work);
+    } finally {
+      enteringRef.current = false;
+      if (mounted.current) setEnteringEditor(false);
+    }
+  }
+  async function enterWashEditor(
+    grid: number[],
+    ms: number,
+    winningCfg: Config,
+    winningMode: number,
+  ) {
+    if (enteringRef.current || anyBusy) return;
+    if (!grid.some((n) => n >= 0)) return;
+    const startSessionId = current.current.id;
+    const source = washImage;
+    const startWashResult = washResultRef.current;
+    enteringRef.current = true;
+    setEnteringEditor(true);
+    setEnterError("");
+    try {
+      let alignedRef = "";
+      if (source) {
+        try {
+          alignedRef = await reference(source, winningCfg);
+        } catch {
+          if (
+            mounted.current &&
+            current.current.id === startSessionId &&
+            washResultRef.current === startWashResult
+          )
+            setEnterError("生成对齐垫图失败，请重试");
+          return;
+        }
+      }
+      if (
+        !mounted.current ||
+        current.current.id !== startSessionId ||
+        washResultRef.current !== startWashResult
+      )
+        return;
+      const work = createWork("洗图草稿", winningCfg, grid, "图片转图");
+      work.mode = winningMode;
+      work.join = rings;
+      work.ms = ms;
+      if (alignedRef) {
+        work.ref = alignedRef;
+        work.layer = { ...layer(), visible: false };
+      }
       onCreate(work);
     } finally {
       enteringRef.current = false;
@@ -965,9 +1105,24 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                 name={washName}
                 size={size}
                 maxColors={maxColors}
+                allowed={allowed}
                 isPendant={rings}
                 ready={ready}
                 busy={running || enteringEditor || handoffBusy}
+                result={washResult}
+                onResult={(next) => {
+                  if (current.current.id !== activeSessionId) return;
+                  washResultRef.current = next;
+                  setWashResult(next);
+                  if (!next) setWashView("after");
+                }}
+                onTarget={(target) => {
+                  if (current.current.id !== activeSessionId) return;
+                  change({ target, ...settings(target), zoom: 1 });
+                  washResultRef.current = null;
+                  setWashResult(null);
+                  setWashView("after");
+                }}
                 onImage={(data, photoName) => {
                   if (current.current.id !== activeSessionId) return;
                   setWashImage(data);
@@ -1006,16 +1161,7 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                     });
                 }}
                 onAccept={(grid, ms, winningCfg, winningMode) => {
-                  const work = createWork(
-                    "洗图草稿",
-                    winningCfg,
-                    grid,
-                    "图片转图",
-                  );
-                  work.mode = winningMode;
-                  work.join = rings;
-                  work.ms = ms;
-                  onCreate(work);
+                  void enterWashEditor(grid, ms, winningCfg, winningMode);
                 }}
               />
             )}
@@ -1029,6 +1175,7 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                 size={restyleSize}
                 isPendant={restyleRings}
                 maxColors={restyleColors}
+                allowed={allowed}
                 demo={demo}
                 service={service}
                 ready={ready}
@@ -1059,11 +1206,15 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                 }}
                 onColors={(value) => setRestyleColors(value)}
                 onStart={() => {
+                  restyleRun.current++;
+                  setRestyleLoading(false);
                   setRestyleError("");
                   setEnterError("");
                 }}
                 onResult={(outcome) => {
-                  updateRestyleOutcome(outcome);
+                  restyleRun.current++;
+                  setRestyleLoading(false);
+                  updateRestyleOutcome({ ...outcome, allowedKey });
                   const index = outcome.result.candidates.findIndex(
                     (candidate) => candidate.grid === outcome.result.after,
                   );
@@ -1367,15 +1518,21 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                       restyleCandidates.length +
                       " 组本机方案"
                     : "上传照片并完成萌化重构"
-                  : selected
-                    ? "第 " +
-                      (project.runs.findIndex(
-                        (run) => run.id === selected.run.id,
-                      ) +
-                        1) +
-                      " 轮 · 候选 " +
-                      (selected.run.images.indexOf(selected.src) + 1)
-                    : "先在对话里生成候选"}
+                  : washActive
+                    ? washResult
+                      ? "本机洗图 · " +
+                        washResult.candidates.length +
+                        " 组本机方案"
+                      : "上传图片并开始洗图"
+                    : selected
+                      ? "第 " +
+                        (project.runs.findIndex(
+                          (run) => run.id === selected.run.id,
+                        ) +
+                          1) +
+                        " 轮 · 候选 " +
+                        (selected.run.images.indexOf(selected.src) + 1)
+                      : "先在对话里生成候选"}
               </small>
             </div>
             <button
@@ -1383,11 +1540,21 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
               disabled={
                 restyleActive
                   ? !canEnterRestyle
-                  : !valid || running || !valid.grid.some((n) => n >= 0)
+                  : washActive
+                    ? !canEnterWash
+                    : !valid || running || !valid.grid.some((n) => n >= 0)
               }
               onClick={() => {
                 if (restyleActive) void enterRestyleEditor();
-                else enterEditor();
+                else if (washActive) {
+                  if (washResult)
+                    void enterWashEditor(
+                      washResult.after,
+                      washResult.elapsed,
+                      washResult.afterCfg,
+                      washResult.afterMode,
+                    );
+                } else enterEditor();
               }}
             >
               <Layers /> 进入像素编辑 <ArrowRight />
@@ -1565,6 +1732,156 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                 )}
               </div>
             )
+          ) : washActive ? (
+            washResult ? (
+              <figure className="aiViewer5 washViewer5" aria-label="洗图预览">
+                <div className="aiPreviewBar5">
+                  <div
+                    className="aiViewToggle5"
+                    role="group"
+                    aria-label="洗图大屏对比"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={washView === "after"}
+                      onClick={() => setWashView("after")}
+                    >
+                      洗图后图纸
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={washView === "before"}
+                      onClick={() => setWashView("before")}
+                    >
+                      洗图前图纸
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={washView === "source"}
+                      onClick={() => setWashView("source")}
+                    >
+                      待洗原图
+                    </button>
+                  </div>
+                  <div className="flow5">
+                    <button
+                      type="button"
+                      className="line5 aiExpand5"
+                      ref={washExpandButton}
+                      onClick={() => setExpanded(true)}
+                    >
+                      <Maximize2 /> 放大预览
+                    </button>
+                  </div>
+                </div>
+                <div className="aiViewport5">
+                  {washView === "source" ? (
+                    washImage ? (
+                      <img key="wash-source" src={washImage} alt="待洗原图" />
+                    ) : (
+                      <div className="aiWorking5">
+                        <p role="status">尚未选择待洗原图</p>
+                      </div>
+                    )
+                  ) : washDisplayGrid ? (
+                    <div
+                      key={"wash-" + washView}
+                      role="img"
+                      aria-label={
+                        washView === "before"
+                          ? "洗图前豆稿预览"
+                          : "洗图后豆稿预览"
+                      }
+                    >
+                      <Preview g={washDisplayGrid} w={washResult.afterCfg.w} />
+                    </div>
+                  ) : (
+                    <div className="aiWorking5">
+                      <p role="status">正在本机洗图…</p>
+                    </div>
+                  )}
+                </div>
+                <figcaption>
+                  {washView === "source"
+                    ? "待洗原图 · 未落格"
+                    : (washView === "before" ? "普通直转" : washResult.planLabel) +
+                      " · " +
+                      washResult.afterCfg.w +
+                      " × " +
+                      washResult.afterCfg.h +
+                      " 格 · " +
+                      washDisplayColours +
+                      " 色 · " +
+                      washDisplayBeads +
+                      " 颗豆"}
+                </figcaption>
+                <div
+                  className="restyleScore5"
+                  role="region"
+                  aria-label="洗图可拼性体检"
+                >
+                  <b>CraftScore 可拼性体检</b>
+                  <span className="restyleTotals5">
+                    普通直转 {washResult.beforeScore.total} → 洗图后{" "}
+                    {washResult.afterScore.total}
+                  </span>
+                  <p>{washResult.summary}</p>
+                  <div className="restyleFacts5">
+                    <span>
+                      有效豆数{" "}
+                      {washResult.after.filter((n) => n >= 0).length}
+                    </span>
+                    <span>
+                      色号 {stats(washResult.after).length} 种
+                    </span>
+                    <span>连通块 {washResult.afterScore.partsCount} 块</span>
+                    <span>细连接 {washResult.afterScore.weakBridges} 处</span>
+                    <span>杂豆 {washResult.afterScore.confettiCount} 颗</span>
+                    <span>
+                      {washResult.trimmed ? "已自动满框" : "未触发自动满框"}
+                    </span>
+                  </div>
+                </div>
+                <div
+                  className="washPlans5 restylePlans5"
+                  role="group"
+                  aria-label="洗图大屏方案"
+                >
+                  {washResult.candidates.map((candidate, i) => (
+                    <button
+                      key={candidate.plan.id}
+                      type="button"
+                      disabled={enteringEditor}
+                      aria-pressed={washSelectedIndex === i}
+                      onClick={() => {
+                        setWashResult(applyWashCandidate(washResult, i));
+                        setWashView("after");
+                      }}
+                      title={candidate.plan.note}
+                    >
+                      <Preview g={candidate.grid} w={candidate.cfg.w} />
+                      <span>
+                        {candidate.plan.label} · {candidate.score.total}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {enterError && (
+                  <p role="alert" className="aiNotice5">
+                    {enterError}
+                  </p>
+                )}
+              </figure>
+            ) : (
+              <div className="aiCanvasEmpty5">
+                <Layers aria-hidden="true" />
+                <p>
+                  {washImage
+                    ? "在左栏点击「开始洗图」，这里会显示大屏预览与可拼性体检。"
+                    : "上传一张图片并开始免费洗图，这里会显示大屏预览与可拼性体检。"}
+                </p>
+              </div>
+            )
           ) : selected ? (
             <figure className="aiViewer5" aria-label="当前候选预览">
               <div className="aiPreviewBar5">
@@ -1685,6 +2002,17 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                 else change({ colors: n });
               }}
             />
+            {stocked.length >= 2 && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={stockedOnly}
+                  disabled={enteringEditor}
+                  onChange={(e) => setStockedOnly(e.target.checked)}
+                />{" "}
+                仅用豆仓有货色号（已盘点 {stocked.length} 色）
+              </label>
+            )}
             {job === "create" && (
               <>
                 <div className="aiCrop5" role="group" aria-label="图纸取景">
@@ -1734,6 +2062,24 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
                     </small>
                   )}
                 </>
+              ) : washActive ? (
+                <>
+                  <span>
+                    {washResult
+                      ? stats(washResult.after).length +
+                        " 色 · " +
+                        washResult.after.filter((n) => n >= 0).length +
+                        " 颗豆"
+                      : "完成洗图后计算"}
+                  </span>
+                  {washResult && (
+                    <small>
+                      {washResult.afterScore.partsCount} 块 ·{" "}
+                      {washResult.afterScore.weakBridges}{" "}
+                      处细连接，制作前请核对实物。
+                    </small>
+                  )}
+                </>
               ) : (
                 <>
                   <span>
@@ -1757,7 +2103,7 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
           </aside>
         </section>
       </div>
-      {expanded && job !== "restyle" && selected && (
+      {expanded && job === "create" && selected && (
         <Popup
           title="放大预览"
           close={() => {
@@ -1873,6 +2219,78 @@ export function AIStudio({ onCreate }: { onCreate: (work: Work) => void }) {
             </div>
           </Popup>
         )}
+      {expanded && job === "wash" && washResult && (
+        <Popup
+          title="放大预览"
+          close={() => {
+            setExpanded(false);
+            requestAnimationFrame(() =>
+              washExpandButton.current?.focus({ preventScroll: true }),
+            );
+          }}
+          wide
+        >
+          <div className="aiEnlarged5">
+            <div
+              className="aiViewToggle5"
+              role="group"
+              aria-label="放大预览模式"
+            >
+              <button
+                type="button"
+                aria-pressed={washView === "after"}
+                onClick={() => setWashView("after")}
+              >
+                洗图后图纸
+              </button>
+              <button
+                type="button"
+                aria-pressed={washView === "before"}
+                onClick={() => setWashView("before")}
+              >
+                洗图前图纸
+              </button>
+              <button
+                type="button"
+                aria-pressed={washView === "source"}
+                onClick={() => setWashView("source")}
+              >
+                待洗原图
+              </button>
+            </div>
+            <div className="aiViewport5 aiZoomCanvas5">
+              {washView === "source" ? (
+                washImage ? (
+                  <img src={washImage} alt="放大的待洗原图" />
+                ) : (
+                  <p role="status">尚未选择待洗原图</p>
+                )
+              ) : washDisplayGrid ? (
+                <div
+                  role="img"
+                  aria-label={
+                    washView === "before"
+                      ? "放大的洗图前豆稿预览"
+                      : "放大的洗图后豆稿预览"
+                  }
+                >
+                  <Preview
+                    g={washDisplayGrid}
+                    w={washResult.afterCfg.w}
+                    grid
+                  />
+                </div>
+              ) : (
+                <p role="status">正在本机洗图…</p>
+              )}
+            </div>
+            <small>
+              {washResult.afterCfg.w} × {washResult.afterCfg.h} 格
+              {washDisplayGrid ? " · " + washDisplayColours + " 色" : ""}
+            </small>
+          </div>
+        </Popup>
+      )}
       {spellOpen && (
         <SpellPopup
           size={restyleActive ? restyleSize : size}

@@ -300,9 +300,6 @@ export function Lab({ db, write, open, notify }: Shared) {
     <div className="page5">
       <div className="row5">
         <h1>数据实验室</h1>
-        <a className="solid5" href="/?lab=1">
-          算法对照与批量测试 ↗
-        </a>
       </div>
       <div className="flow5">
         {["样本", "实验结果", "问题回看"].map((t) => (

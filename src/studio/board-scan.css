@@ -123,6 +123,24 @@
   color: #fff;
 }
 
+.scan-anchor-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.scan-anchor-pick select {
+  padding: 5px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  min-height: 32px;
+}
+
 /* --- step 2: corner dragging ------------------------------------------- */
 
 .scan-stage {
@@ -221,13 +239,16 @@
 .scan-grid {
   display: grid;
   width: 100%;
-  aspect-ratio: 1;
   gap: 0;
   background: #10131a;
   border-radius: 8px;
   overflow: hidden;
-  /* the grid is a preview, not a control: taps should not be intercepted */
+  /* the grid is a preview unless a calibration mode is active */
   pointer-events: none;
+}
+
+.scan-grid[data-picking="true"] {
+  pointer-events: auto;
 }
 
 .scan-grid > span {
@@ -236,9 +257,34 @@
   min-width: 0;
 }
 
+.scan-grid[data-picking="true"] > span {
+  cursor: crosshair;
+}
+
 .scan-grid > span.low {
   outline: 1px dashed #ff3b6b;
   outline-offset: -1px;
+}
+
+.scan-grid > span.seed {
+  box-shadow: inset 0 0 0 2px #ff3b6b;
+}
+
+.scan-grid > span.anchor {
+  box-shadow: inset 0 0 0 2px #2f8cff;
+}
+
+/* Near-white beads are nearly invisible on white paper; a subtle inner frame
+   keeps them distinguishable from empty cells. */
+.scan-grid > span.pale {
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.28);
+}
+
+.scan-grid > span.pale.seed,
+.scan-grid > span.pale.anchor {
+  box-shadow:
+    inset 0 0 0 2px #2f8cff,
+    inset 0 0 0 3px rgba(0, 0, 0, 0.28);
 }
 
 .scan-stats {

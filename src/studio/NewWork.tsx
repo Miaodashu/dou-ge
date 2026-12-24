@@ -8,6 +8,7 @@ import {
 } from "../algorithm/runner";
 import { connectShort, focusFrame } from "../algorithm/pendant";
 import { structure } from "../algorithm/structure";
+import { autoTrimSubjectFrame } from "../algorithm/craft-harness";
 import { pendantPrint } from "../algorithm/pendant-print";
 import { modes, stats, full, colors } from "../render/render";
 import {
@@ -78,12 +79,14 @@ export function NewWork({
   }>();
   const { w, h, frame, mini } = cfg;
   const valid = !mini || (Math.min(w, h) >= 16 && Math.max(w, h) <= 36);
+  const pitchMm = (old?.spec ?? specs[0]) === specs[1] ? 5 : 2.6;
   const current =
     src === result?.src && result.cfg === cfg ? result : undefined;
   function set(change: Partial<Config>) {
     C({ ...cfg, ...change });
   }
   const request = useRef(0);
+  const runnerRef = useRef<Runner | null>(null);
   function upload() {
     pickFile(async (file) => {
       const id = ++request.current;
@@ -96,10 +99,19 @@ export function NewWork({
       C((v) => ({ ...v, frame: full }));
     }, E);
   }
+  useEffect(
+    () => () => {
+      runnerRef.current?.dispose();
+      runnerRef.current = null;
+    },
+    [],
+  );
   useEffect(() => {
     if (!src || !valid) return;
     let live = true;
-    const runner = convert ? new Runner() : null;
+    const runner = convert
+      ? (runnerRef.current ??= new Runner())
+      : null;
     E("");
     canRetry(false);
     const timer = setTimeout(async () => {
@@ -131,7 +143,6 @@ export function NewWork({
     return () => {
       live = false;
       clearTimeout(timer);
-      runner?.dispose();
     };
   }, [src, cfg, valid, convert, retry]);
   const raw = current?.grids[mode],
@@ -150,6 +161,30 @@ export function NewWork({
         }
       : null;
   const possible = valid && (blank || !!current) && !!g && !busy;
+  async function autoTrim() {
+    if (!src || !valid) return;
+    try {
+      const img = await load(src);
+      const scale = Math.min(
+        1,
+        512 / Math.max(img.naturalWidth || 1, img.naturalHeight || 1),
+      );
+      const pw = Math.max(1, Math.round(img.naturalWidth * scale));
+      const ph = Math.max(1, Math.round(img.naturalHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = pw;
+      canvas.height = ph;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw Error("canvas");
+      ctx.drawImage(img, 0, 0, pw, ph);
+      const rgba = ctx.getImageData(0, 0, pw, ph).data;
+      const trim = autoTrimSubjectFrame(rgba, pw, ph, w, h);
+      E("");
+      set({ frame: trim.frame });
+    } catch {
+      E("自动裁边失败，请手动调整取景");
+    }
+  }
   function apply(replace = false) {
     if (!possible || !g) return;
     B(true);
@@ -207,8 +242,9 @@ export function NewWork({
           </div>
           {g && (
             <p>
-              {w} × {h} 格　约 {(w * 0.26).toFixed(1)} × {(h * 0.26).toFixed(1)}{" "}
-              cm　{stats(g).length} 色 · {g.filter((v) => v >= 0).length} 颗
+              {w} × {h} 格　约 {((w * pitchMm) / 10).toFixed(1)} ×{" "}
+              {((h * pitchMm) / 10).toFixed(1)} cm　{stats(g).length} 色 ·{" "}
+              {g.filter((v) => v >= 0).length} 颗
             </p>
           )}
           {check && (
@@ -423,6 +459,13 @@ export function NewWork({
               </details>
               <details>
                 <summary>取景与线条</summary>
+                <button
+                  type="button"
+                  disabled={!src || !valid}
+                  onClick={() => void autoTrim()}
+                >
+                  自动裁边满框
+                </button>
                 <button onClick={() => set({ frame: full })}>完整构图</button>
                 {mini && current && frame.zoom === 1 && (
                   <button

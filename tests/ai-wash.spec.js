@@ -124,6 +124,80 @@ for (const width of [1440, 390]) {
   });
 }
 
+test("ordinary pattern wash unlocks 52x52, mirrors the right stage and mounts an aligned underlay", async ({
+  page: p,
+}) => {
+  const network = {};
+  await p.setViewportSize({ width: 1440, height: 950 });
+  await openWash(p, network);
+
+  await p
+    .getByRole("region", { name: "本机洗图" })
+    .getByRole("group", { name: "作品用途" })
+    .getByRole("button", { name: "普通图纸", exact: true })
+    .click();
+  const size = p.getByLabel("图纸格数", { exact: true });
+  await size.fill("52");
+  await size.press("Tab");
+  await expect(size).toHaveValue("52");
+
+  const upload = p.waitForEvent("filechooser");
+  await button(p, "选择本机图片开始洗图").click();
+  await (
+    await upload
+  ).setFiles({
+    name: "wash-52.png",
+    mimeType: "image/png",
+    buffer: sample(),
+  });
+  await button(p, "开始洗图").click();
+  await expect(p.getByRole("group", { name: "洗图方案" })).toBeVisible({
+    timeout: 60_000,
+  });
+  expect(network.calls).toBe(0);
+
+  // The large right-hand stage mirrors the same wash result and health check.
+  await expect(
+    p.getByRole("region", { name: "洗图可拼性体检" }),
+  ).toBeVisible();
+  await expect(
+    p.getByRole("img", { name: "洗图后豆稿预览" }),
+  ).toBeVisible();
+  await p
+    .getByRole("group", { name: "洗图大屏对比" })
+    .getByRole("button", { name: "洗图前图纸", exact: true })
+    .click();
+  await expect(
+    p.getByRole("img", { name: "洗图前豆稿预览" }),
+  ).toBeVisible();
+  await p
+    .getByRole("group", { name: "洗图大屏对比" })
+    .getByRole("button", { name: "待洗原图", exact: true })
+    .click();
+  await expect(p.getByRole("img", { name: "待洗原图" })).toBeVisible();
+  await p
+    .getByRole("group", { name: "洗图大屏对比" })
+    .getByRole("button", { name: "洗图后图纸", exact: true })
+    .click();
+
+  await p
+    .locator(".aiCanvasPanel5")
+    .getByRole("button", { name: /进入像素编辑/ })
+    .click();
+  await expect(p).toHaveURL(/#work\//, { timeout: 30_000 });
+  // The washed grid is persisted, the source photo and aligned underlay are not.
+  const works = await p.evaluate(
+    async () => (await (await import("/src/studio/model.ts")).readDB()).works,
+  );
+  expect(works).toHaveLength(1);
+  expect(works[0].grid.length).toBe(52 * 52);
+  expect(works[0].grid.some((id) => id >= 0)).toBe(true);
+  expect(works[0].source).toBeUndefined();
+  expect(works[0].ref).toBeUndefined();
+  // The editor still receives the in-memory 1:1 aligned underlay for this session.
+  await expect(p.locator(".viewport5 img")).toHaveCount(1);
+});
+
 test("switching the plan updates the shown chart without re-running the wash", async ({
   page: p,
 }) => {

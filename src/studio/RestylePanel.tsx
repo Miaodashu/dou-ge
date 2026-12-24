@@ -50,6 +50,9 @@ export type RestyleOutcome = {
   result: WashPipelineResult;
   cardId: RestyleCardId;
   key: string;
+  // Identity of the stocked-palette filter the result was produced with, so a
+  // filter toggle triggers the same local recompute as a size change.
+  allowedKey?: string;
 };
 
 // The paid model redraw, held in the parent so it survives a tab switch (which
@@ -194,6 +197,7 @@ export function RestylePanel({
   size,
   isPendant,
   maxColors,
+  allowed,
   demo,
   service,
   ready,
@@ -219,6 +223,7 @@ export function RestylePanel({
   size: number;
   isPendant: boolean;
   maxColors: number;
+  allowed?: number[];
   demo: boolean;
   service: ServiceInfo;
   ready: boolean;
@@ -327,6 +332,7 @@ export function RestylePanel({
       afterSource: aiImage,
       size,
       maxColors,
+      allowed,
       isPendant,
       signal: ctrl.signal,
       isCancelled: () => ctrl.signal.aborted,

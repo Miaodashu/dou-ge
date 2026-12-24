@@ -259,3 +259,266 @@ test("removing a stray bead moves the score, even on a small chart", () => {
     `clearing 2 strays must be visible (${dirty.total} -> ${tidy.total})`,
   );
 });
+
+test("AI repair keeps the local grid when the model score does not beat the baseline", async () => {
+  const { outputFiles: repairFiles } = buildSync({
+    stdin: {
+      contents:
+        "export * from './scan-repair-ai';export * from '../algorithm/color';export * from '../algorithm/draft-repair'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const {
+    gridFromRepairedImages,
+    localRepair,
+    paletteRgb,
+  } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(repairFiles[0].contents).toString("base64")
+  );
+
+  const w = 8,
+    h = 8,
+    side = 12;
+  // A 7x7 block, so the local grid is distinguishable from the model's 8x8.
+  const inputGrid = new Array(w * h).fill(-1);
+  rect(inputGrid, w, 0, 0, 6, 6, BLACK);
+  const modelGrid = new Array(w * h).fill(BLACK);
+
+  const imageMap = new Map();
+  const url = "mock://worse-model-result";
+  imageMap.set(url, modelGrid);
+
+  const originalImage = globalThis.Image;
+  const originalDocument = globalThis.document;
+  globalThis.Image = class {
+    set src(v) {
+      this._src = v;
+      this._grid = imageMap.get(v);
+      queueMicrotask(() => this.onload?.());
+    }
+    get src() {
+      return this._src;
+    }
+  };
+  globalThis.document = {
+    createElement(tag) {
+      if (tag !== "canvas") return {};
+      const canvas = { width: 0, height: 0 };
+      let drawn = null;
+      canvas.getContext = () => ({
+        imageSmoothingEnabled: false,
+        drawImage(img, x, y, cw, ch) {
+          drawn = { img, cw, ch };
+        },
+        getImageData() {
+          const cols = drawn.cw / side;
+          const rows = drawn.ch / side;
+          const data = new Uint8ClampedArray(drawn.cw * drawn.ch * 4).fill(255);
+          for (let gy = 0; gy < rows; gy++) {
+            for (let gx = 0; gx < cols; gx++) {
+              const id = drawn.img._grid[gy * cols + gx];
+              if (id < 0) continue;
+              const [r, g, b] = paletteRgb[id];
+              for (let dy = -3; dy <= 3; dy++) {
+                for (let dx = -3; dx <= 3; dx++) {
+                  const px = gx * side + side / 2 + dx;
+                  const py = gy * side + side / 2 + dy;
+                  const o = (py * drawn.cw + px) * 4;
+                  data[o] = r;
+                  data[o + 1] = g;
+                  data[o + 2] = b;
+                  data[o + 3] = 255;
+                }
+              }
+            }
+          }
+          return { data };
+        },
+      });
+      return canvas;
+    },
+  };
+
+  try {
+    const outcome = await gridFromRepairedImages([url], {
+      warped: "",
+      cols: w,
+      rows: h,
+      grid: inputGrid,
+      // Force the model below the local baseline: this is the case that used
+      // to return the worse model grid while only setting `fellBack`.
+      baselineScore: 999,
+    });
+    const local = localRepair({ warped: "", cols: w, rows: h, grid: inputGrid });
+    assert.equal(outcome.fellBack, true);
+    assert.equal(outcome.image, "");
+    assert.deepEqual(
+      outcome.grid,
+      local.grid,
+      "a worse model result must not replace the local grid",
+    );
+    assert.notDeepEqual(outcome.grid, modelGrid);
+  } finally {
+    globalThis.Image = originalImage;
+    globalThis.document = originalDocument;
+  }
+});
+
+test("AI repair falls back to local repair even when the model beats the raw draft", async () => {
+  const { outputFiles: repairFiles } = buildSync({
+    stdin: {
+      contents:
+        "export * from './scan-repair-ai';export * from '../algorithm/color';export * from '../algorithm/draft-repair'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const {
+    gridFromRepairedImages,
+    localRepair,
+    paletteOklab,
+    paletteRgb,
+  } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(repairFiles[0].contents).toString("base64")
+  );
+
+  const w = 16,
+    h = 16,
+    side = 12;
+  const dist = (a, b) =>
+    Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  const base = [];
+  for (
+    let i = 0;
+    i < paletteOklab.length && base.length < 16;
+    i++
+  ) {
+    if (base.every((j) => dist(paletteOklab[i], paletteOklab[j]) >= 0.075))
+      base.push(i);
+  }
+  assert.equal(base.length, 16, "expected 16 well-separated palette colours");
+  const used = new Set(base);
+  const dupes = [];
+  for (let i = 0; i < paletteOklab.length && dupes.length < 5; i++) {
+    if (used.has(i)) continue;
+    if (base.some((b) => dist(paletteOklab[i], paletteOklab[b]) < 0.05)) {
+      dupes.push(i);
+      used.add(i);
+    }
+  }
+  assert.equal(dupes.length, 5, "expected 5 near-duplicate palette colours");
+  const far = [...base];
+  for (
+    let i = 0;
+    i < paletteOklab.length && far.length < 18;
+    i++
+  ) {
+    if (far.includes(i)) continue;
+    if (far.every((j) => dist(paletteOklab[i], paletteOklab[j]) >= 0.075))
+      far.push(i);
+  }
+  assert.equal(far.length, 18, "expected 18 well-separated palette colours");
+
+  // 21 colours (16 base + 5 near duplicates), contiguous so local repair only
+  // folds the near duplicates: raw draft < local repair.
+  const inputGrid = new Array(w * h).fill(-1);
+  for (let k = 0; k < 128; k++) inputGrid[k] = base[k % 16];
+  for (let k = 0; k < 5; k++) inputGrid[128 + k] = dupes[k];
+
+  // 18 distinct colours, contiguous and dense: better than the raw draft but
+  // worse than the 16-colour local repair.
+  const modelGrid = new Array(w * h).fill(-1);
+  for (let k = 0; k < 160; k++) modelGrid[k] = far[k % 18];
+
+  const before = craftScore(inputGrid, w, h);
+  const local = localRepair({ warped: "", cols: w, rows: h, grid: inputGrid });
+  const modelScore = craftScore(modelGrid, w, h).total;
+  assert.ok(
+    modelScore > before.total,
+    `model score ${modelScore} must beat raw draft ${before.total}`,
+  );
+  assert.ok(
+    modelScore < local.scoreAfter,
+    `model score ${modelScore} must stay below local repair ${local.scoreAfter}`,
+  );
+
+  const url = "mock://middling-model-result";
+  const imageMap = new Map([[url, modelGrid]]);
+  const originalImage = globalThis.Image;
+  const originalDocument = globalThis.document;
+  globalThis.Image = class {
+    set src(v) {
+      this._src = v;
+      this._grid = imageMap.get(v);
+      queueMicrotask(() => this.onload?.());
+    }
+    get src() {
+      return this._src;
+    }
+  };
+  globalThis.document = {
+    createElement(tag) {
+      if (tag !== "canvas") return {};
+      const canvas = { width: 0, height: 0 };
+      let drawn = null;
+      canvas.getContext = () => ({
+        imageSmoothingEnabled: false,
+        drawImage(img, x, y, cw, ch) {
+          drawn = { img, cw, ch };
+        },
+        getImageData() {
+          const cols = drawn.cw / side;
+          const rows = drawn.ch / side;
+          const data = new Uint8ClampedArray(drawn.cw * drawn.ch * 4).fill(255);
+          for (let gy = 0; gy < rows; gy++) {
+            for (let gx = 0; gx < cols; gx++) {
+              const id = drawn.img._grid[gy * cols + gx];
+              if (id < 0) continue;
+              const [r, g, b] = paletteRgb[id];
+              for (let dy = -3; dy <= 3; dy++) {
+                for (let dx = -3; dx <= 3; dx++) {
+                  const px = gx * side + side / 2 + dx;
+                  const py = gy * side + side / 2 + dy;
+                  const o = (py * drawn.cw + px) * 4;
+                  data[o] = r;
+                  data[o + 1] = g;
+                  data[o + 2] = b;
+                  data[o + 3] = 255;
+                }
+              }
+            }
+          }
+          return { data };
+        },
+      });
+      return canvas;
+    },
+  };
+
+  try {
+    const outcome = await gridFromRepairedImages([url], {
+      warped: "",
+      cols: w,
+      rows: h,
+      grid: inputGrid,
+    });
+    assert.equal(outcome.fellBack, true);
+    assert.equal(outcome.image, "");
+    assert.deepEqual(
+      outcome.grid,
+      local.grid,
+      "the model must not replace a higher-scoring local repair",
+    );
+    assert.notDeepEqual(outcome.grid, modelGrid);
+  } finally {
+    globalThis.Image = originalImage;
+    globalThis.document = originalDocument;
+  }
+});
