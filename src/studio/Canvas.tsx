@@ -44,6 +44,13 @@ import {
 } from "./model";
 import { pickFile, Range, Chip, Preview, Popup, type Desk } from "./common";
 import { box, draw, move } from "./draw";
+import {
+  RefQuadWarp,
+  forgetRefWarp,
+  hasRefWarpBackup,
+  recallRefWarp,
+} from "./RefQuadWarp";
+import "./workbench-ux.css";
 const tools = [
   ["画笔", Pencil],
   ["橡皮", Eraser],
@@ -67,6 +74,70 @@ type Pt = { x: number; y: number };
 const dist = (a: Pt, b: Pt) => Math.hypot(a.x - b.x, a.y - b.y);
 const center = (a: Pt, b: Pt) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 const fit = { x: 0, y: 0, z: 1 };
+
+export function rulerStep(cellPx: number) {
+  if (!(cellPx > 0) || !Number.isFinite(cellPx)) return 10;
+  if (cellPx >= 22) return 1;
+  if (cellPx >= 5.6) return 5;
+  let step = 10;
+  while (step * cellPx < 28) step += 10;
+  return step;
+}
+
+export function rulerLabels(count: number, cellPx: number) {
+  if (count <= 0) return [];
+  const step = rulerStep(cellPx);
+  if (step === 1) return Array.from({ length: count }, (_, i) => i);
+  const out: number[] = [];
+  for (let i = 0; i < count; i += step) out.push(i);
+  const last = count - 1,
+    prev = out[out.length - 1];
+  if (last > prev && (last - prev) * cellPx >= 22) out.push(last);
+  return out;
+}
+
+function drawRulerAxis(
+  ctx: CanvasRenderingContext2D,
+  axis: "x" | "y",
+  cw: number,
+  ch: number,
+  origin: number,
+  length: number,
+  count: number,
+  active: number,
+) {
+  const cellPx = length / count;
+  if (!(cellPx > 0)) return;
+  const span = axis === "x" ? cw : ch,
+    thickness = axis === "x" ? ch : cw;
+  if (active >= 0 && active < count) {
+    const a0 = origin + active * cellPx;
+    ctx.fillStyle = "rgba(34,92,204,0.16)";
+    if (axis === "x") ctx.fillRect(a0, 0, cellPx, thickness);
+    else ctx.fillRect(0, a0, thickness, cellPx);
+  }
+  for (let i = 0; i <= count; i++) {
+    const p = origin + i * cellPx;
+    if (p < -2 || p > span + 2) continue;
+    const major = i % 5 === 0,
+      tick = Math.min(thickness, major ? 8 : 4);
+    ctx.fillStyle = major ? "#52627a" : "#9aa8b6";
+    if (axis === "x") ctx.fillRect(p - 0.5, thickness - tick, 1, tick);
+    else ctx.fillRect(thickness - tick, p - 0.5, tick, 1);
+  }
+  const labels = rulerLabels(count, cellPx);
+  ctx.font = (thickness < 20 ? 9 : 10) + "px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#42516b";
+  for (const i of labels) {
+    const mid = origin + (i + 0.5) * cellPx;
+    if (mid < 4 || mid > span - 4) continue;
+    const text = String(i + 1);
+    if (axis === "x") ctx.fillText(text, mid, thickness / 2 - 2);
+    else ctx.fillText(text, thickness / 2, mid);
+  }
+}
 type Session = {
   a: number;
   last: number;
@@ -106,7 +177,10 @@ export function Canvas({
     [marks, M] = useState(false),
     [tuneCat, setTuneCat] = useState<Category>("动漫"),
     [cleanStrength, setCleanStrength] = useState(55),
-    [offset, setOffset] = useState({ dx: "1", dy: "0" });
+    [offset, setOffset] = useState({ dx: "1", dy: "0" }),
+    [rulers, setRulers] = useState(true),
+    [hoverCell, setHoverCell] = useState<Pt | null>(null),
+    [warpOpen, setWarpOpen] = useState(false);
   const [draft, D] = useState<number[]>(),
     [selection, S] = useState<ReturnType<typeof box>>(),
     [pending, F] = useState<ReturnType<typeof move>>();
@@ -122,6 +196,10 @@ export function Canvas({
     [],
   );
   const board = useRef<HTMLDivElement>(null),
+    viewport = useRef<HTMLDivElement>(null),
+    rulerTop = useRef<HTMLCanvasElement>(null),
+    rulerLeft = useRef<HTMLCanvasElement>(null),
+    drawRulersRef = useRef<() => void>(() => {}),
     points = useRef(new Map<number, Pt>()),
     gesture = useRef<Session>(undefined);
   const g = original ? p.original : draft || p.grid;
@@ -167,6 +245,98 @@ export function Canvas({
     );
     return y * w + x;
   }
+  function pointerCell(e: React.PointerEvent): Pt | null {
+    const bd = board.current;
+    if (!bd) return null;
+    const r = bd.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    const fx = ((e.clientX - r.left) / r.width) * w,
+      fy = ((e.clientY - r.top) / r.height) * h;
+    if (fx < 0 || fy < 0 || fx >= w || fy >= h) return null;
+    return { x: Math.floor(fx), y: Math.floor(fy) };
+  }
+  function updateHover(next: Pt | null) {
+    setHoverCell((prev) =>
+      prev?.x === next?.x && prev?.y === next?.y ? prev : next,
+    );
+  }
+  function drawRulers() {
+    if (!rulers) return;
+    const vp = viewport.current,
+      bd = board.current;
+    if (!vp || !bd) return;
+    const br = bd.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const top = rulerTop.current;
+    if (top) {
+      const tr = top.getBoundingClientRect();
+      const cw = Math.max(1, Math.round(tr.width)),
+        ch = Math.max(1, Math.round(tr.height));
+      if (top.width !== Math.round(cw * dpr) || top.height !== Math.round(ch * dpr)) {
+        top.width = Math.round(cw * dpr);
+        top.height = Math.round(ch * dpr);
+      }
+      const ctx = top.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cw, ch);
+        drawRulerAxis(
+          ctx,
+          "x",
+          cw,
+          ch,
+          br.left - tr.left,
+          br.width,
+          w,
+          hoverCell ? hoverCell.x : -1,
+        );
+      }
+    }
+    const left = rulerLeft.current;
+    if (left) {
+      const lr = left.getBoundingClientRect();
+      const cw = Math.max(1, Math.round(lr.width)),
+        ch = Math.max(1, Math.round(lr.height));
+      if (left.width !== Math.round(cw * dpr) || left.height !== Math.round(ch * dpr)) {
+        left.width = Math.round(cw * dpr);
+        left.height = Math.round(ch * dpr);
+      }
+      const ctx = left.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cw, ch);
+        drawRulerAxis(
+          ctx,
+          "y",
+          cw,
+          ch,
+          br.top - lr.top,
+          br.height,
+          h,
+          hoverCell ? hoverCell.y : -1,
+        );
+      }
+    }
+  }
+  drawRulersRef.current = drawRulers;
+  useEffect(() => {
+    drawRulers();
+  });
+  useEffect(() => {
+    if (!rulers) return;
+    const redraw = () => drawRulersRef.current();
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(redraw);
+      if (viewport.current) ro.observe(viewport.current);
+      if (board.current) ro.observe(board.current);
+    }
+    window.addEventListener("resize", redraw);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", redraw);
+    };
+  }, [rulers]);
   function start(e: React.PointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -175,6 +345,8 @@ export function Canvas({
     ps.set(e.pointerId, pt);
     const a = cell(e),
       [one, two] = [...ps.values()];
+    const hover = pointerCell(e);
+    if (hover) updateHover(hover);
     gesture.current = { a, last: a, start: pt, view, value: p.grid };
     if (ps.size > 1) {
       const s = gesture.current;
@@ -197,7 +369,13 @@ export function Canvas({
   function drag(e: React.PointerEvent) {
     const s = gesture.current,
       ps = points.current;
-    if (!s || !ps.has(e.pointerId)) return;
+    if (!s) {
+      if (e.pointerType === "mouse") updateHover(pointerCell(e));
+      return;
+    }
+    if (!ps.has(e.pointerId)) return;
+    const hover = pointerCell(e);
+    if (hover) updateHover(hover);
     const pt = { x: e.clientX, y: e.clientY };
     ps.set(e.pointerId, pt);
     const [one, two] = [...ps.values()];
@@ -345,6 +523,12 @@ export function Canvas({
       ))}
     </div>
   );
+  const refWarpBackup = hasRefWarpBackup(p.id, p.ref);
+  const warpSource = refWarpBackup
+    ? p.ref!
+    : p.origin === "垫图描绘" && p.source
+      ? p.source
+      : p.ref;
   const refPanel = (
     <>
       <button
@@ -361,9 +545,11 @@ export function Canvas({
               v.ref !== p.ref
             )
               return;
+            forgetRefWarp(v.id);
             update({
               ...v,
               ref: url,
+              source: v.origin === "垫图描绘" ? undefined : v.source,
               keep: false,
               layer: v.ref
                 ? layer()
@@ -374,6 +560,33 @@ export function Canvas({
       >
         {p.ref ? "更换垫图" : "关联垫图"}
       </button>
+      {p.ref && (
+        <button
+          type="button"
+          className="line5"
+          onClick={() => setWarpOpen(true)}
+        >
+          四角透视拉正
+        </button>
+      )}
+      {refWarpBackup && (
+        <button
+          type="button"
+          className="line5"
+          onClick={() => {
+            const entry = recallRefWarp(p.id);
+            if (!entry) return;
+            const v = live.current ?? p;
+            update({
+              ...v,
+              ref: entry.rawUrl,
+              layer: { ...layer(), visible: true, locked: true },
+            });
+          }}
+        >
+          还原未拉正原图
+        </button>
+      )}
       {!p.ref && (
         <Range
           label="豆稿不透明度"
@@ -530,14 +743,34 @@ export function Canvas({
         <div className="workspace5">
           {compare && p.ref && <img className="compare5" src={p.ref} />}
           <div
-            className="viewport5"
+            ref={viewport}
+            className={"viewport5" + (rulers ? " uxRulersOn5" : "")}
             onPointerDown={start}
             onPointerMove={drag}
             onPointerUp={(e) => end(e)}
             onPointerCancel={(e) => end(e, true)}
             onLostPointerCapture={(e) => end(e, true)}
+            onPointerLeave={(e) => {
+              if (e.pointerType === "mouse" && !points.current.size)
+                updateHover(null);
+            }}
             onWheel={(e) => step(view.z * (e.deltaY < 0 ? 1.12 : 0.9))}
           >
+            {rulers && (
+              <>
+                <span className="uxRulerCorner5" aria-hidden="true" />
+                <canvas
+                  ref={rulerTop}
+                  className="uxRuler5 uxRulerTop5"
+                  aria-label="列坐标标尺"
+                />
+                <canvas
+                  ref={rulerLeft}
+                  className="uxRuler5 uxRulerLeft5"
+                  aria-label="行坐标标尺"
+                />
+              </>
+            )}
             <div
               ref={board}
               className="paint5 check5"
@@ -608,6 +841,7 @@ export function Canvas({
                   const ctx = c.getContext("2d")!;
                   if (lines) {
                     ctx.strokeStyle = "#43545233";
+                    ctx.lineWidth = 1;
                     ctx.beginPath();
                     for (let x = 0; x <= w; x++) {
                       ctx.moveTo(x * s, 0);
@@ -618,6 +852,19 @@ export function Canvas({
                       ctx.lineTo(c.width, y * s);
                     }
                     ctx.stroke();
+                    ctx.strokeStyle = "#43545266";
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    for (let x = 0; x <= w; x += 5) {
+                      ctx.moveTo(x * s, 0);
+                      ctx.lineTo(x * s, c.height);
+                    }
+                    for (let y = 0; y <= h; y += 5) {
+                      ctx.moveTo(0, y * s);
+                      ctx.lineTo(c.width, y * s);
+                    }
+                    ctx.stroke();
+                    ctx.lineWidth = 1;
                   }
                   if (selection) {
                     const { x, y, r, d } = selection;
@@ -745,6 +992,11 @@ export function Canvas({
         )}
         <div className="strip5">
           <b>{original ? "原稿只读" : base ? "定位底图" : tool}</b>
+          {hoverCell && (
+            <span className="uxCoord5">
+              行 {hoverCell.y + 1} · 列 {hoverCell.x + 1}
+            </span>
+          )}
           <button onClick={() => P("色板")}>
             <Chip id={color} />
           </button>
@@ -949,6 +1201,14 @@ export function Canvas({
                   />{" "}
                   显示色号
                 </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={rulers}
+                    onChange={() => setRulers(!rulers)}
+                  />{" "}
+                  显示坐标标尺
+                </label>
                 <p>
                   约 {((w * pitch(p)) / 10).toFixed(1)} ×{" "}
                   {((h * pitch(p)) / 10).toFixed(1)} cm
@@ -990,6 +1250,34 @@ export function Canvas({
             )}
           </div>
         </div>
+      )}
+      {warpOpen && p.ref && warpSource && (
+        <RefQuadWarp
+          src={warpSource}
+          w={w}
+          h={h}
+          memoryKey={p.id}
+          close={() => setWarpOpen(false)}
+          onApply={(url) => {
+            const v = live.current ?? p;
+            update({
+              ...v,
+              ref: url,
+              keep: v.keep,
+              layer: {
+                ...v.layer,
+                x: 0,
+                y: 0,
+                scale: 1,
+                angle: 0,
+                alpha: v.layer.alpha || 65,
+                visible: true,
+                locked: true,
+              },
+            });
+            setWarpOpen(false);
+          }}
+        />
       )}
     </div>
   );

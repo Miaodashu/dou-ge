@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useId, useState } from "react";
 import {
   Check,
   Lock,
@@ -35,6 +35,7 @@ import {
   type Work,
   type DB,
 } from "./model";
+import "./workbench-ux.css";
 
 export function Store({ db, write, notify }: Shared) {
   const [spec, S] = useState(specs[0]),
@@ -691,6 +692,39 @@ export function Follow({ p, update }: Desk) {
     </div>
   );
 }
+export function exportBoardPlan(
+  w: number,
+  h: number,
+  bw: number,
+  bh: number,
+  parts: number[][],
+  canvasW: number,
+  canvasH: number,
+) {
+  const vertical: number[] = [];
+  for (let x = bw; x < w; x += bw) vertical.push(x);
+  const horizontal: number[] = [];
+  for (let y = bh; y < h; y += bh) horizontal.push(y);
+  const total = parts.length;
+  const badges = parts.map((part, index) => {
+    const startX = part[0] % w,
+      startY = Math.floor(part[0] / w),
+      cols = Math.min(bw, w - startX),
+      rows = Math.max(1, Math.round(part.length / cols));
+    const pixelW = (cols / w) * canvasW,
+      pixelH = (rows / h) * canvasH;
+    return {
+      index,
+      label: "P" + (index + 1),
+      x: (startX / w) * canvasW,
+      y: (startY / h) * canvasH,
+      cols,
+      rows,
+      showBadge: total <= 16 && pixelW >= 28 && pixelH >= 28,
+    };
+  });
+  return { vertical, horizontal, badges };
+}
 export function Output({
   p,
   db,
@@ -705,7 +739,9 @@ export function Output({
   const [mirror, M] = useState(false),
     [original, O] = useState(false),
     [index, I] = useState(0),
-    [seamOn, S] = useState(true);
+    [seamOn, S] = useState(true),
+    [view, V] = useState<"overview" | "single">("overview");
+  const hintBase = useId();
   const { w, h } = p.cfg,
     parts = boards(w, h, p.bw, p.bh),
     safeIndex = Math.max(0, Math.min(parts.length - 1, index)),
@@ -714,6 +750,9 @@ export function Output({
   const multi = parts.length > 1;
   const boardCols = Math.ceil(w / p.bw),
     boardRows = Math.ceil(h / p.bh);
+  const currentPart = parts[safeIndex],
+    currentCols = Math.min(p.bw, w - (currentPart[0] % w)),
+    currentRows = Math.max(1, Math.round(currentPart.length / currentCols));
   function setBoard(bw: number, bh: number) {
     if (!update) return;
     if (bw === p.bw && bh === p.bh) return;
@@ -816,135 +855,387 @@ export function Output({
     win.focus();
     win.print();
   }
+  function drawOverview(c: HTMLCanvasElement) {
+    paint(c, g, w, h, true);
+    if (!multi) return;
+    const plan = exportBoardPlan(
+      w,
+      h,
+      p.bw,
+      p.bh,
+      parts,
+      c.width,
+      c.height,
+    );
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.save();
+    ctx.strokeStyle = "#d6402f";
+    ctx.lineWidth = Math.max(2, c.width / 320);
+    const dash = Math.max(5, c.width / 140);
+    ctx.setLineDash([dash, Math.max(3, dash * 0.65)]);
+    ctx.beginPath();
+    for (const x of plan.vertical) {
+      const px = (x / w) * c.width;
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, c.height);
+    }
+    for (const y of plan.horizontal) {
+      const py = (y / h) * c.height;
+      ctx.moveTo(0, py);
+      ctx.lineTo(c.width, py);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const cur = plan.badges[safeIndex];
+    if (cur) {
+      const bwpx = (cur.cols / w) * c.width,
+        bhpx = (cur.rows / h) * c.height,
+        lw = Math.max(3, c.width / 160);
+      ctx.strokeStyle = "#225ccc";
+      ctx.lineWidth = lw;
+      ctx.strokeRect(
+        cur.x + lw / 2,
+        cur.y + lw / 2,
+        Math.max(1, bwpx - lw),
+        Math.max(1, bhpx - lw),
+      );
+    }
+    const fs = Math.max(11, Math.round(c.width / 34));
+    ctx.font = "bold " + fs + "px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const b of plan.badges) {
+      if (!b.showBadge) continue;
+      const padX = fs * 0.5,
+        padY = fs * 0.32,
+        tw = ctx.measureText(b.label).width,
+        bw2 = tw + padX * 2,
+        bh2 = fs + padY * 2;
+      const bx = b.x + fs * 0.35,
+        by = b.y + fs * 0.35;
+      ctx.fillStyle = "rgba(18,27,25,0.82)";
+      ctx.fillRect(bx, by, bw2, bh2);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(b.label, bx + bw2 / 2, by + bh2 / 2 + 0.5);
+    }
+    ctx.restore();
+  }
+  function pickOverview(e: React.MouseEvent<HTMLCanvasElement>) {
+    const r = e.currentTarget.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const cx = Math.min(
+      w - 1,
+      Math.max(0, Math.floor(((e.clientX - r.left) / r.width) * w)),
+    );
+    const cy = Math.min(
+      h - 1,
+      Math.max(0, Math.floor(((e.clientY - r.top) / r.height) * h)),
+    );
+    const k = Math.floor(cy / p.bh) * boardCols + Math.floor(cx / p.bw);
+    if (k >= 0 && k < parts.length) I(k);
+  }
   return (
-    <Popup title="导出作品" close={close}>
-      <div className="flow5">
-        <button aria-pressed={!original} onClick={() => O(false)}>
-          当前稿
-        </button>
-        <button aria-pressed={original} onClick={() => O(true)}>
-          原稿
-        </button>
-        <label>
-          <input type="checkbox" checked={mirror} onChange={() => M(!mirror)} />{" "}
-          左右镜像
-        </label>
-      </div>
-      <Preview
-        g={parts[safeIndex].map((i) => g[i])}
-        w={Math.min(p.bw, w - (parts[safeIndex][0] % w))}
-        grid
-      />
-      <p>
-        {title}　{parts.length} 页 · 从左到右、从上到下，按页缩放，非实物比例。
-      </p>
-      {update && (
-        <div className="flow5">
-          <button
-            type="button"
-            aria-pressed={p.bw === 29 && p.bh === 29}
-            onClick={() => setBoard(29, 29)}
+    <Popup title="导出作品" close={close} wide>
+      <div className="uxOutput5">
+        <div className="uxOutputPreview5">
+          <div className="flow5">
+            <button aria-pressed={!original} onClick={() => O(false)}>
+              当前稿
+            </button>
+            <button aria-pressed={original} onClick={() => O(true)}>
+              原稿
+            </button>
+            <label>
+              <input
+                type="checkbox"
+                checked={mirror}
+                onChange={() => M(!mirror)}
+              />{" "}
+              左右镜像
+            </label>
+          </div>
+          <div
+            className="uxPreviewSwitch5"
+            role="group"
+            aria-label="导出预览模式"
           >
-            29×29
-          </button>
-          <button
-            type="button"
-            aria-pressed={p.bw === 52 && p.bh === 52}
-            onClick={() => setBoard(52, 52)}
-          >
-            52×52
-          </button>
-          <button
-            type="button"
-            aria-pressed={parts.length === 1}
-            onClick={() => setBoard(w, h)}
-          >
-            整图单页
-          </button>
-          <NumberBox
-            label="单板宽"
-            value={p.bw}
-            min={1}
-            max={w}
-            on={(bw) => setBoard(bw, p.bh)}
-          />
-          <NumberBox
-            label="单板高"
-            value={p.bh}
-            min={1}
-            max={h}
-            on={(bh) => setBoard(p.bw, bh)}
-          />
+            <button
+              type="button"
+              aria-pressed={view === "overview"}
+              onClick={() => V("overview")}
+            >
+              全图分板总览
+            </button>
+            <button
+              type="button"
+              aria-pressed={view === "single"}
+              onClick={() => V("single")}
+            >
+              单板分页预览
+            </button>
+          </div>
+          {view === "overview" ? (
+            <div className="uxOverviewWrap5">
+              <canvas
+                className="uxOverview5"
+                aria-label="全图分板总览预览"
+                ref={(c) => {
+                  if (c) drawOverview(c);
+                }}
+                onClick={pickOverview}
+              />
+            </div>
+          ) : (
+            <div className="uxSingleWrap5">
+              <div className="stack5">
+                <p>
+                  正在预览：第 {safeIndex + 1} / {parts.length} 板 · 起点行{" "}
+                  {Math.floor(currentPart[0] / w) + 1} 列{" "}
+                  {(currentPart[0] % w) + 1}（{currentCols} × {currentRows} 格）
+                </p>
+                {parts.length > 1 && parts.length <= 16 && (
+                  <div className="uxBoardPills5">
+                    {parts.map((_, k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        aria-label={"P" + (k + 1)}
+                        aria-pressed={safeIndex === k}
+                        onClick={() => I(k)}
+                      >
+                        P{k + 1}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="flow5">
+                  <button
+                    type="button"
+                    disabled={safeIndex <= 0}
+                    onClick={() => I(safeIndex - 1)}
+                  >
+                    上一板
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeIndex >= parts.length - 1}
+                    onClick={() => I(safeIndex + 1)}
+                  >
+                    下一板
+                  </button>
+                  <select
+                    aria-label="预览板"
+                    value={safeIndex}
+                    onChange={(e) => I(+e.target.value)}
+                  >
+                    {parts.map((_, k) => (
+                      <option value={k} key={k}>
+                        第 {k + 1} 板
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <canvas
+                  className="uxSingle5"
+                  aria-label="单板分页预览"
+                  ref={(c) => {
+                    if (!c) return;
+                    const data = currentPart.map((i) => g[i]);
+                    paint(
+                      c,
+                      data,
+                      currentCols,
+                      data.length / currentCols,
+                      true,
+                      true,
+                      {
+                        offsetX: currentPart[0] % w,
+                        offsetY: Math.floor(currentPart[0] / w),
+                        seam: seamFor(currentPart),
+                        boardMap: multi
+                          ? {
+                              rows: boardRows,
+                              cols: boardCols,
+                              current: safeIndex,
+                            }
+                          : undefined,
+                      },
+                    );
+                  }}
+                />
+              </div>
+            </div>
+          )}
+          <p>
+            {title}　共 {parts.length} 页 · {boardCols} 列 × {boardRows}{" "}
+            行分板（从左到右、从上到下，按页缩放，非实物比例）。
+          </p>
+          {update && (
+            <div className="flow5">
+              <button
+                type="button"
+                aria-pressed={p.bw === 29 && p.bh === 29}
+                onClick={() => setBoard(29, 29)}
+              >
+                29×29
+              </button>
+              <button
+                type="button"
+                aria-pressed={p.bw === 52 && p.bh === 52}
+                onClick={() => setBoard(52, 52)}
+              >
+                52×52
+              </button>
+              <button
+                type="button"
+                aria-pressed={parts.length === 1}
+                onClick={() => setBoard(w, h)}
+              >
+                整图单页
+              </button>
+              <NumberBox
+                label="单板宽"
+                value={p.bw}
+                min={1}
+                max={w}
+                on={(bw) => setBoard(bw, p.bh)}
+              />
+              <NumberBox
+                label="单板高"
+                value={p.bh}
+                min={1}
+                max={h}
+                on={(bh) => setBoard(p.bw, bh)}
+              />
+            </div>
+          )}
+          {multi && (
+            <label>
+              <input
+                type="checkbox"
+                checked={seamOn}
+                onChange={() => S(!seamOn)}
+              />{" "}
+              显示邻板拼接校准边
+            </label>
+          )}
         </div>
-      )}
-      {multi && (
-        <label>
-          <input
-            type="checkbox"
-            checked={seamOn}
-            onChange={() => S(!seamOn)}
-          />{" "}
-          显示邻板拼接校准边
-        </label>
-      )}
-      <select
-        aria-label="预览板"
-        value={safeIndex}
-        onChange={(e) => I(+e.target.value)}
-      >
-        {parts.map((_, k) => (
-          <option value={k} key={k}>
-            第 {k + 1} 板
-          </option>
-        ))}
-      </select>
-      <div className="flow5">
-        <button
-          disabled={!has}
-          className="solid5"
-          onClick={() => download(title + ".png", render().toDataURL())}
-        >
-          <Download />
-          色号图纸 PNG
-        </button>
-        <button
-          disabled={!has}
-          onClick={() =>
-            download(title + "-成品.png", render(-1, false).toDataURL())
-          }
-        >
-          成品 PNG
-        </button>
-        <button
-          disabled={!has}
-          onClick={() =>
-            download(
-              title + "-板" + (safeIndex + 1) + ".png",
-              render(safeIndex).toDataURL(),
-            )
-          }
-        >
-          单板 PNG
-        </button>
-        <button disabled={!has} onClick={printSheets}>
-          打印 / 存为 PDF
-        </button>
-        <button
-          disabled={!has}
-          onClick={() =>
-            list(
-              { ...p, grid: g, name: title, ready: original ? [] : p.ready },
-              db,
-            )
-          }
-        >
-          材料清单
-        </button>
-        <button onClick={() => exportWork(p)}>完整作品文件</button>
+        <div className="uxOutputSide5">
+          <div className="uxExportSection5">
+            <h3>完整全图导出（不切分）</h3>
+            <div className="uxExportGrid5">
+              <button
+                type="button"
+                className="solid5 uxExportBtn5"
+                aria-label="色号图纸 PNG"
+                aria-describedby={hintBase + "-chart"}
+                disabled={!has}
+                onClick={() => download(title + ".png", render().toDataURL())}
+              >
+                <b>色号图纸 PNG</b>
+                <small id={hintBase + "-chart"}>
+                  保存整幅完整施工图（含网格、色号与色卡统计）
+                </small>
+              </button>
+              <button
+                type="button"
+                className="uxExportBtn5"
+                aria-label="成品 PNG"
+                aria-describedby={hintBase + "-finished"}
+                disabled={!has}
+                onClick={() =>
+                  download(title + "-成品.png", render(-1, false).toDataURL())
+                }
+              >
+                <b>成品 PNG</b>
+                <small id={hintBase + "-finished"}>
+                  保存完整无网格纯色成品图（适合分享与相册存档）
+                </small>
+              </button>
+            </div>
+          </div>
+          <div className="uxExportSection5">
+            <h3
+              aria-label={"分板施工图纸（共 " + parts.length + " 页）"}
+              data-ux-pages={parts.length}
+            >
+              分板施工图纸
+            </h3>
+            <div className="uxExportGrid5">
+              <button
+                type="button"
+                className="uxExportBtn5"
+                aria-label="打印 / 存为 PDF"
+                aria-describedby={hintBase + "-print"}
+                disabled={!has}
+                onClick={printSheets}
+              >
+                <b>打印 / 存为 PDF</b>
+                <small id={hintBase + "-print"}>
+                  A4 分页打印全部 {parts.length} 张施工图纸（含标尺与拼接边）
+                </small>
+              </button>
+              <button
+                type="button"
+                className="uxExportBtn5"
+                aria-label="单板 PNG"
+                aria-describedby={hintBase + "-single"}
+                disabled={!has}
+                onClick={() =>
+                  download(
+                    title + "-板" + (safeIndex + 1) + ".png",
+                    render(safeIndex).toDataURL(),
+                  )
+                }
+              >
+                <b>单板 PNG</b>
+                <small id={hintBase + "-single"}>
+                  仅下载当前选定的第 {safeIndex + 1}/{parts.length} 板施工图 PNG
+                </small>
+              </button>
+            </div>
+          </div>
+          <div className="uxExportSection5">
+            <h3>材料与工程备份</h3>
+            <div className="uxExportGrid5">
+              <button
+                type="button"
+                className="uxExportBtn5"
+                aria-label="材料清单"
+                aria-describedby={hintBase + "-list"}
+                disabled={!has}
+                onClick={() =>
+                  list(
+                    { ...p, grid: g, name: title, ready: original ? [] : p.ready },
+                    db,
+                  )
+                }
+              >
+                <b>材料清单</b>
+                <small id={hintBase + "-list"}>
+                  导出各色号需求颗数与豆仓缺口统计表（.csv）
+                </small>
+              </button>
+              <button
+                type="button"
+                className="uxExportBtn5"
+                aria-label="完整作品文件"
+                aria-describedby={hintBase + "-file"}
+                onClick={() => exportWork(p)}
+              >
+                <b>完整作品文件</b>
+                <small id={hintBase + "-file"}>
+                  备份可二次编辑的 .douge.json 工程（含进度，不含参考图）
+                </small>
+              </button>
+            </div>
+          </div>
+          <p className="uxExportNote5">
+            作品文件保留当前稿、原稿和进度，不含参考图。镜像仅作用于输出图片与打印。
+          </p>
+        </div>
       </div>
-      <small>
-        作品文件保留当前稿、原稿和进度，不含参考图。镜像仅作用于输出图片与打印。
-      </small>
     </Popup>
   );
 }

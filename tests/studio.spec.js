@@ -655,6 +655,9 @@ test("pendant size comparison previews measured options without silently changin
   await expect(p.getByRole("spinbutton",{name:"宽",exact:true})).toHaveValue("24");
   await region.getByRole("button",{name:"使用 16 × 16",exact:true}).click();
   await expect(p.getByRole("spinbutton",{name:"宽",exact:true})).toHaveValue("16");
+  await expect(btn(p,"进入创作台")).toBeDisabled();
+  await click(p,"重新生成图纸");
+  await expect(btn(p,"进入创作台")).toBeEnabled();
   await click(p,"进入创作台");
   await saved(p);
   expect((await db(p)).works[0].grid).toHaveLength(256);
@@ -1131,4 +1134,487 @@ test("export dialog switches board sizes inline and the lab has no dead link", a
   await expect(p.getByRole("heading", { name: "数据实验室" })).toBeVisible();
   await expect(p.locator('a[href="/?lab=1"]')).toHaveCount(0);
   await expect(p.getByText("算法对照与批量测试")).toHaveCount(0);
+});
+
+test("workbench ux: config hints, manual regeneration and live frame preview", async ({
+  page: p,
+}) => {
+  const canvas = createCanvas(128, 128);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, 128, 128);
+  ctx.fillStyle = "#c0392b";
+  ctx.fillRect(86, 78, 24, 24);
+  await p.goto("/");
+  await click(p, "图片转图");
+  const dialog = p.getByRole("dialog", { name: "图片转图" });
+  await p.evaluate(() => {
+    window.__workerPosts = 0;
+    const orig = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (...args) {
+      window.__workerPosts++;
+      return orig.apply(this, args);
+    };
+  });
+  await choose(p, "选择本机图片", {
+    name: "hint-sample.png",
+    mimeType: "image/png",
+    buffer: canvas.toBuffer("image/png"),
+  });
+  const enter = btn(dialog, "进入创作台");
+  await expect(enter).toBeEnabled({ timeout: 20000 });
+  await expect(
+    dialog.getByText(
+      "限制整幅图纸最多用到的豆色种类；色越少越好备豆，人像建议 16–32 色、简笔卡通 8–16 色。",
+    ),
+  ).toBeVisible();
+  await expect(dialog.getByLabel("去白底", { exact: true })).toBeVisible();
+  await dialog.locator("summary", { hasText: "像素对齐与细节精控" }).click();
+  await expect(dialog.getByText(/实拍白纸发灰/)).toBeVisible();
+  await expect(dialog.getByText(/自动把全图仅出现几颗/)).toBeVisible();
+  await dialog.locator("summary", { hasText: "取景与线条" }).click();
+  await expect(dialog.getByText(/防止缩成小格数后/)).toBeVisible();
+
+  const postsInitial = await p.evaluate(() => window.__workerPosts);
+  await dialog.getByRole("button", { name: "48²", exact: true }).click();
+  await expect(enter).toBeDisabled();
+  const regenerate = btn(dialog, "重新生成图纸");
+  await expect(regenerate).toBeEnabled();
+  await expect(
+    dialog.getByText("参数已改 · 待重新生成", { exact: true }),
+  ).toBeVisible();
+  await expect(dialog.locator(".sample5 canvas").first()).toBeVisible();
+  expect(await p.evaluate(() => window.__workerPosts)).toBe(postsInitial);
+  await click(dialog, "自动裁边满框");
+  await expect
+    .poll(async () =>
+      Number(await dialog.getByLabel("放大", { exact: true }).inputValue()),
+    )
+    .toBeGreaterThan(100);
+  await expect(dialog.getByLabel("实时取景预览")).toBeVisible();
+  expect(await p.evaluate(() => window.__workerPosts)).toBe(postsInitial);
+  await regenerate.click();
+  await expect
+    .poll(async () => p.evaluate(() => window.__workerPosts))
+    .toBeGreaterThan(postsInitial);
+  await expect(enter).toBeEnabled({ timeout: 20000 });
+  await expect(regenerate).toBeDisabled();
+  await enter.click();
+  await saved(p);
+  expect((await db(p)).works[0].grid).toHaveLength(48 * 48);
+
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.goto("/");
+  await click(p, "图片转图");
+  const narrow = p.getByRole("dialog", { name: "图片转图" });
+  await choose(p, "选择本机图片", {
+    name: "narrow-sample.png",
+    mimeType: "image/png",
+    buffer: canvas.toBuffer("image/png"),
+  });
+  await expect(btn(narrow, "进入创作台")).toBeEnabled({ timeout: 20000 });
+  await narrow.locator("summary", { hasText: "像素对齐与细节精控" }).click();
+  await narrow.locator("summary", { hasText: "取景与线条" }).click();
+  await expect(narrow.getByText(/限制整幅图纸最多用到的豆色种类/)).toBeVisible();
+  await click(narrow, "自动裁边满框");
+  await expect(narrow.locator(".uxDirtyBadge5")).toBeVisible();
+  await expect(narrow.locator(".uxFrameToggle5")).toBeVisible();
+  const sampleBox = await narrow.locator(".sample5").boundingBox();
+  const badgeBox = await narrow.locator(".uxDirtyBadge5").boundingBox();
+  const toggleBox = await narrow.locator(".uxFrameToggle5").boundingBox();
+  const closeBox = await btn(narrow, "关闭").boundingBox();
+  const within = (a, b) =>
+    a.x >= b.x - 1 &&
+    a.y >= b.y - 1 &&
+    a.x + a.width <= b.x + b.width + 1 &&
+    a.y + a.height <= b.y + b.height + 1;
+  const disjoint = (a, b) =>
+    a.x + a.width <= b.x ||
+    b.x + b.width <= a.x ||
+    a.y + a.height <= b.y ||
+    b.y + b.height <= a.y;
+  expect(within(badgeBox, sampleBox)).toBe(true);
+  expect(within(toggleBox, sampleBox)).toBe(true);
+  expect(disjoint(badgeBox, closeBox)).toBe(true);
+  expect(disjoint(toggleBox, closeBox)).toBe(true);
+  expect(
+    await narrow.evaluate((el) => el.scrollWidth - el.clientWidth),
+  ).toBeLessThanOrEqual(1);
+  expect(
+    await p.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+  ).toBeLessThanOrEqual(1);
+  await click(narrow, "关闭");
+
+  await p.setViewportSize({ width: 1024, height: 768 });
+  await p.goto("/");
+  await click(p, "小挂件");
+  const pendant = p.getByRole("dialog", { name: "小挂件" });
+  const width = pendant.getByRole("spinbutton", { name: "宽", exact: true });
+  await width.fill("40");
+  await width.press("Enter");
+  await expect(btn(pendant, "重新生成图纸")).toBeDisabled();
+  await expect(btn(pendant, "进入创作台")).toBeDisabled();
+  await expect(
+    pendant.getByText("小挂件宽高需在 16–36 格之间，请调整尺寸后再生成图纸"),
+  ).toBeVisible();
+  await choose(p, "选择本机图片", {
+    name: "pendant-sample.png",
+    mimeType: "image/png",
+    buffer: canvas.toBuffer("image/png"),
+  });
+  await width.fill("24");
+  await width.press("Enter");
+  await expect(btn(pendant, "进入创作台")).toBeEnabled({ timeout: 20000 });
+});
+
+test("workbench ux: toggling pendant mode before regenerating keeps the previous preview and comparison list", async ({
+  page: p,
+}) => {
+  const canvas = createCanvas(192, 192);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ff8260";
+  ctx.fillRect(0, 0, 192, 192);
+  await p.goto("/");
+  await click(p, "图片转图");
+  const dialog = p.getByRole("dialog", { name: "图片转图" });
+  await choose(p, "选择本机图片", {
+    name: "纯色转图.png",
+    mimeType: "image/png",
+    buffer: canvas.toBuffer("image/png"),
+  });
+  await expect(btn(dialog, "进入创作台")).toBeEnabled({ timeout: 20000 });
+  await dialog
+    .getByLabel("小挂件 · 16–36 格", { exact: true })
+    .check();
+  await expect(
+    dialog.getByText("参数已改 · 待重新生成", { exact: true }),
+  ).toBeVisible();
+  await expect(dialog.locator(".sample5 canvas").first()).toBeVisible();
+  await dialog.locator("summary", { hasText: "比较其他方案" }).click();
+  const options = dialog.locator("details .flow5 button");
+  await expect(options).toHaveCount(3);
+  await expect(options.first().locator("canvas")).toBeVisible();
+  await expect(btn(dialog, "进入创作台")).toBeDisabled();
+});
+
+test("workbench ux: canvas rulers track hover, zoom and can be hidden without shifting paint cells", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await click(p, "自由绘制");
+  const dialog = p.getByRole("dialog", { name: "自由绘制" });
+  await dialog.getByRole("button", { name: "96²", exact: true }).click();
+  await click(dialog, "进入创作台");
+  await saved(p);
+  await expect(p.getByLabel("列坐标标尺")).toBeVisible();
+  await expect(p.getByLabel("行坐标标尺")).toBeVisible();
+  await at(p, 0, 0);
+  await saved(p);
+  expect((await db(p)).works[0].grid[0]).toBeGreaterThanOrEqual(0);
+  await expect(p.locator(".uxCoord5")).toContainText("行 1 · 列 1");
+  for (let i = 0; i < 5; i++)
+    await p.getByRole("button", { name: "放大", exact: true }).click();
+  await expect(p.getByLabel("列坐标标尺")).toBeVisible();
+  await click(p, "显示");
+  const rulerToggle = p.getByLabel("显示坐标标尺", { exact: true });
+  await expect(rulerToggle).toBeChecked();
+  await rulerToggle.uncheck();
+  await expect(p.getByLabel("列坐标标尺")).toHaveCount(0);
+  await rulerToggle.check();
+  await expect(p.getByLabel("列坐标标尺")).toBeVisible();
+  await click(p, "原稿");
+  const before = (await db(p)).works[0].grid.slice();
+  await at(p, 0.5, 0.5);
+  await p.waitForTimeout(100);
+  expect((await db(p)).works[0].grid).toEqual(before);
+});
+
+test("workbench ux: perspective warp aligns a skewed reference and keeps raw pixels in memory only", async ({
+  page: p,
+}) => {
+  const canvas = createCanvas(200, 200);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, 200, 200);
+  ctx.fillStyle = "#e04b3a";
+  ctx.beginPath();
+  ctx.moveTo(20, 20);
+  ctx.lineTo(180, 20);
+  ctx.lineTo(150, 180);
+  ctx.lineTo(50, 180);
+  ctx.closePath();
+  ctx.fill();
+  await p.goto("/");
+  await p.evaluate(async () => {
+    const m = await import("/src/studio/model.ts");
+    const cur = await m.readDB();
+    const work = m.createWork(
+      "透视垫图",
+      m.config(16, 24),
+      new Array(16 * 24).fill(-1),
+      "自由绘制",
+    );
+    work.keep = false;
+    await m.commit(cur.rev, {
+      ...cur,
+      rev: cur.rev + 1,
+      works: [work],
+    });
+  });
+  await p.reload();
+  await click(p, "继续上次作品：透视垫图");
+  await saved(p);
+  await click(p, "垫图");
+  await choose(p, "关联垫图", {
+    name: "skew.png",
+    mimeType: "image/png",
+    buffer: canvas.toBuffer("image/png"),
+  });
+  await click(p, "四角透视拉正");
+  const dialog = p.getByRole("dialog", { name: "四角透视拉正" });
+  const warpCanvas = dialog.getByLabel("四角透视拉正画布");
+  await expect(warpCanvas).toBeVisible();
+  const box = await warpCanvas.boundingBox();
+  await p.mouse.move(box.x + box.width * 0.96, box.y + box.height * 0.96);
+  await p.mouse.down();
+  await p.mouse.move(box.x + box.width * 0.86, box.y + box.height * 0.86, {
+    steps: 4,
+  });
+  await expect(dialog.getByLabel("6 倍放大镜")).toBeVisible();
+  await expect(dialog.locator(".uxWarpLoupeTL5")).toHaveCount(1);
+  await p.mouse.up();
+  await expect(dialog.getByLabel("6 倍放大镜")).toHaveCount(0);
+  await click(dialog, "确认拉正");
+  await expect(dialog).toHaveCount(0, { timeout: 20000 });
+  await saved(p);
+  await expect(btn(p, "还原未拉正原图")).toBeVisible();
+  const warpedDims = await p.evaluate(async () => {
+    const img = document.querySelector(".paint5 img");
+    await img.decode().catch(() => {});
+    return { w: img.naturalWidth, h: img.naturalHeight };
+  });
+  expect(warpedDims.w / warpedDims.h).toBeCloseTo(16 / 24, 2);
+  expect((await db(p)).works[0].layer).toMatchObject({
+    x: 0,
+    y: 0,
+    scale: 1,
+    angle: 0,
+    visible: true,
+    locked: true,
+  });
+
+  await click(p, "四角透视拉正");
+  const reopened = p.getByRole("dialog", { name: "四角透视拉正" });
+  const rawCanvas = reopened.getByLabel("四角透视拉正画布");
+  await expect(rawCanvas).toBeVisible();
+  const rawDims = await rawCanvas.evaluate((el) => ({
+    w: el.width,
+    h: el.height,
+  }));
+  expect(rawDims.w).toBe(rawDims.h);
+  await click(reopened, "关闭");
+  await click(p, "还原未拉正原图");
+  await expect(btn(p, "还原未拉正原图")).toHaveCount(0);
+  const restoredDims = await p.evaluate(async () => {
+    const img = document.querySelector(".paint5 img");
+    await img.decode().catch(() => {});
+    return { w: img.naturalWidth, h: img.naturalHeight };
+  });
+  expect(restoredDims.w).toBe(restoredDims.h);
+
+  const stored = await p.evaluate(async () => ({
+    db: await (await import("/src/studio/model.ts")).readDB(),
+    local: Object.entries(localStorage),
+    session: Object.entries(sessionStorage),
+  }));
+  expect(JSON.stringify(stored)).not.toContain("data:image/");
+  await click(p, "导出");
+  const output = p.getByRole("dialog", { name: "导出作品" });
+  const exported = JSON.parse(
+    (await data(p, "完整作品文件")).toString(),
+  );
+  expect(JSON.stringify(exported)).not.toContain("data:image/");
+  await click(output, "关闭");
+
+  await click(p, "四角透视拉正");
+  const invalid = p.getByRole("dialog", { name: "四角透视拉正" });
+  const invalidCanvas = invalid.getByLabel("四角透视拉正画布");
+  await expect(invalidCanvas).toBeVisible();
+  const ib = await invalidCanvas.boundingBox();
+  await p.mouse.move(ib.x + ib.width * 0.04, ib.y + ib.height * 0.04);
+  await p.mouse.down();
+  await p.mouse.move(ib.x + ib.width * 0.9, ib.y + ib.height * 0.9, {
+    steps: 4,
+  });
+  await p.mouse.up();
+  await expect(
+    invalid.getByText(
+      "四个角点顺序有误或发生交叉，请按左上、右上、右下、左下展开为凸四边形",
+    ),
+  ).toBeVisible();
+  await expect(btn(invalid, "确认拉正")).toBeDisabled();
+  await click(invalid, "关闭");
+});
+
+test("workbench ux: export overview, pagination, plain-language actions and empty guard", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  await p.evaluate(async () => {
+    const r = await import("/src/render/render.ts");
+    const m = await import("/src/studio/model.ts");
+    const grid = new Array(96 * 96).fill(-1);
+    const id = r.codes.indexOf("H7");
+    for (let y = 0; y < 96; y++)
+      for (let x = 0; x < 96; x++) if ((x + y) % 7 === 0) grid[y * 96 + x] = id;
+    const cur = await m.readDB();
+    await m.commit(cur.rev, {
+      ...cur,
+      rev: cur.rev + 1,
+      works: [m.createWork("导出总览", m.config(96), grid, "自由绘制")],
+    });
+  });
+  await p.reload();
+  await click(p, "继续上次作品：导出总览");
+  await saved(p);
+  await click(p, "导出");
+  const dialog = p.getByRole("dialog", { name: "导出作品" });
+  await expect(
+    dialog.getByRole("group", { name: "导出预览模式" }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "全图分板总览", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.getByLabel("全图分板总览预览")).toBeVisible();
+  await click(dialog, "52×52");
+  await expect(dialog.getByText(/共 4 页/)).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "完整全图导出（不切分）" }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "分板施工图纸（共 4 页）" }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "材料与工程备份" }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("保存整幅完整施工图（含网格、色号与色卡统计）"),
+  ).toBeVisible();
+  const contrastOf = () =>
+    btn(dialog, "色号图纸 PNG").evaluate((button) => {
+      const small = button.querySelector("small");
+      const parse = (s) => {
+        const m = s.match(/rgba?\(([^)]+)\)/);
+        if (!m) throw Error("无法解析颜色：" + s);
+        const v = m[1]
+          .split(/[,\s/]+/)
+          .filter(Boolean)
+          .map(Number);
+        return { r: v[0], g: v[1], b: v[2], a: v.length > 3 ? v[3] : 1 };
+      };
+      const over = (fg, bg) => ({
+        r: fg.r * fg.a + bg.r * (1 - fg.a),
+        g: fg.g * fg.a + bg.g * (1 - fg.a),
+        b: fg.b * fg.a + bg.b * (1 - fg.a),
+        a: 1,
+      });
+      const lum = ({ r, g, b }) => {
+        const ch = (v) => {
+          v /= 255;
+          return v <= 0.03928
+            ? v / 12.92
+            : Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+      };
+      const rawBg = parse(getComputedStyle(button).backgroundColor);
+      const bg = over(rawBg, { r: 255, g: 255, b: 255, a: 1 });
+      const fg = over(parse(getComputedStyle(small).color), bg);
+      const l1 = lum(fg),
+        l2 = lum(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    });
+  expect(await contrastOf()).toBeGreaterThanOrEqual(4.5);
+  await btn(dialog, "色号图纸 PNG").hover();
+  await expect.poll(contrastOf).toBeGreaterThanOrEqual(4.5);
+  const overview = await dialog
+    .getByLabel("全图分板总览预览")
+    .boundingBox();
+  await p.mouse.click(
+    overview.x + overview.width * 0.8,
+    overview.y + overview.height * 0.8,
+  );
+  await click(dialog, "单板分页预览");
+  await expect(
+    dialog.getByText(/正在预览：第 4 \/ 4 板/),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "P4", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await click(dialog, "P2");
+  await expect(
+    dialog.getByText(/正在预览：第 2 \/ 4 板/),
+  ).toBeVisible();
+  const single = p.waitForEvent("download");
+  await click(dialog, "单板 PNG");
+  expect((await single).suggestedFilename()).toContain("-板2.png");
+  await p.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth - el.clientWidth),
+  ).toBeLessThanOrEqual(1);
+  await click(dialog, "关闭");
+
+  await p.evaluate(async () => {
+    const m = await import("/src/studio/model.ts");
+    const cur = await m.readDB();
+    await m.commit(cur.rev, {
+      ...cur,
+      rev: cur.rev + 1,
+      works: [
+        m.createWork("空白导出", m.config(12), new Array(144).fill(-1), "自由绘制"),
+      ],
+    });
+  });
+  await p.goto("/");
+  await click(p, "继续上次作品：空白导出");
+  await saved(p);
+  await click(p, "导出");
+  const blank = p.getByRole("dialog", { name: "导出作品" });
+  await expect(btn(blank, "成品 PNG")).toBeDisabled();
+  await expect(btn(blank, "色号图纸 PNG")).toBeDisabled();
+  await expect(btn(blank, "打印 / 存为 PDF")).toBeDisabled();
+  await expect(btn(blank, "材料清单")).toBeDisabled();
+  await expect(btn(blank, "完整作品文件")).toBeEnabled();
+  await click(blank, "关闭");
+
+  await p.evaluate(async () => {
+    const r = await import("/src/render/render.ts");
+    const m = await import("/src/studio/model.ts");
+    const grid = new Array(96 * 96).fill(-1);
+    grid[0] = r.codes.indexOf("H7");
+    const cur = await m.readDB();
+    const work = m.createWork("超多分板", m.config(96), grid, "自由绘制");
+    work.bw = 8;
+    work.bh = 8;
+    await m.commit(cur.rev, {
+      ...cur,
+      rev: cur.rev + 1,
+      works: [work],
+    });
+  });
+  await p.goto("/");
+  await click(p, "继续上次作品：超多分板");
+  await saved(p);
+  await click(p, "导出");
+  const many = p.getByRole("dialog", { name: "导出作品" });
+  await expect(many.getByText(/共 144 页/)).toBeVisible();
+  await expect(many.getByLabel("全图分板总览预览")).toBeVisible();
+  const alertText = new Promise((resolve) =>
+    p.once("dialog", async (d) => {
+      resolve(d.message());
+      await d.accept();
+    }),
+  );
+  await click(many, "打印 / 存为 PDF");
+  expect(await alertText).toContain("超过 100 页");
 });
