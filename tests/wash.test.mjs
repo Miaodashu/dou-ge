@@ -490,25 +490,3 @@ test("a fully transparent image fails instead of reporting a zero-bead wash (P2-
     /未识别出有效豆块/,
   );
 });
-
-const demoBundle = buildSync({
-  stdin: {
-    contents: "export * from './ai-demo'",
-    resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
-  },
-  bundle: true,
-  write: false,
-  format: "esm",
-});
-const { demoRestyleCandidate } = await import(
-  "data:text/javascript;base64," +
-    Buffer.from(demoBundle.outputFiles[0].text).toString("base64")
-);
-
-test("the offline demo redraw is a decodable flat PNG with a white margin", async () => {
-  const url = demoRestyleCandidate("pet-chibi");
-  assert.match(url, /^data:image\/png;base64,/);
-  const im = await loadImage(url);
-  assert.equal(im.width, 384);
-  assert.equal(im.height, 384);
-});

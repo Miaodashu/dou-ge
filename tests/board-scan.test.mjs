@@ -19,6 +19,7 @@ const {
   warpBoardImage,
   extractBoardFeatures,
   resolveBoardGrid,
+  alignLatticePhase,
   paletteCodes,
   paletteRgb,
   paletteOklab,
@@ -844,5 +845,490 @@ test("rgbToOklab takes byte values, not normalised ones", () => {
   assert.ok(
     rgbToOklab(1.5, 1.5, 1.5).some((v) => Number.isNaN(v)),
     "fractional input is out of contract; rounding is the caller's job",
+  );
+});
+
+// --- lattice locking & background suppression -----------------------------
+
+function renderLatticeFixture({
+  cols,
+  rows,
+  cellPx = 24,
+  margins = { left: 1.2, top: 0.6, right: 0.8, bottom: 1.4 },
+  shape = () => true,
+  colorAt,
+  table = [205, 210, 214],
+  warp = null,
+  melt = null,
+}) {
+  const totalW = Math.round((cols + margins.left + margins.right) * cellPx);
+  const totalH = Math.round((rows + margins.top + margins.bottom) * cellPx);
+  const rgba = new Uint8ClampedArray(totalW * totalH * 4);
+  const ox = margins.left * cellPx;
+  const oy = margins.top * cellPx;
+  for (let y = 0; y < totalH; y++) {
+    for (let x = 0; x < totalW; x++) {
+      const u = (x + 0.5 - ox) / cellPx;
+      const v = (y + 0.5 - oy) / cellPx;
+      const i = Math.floor(u);
+      const j = Math.floor(v);
+      let r = table[0],
+        g = table[1],
+        b = table[2];
+      if (i >= 0 && i < cols && j >= 0 && j < rows && shape(i, j)) {
+        const id = colorAt(i, j);
+        if (id < 0) {
+          const o = (y * totalW + x) * 4;
+          rgba[o] = Math.round(r);
+          rgba[o + 1] = Math.round(g);
+          rgba[o + 2] = Math.round(b);
+          rgba[o + 3] = 255;
+          continue;
+        }
+        const [pr, pg, pb] = paletteRgb[id];
+        const fx = u - i - 0.5;
+        const fy = v - j - 0.5;
+        const d = Math.hypot(fx, fy);
+        // Match the physical proportions of `renderBoard`: the dark centre hole
+        // stays inside the wall sampling ring (radius 0.30..0.72 of the cell
+        // radius) and the rim falls off over the last 0.09 cells.
+        if (melt && melt(i, j)) {
+          // Same-colour melted patch: holes and rim closed into a flat disc.
+          if (d < 0.42) {
+            r = pr;
+            g = pg;
+            b = pb;
+            if (warp === "warm") {
+              r = Math.min(255, r * 1.06);
+              b = b * 0.9;
+            }
+          }
+        } else if (d < 0.48) {
+          const k =
+            d < 0.13 ? 0.5 : d > 0.39 ? 1 - 0.35 * ((d - 0.39) / 0.09) : 1;
+          r = pr * k;
+          g = pg * k;
+          b = pb * k;
+          // warm lamp cast
+          if (warp === "warm") {
+            r = Math.min(255, r * 1.06);
+            b = b * 0.9;
+          }
+        }
+      }
+      const o = (y * totalW + x) * 4;
+      rgba[o] = Math.round(r);
+      rgba[o + 1] = Math.round(g);
+      rgba[o + 2] = Math.round(b);
+      rgba[o + 3] = 255;
+    }
+  }
+  return { rgba, width: totalW, height: totalH, ox, oy };
+}
+
+test("alignLatticePhase recovers unknown 37x31 grid with air margins and phases", () => {
+  const cols = 37;
+  const rows = 31;
+  const codes = ["A5", "C3", "E1", "F5", "H7", "A20"];
+  const ids = codes.map(idx);
+  const cx = (cols - 1) / 2;
+  const cy = (rows - 1) / 2;
+  // Semi-axes reach the outer cells so the first and last rows/columns really
+  // contain beads; an ellipse a little inside the frame would silently shrink
+  // the true grid by one cell on each side.
+  const shape = (i, j) =>
+    Math.hypot(
+      (i - cx) / ((cols - 1) / 2 + 0.1),
+      (j - cy) / ((rows - 1) / 2 + 0.1),
+    ) <= 1;
+  const colorAt = (i, j) => ids[(i * 7 + j * 13) % ids.length];
+  const fx = renderLatticeFixture({
+    cols,
+    rows,
+    cellPx: 24,
+    shape,
+    colorAt,
+  });
+  const lattice = alignLatticePhase(fx.rgba, fx.width, fx.height, {});
+  assert.equal(lattice.cols, cols, `detected cols ${lattice.cols}`);
+  assert.equal(lattice.rows, rows, `detected rows ${lattice.rows}`);
+  assert.ok(lattice.confidence > 0.15, `confidence ${lattice.confidence}`);
+  assert.ok(Number.isFinite(lattice.pitchX) && lattice.pitchX > 0);
+  assert.ok(
+    Math.abs(lattice.phaseX - fx.ox) / lattice.pitchX < 0.12,
+    `phaseX error ${((lattice.phaseX - fx.ox) / lattice.pitchX).toFixed(3)} cells`,
+  );
+  assert.ok(
+    Math.abs(lattice.phaseY - fx.oy) / lattice.pitchY < 0.12,
+    `phaseY error ${((lattice.phaseY - fx.oy) / lattice.pitchY).toFixed(3)} cells`,
+  );
+
+  // The locked lattice can sample the same beads directly.
+  const features = extractBoardFeatures(
+    fx.rgba,
+    lattice.cols,
+    lattice.rows,
+    24,
+    lattice,
+    fx.width,
+    fx.height,
+  );
+  const result = resolveBoardGrid(features, lattice.cols, lattice.rows, {
+    scanKind: "ironed_piece",
+    emptySensitivity: 50,
+  });
+  let mismatch = 0;
+  let total = 0;
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      if (!shape(i, j)) continue;
+      total++;
+      if (result.occupied[j * cols + i] !== 1) mismatch++;
+    }
+  }
+  assert.ok(
+    mismatch / Math.max(1, total) < 0.05,
+    `sampled occupancy mismatch ${mismatch}/${total}`,
+  );
+});
+
+test("alignLatticePhase refuses a flat blank buffer without NaN", () => {
+  const width = 240;
+  const height = 200;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    rgba[i * 4] = 220;
+    rgba[i * 4 + 1] = 220;
+    rgba[i * 4 + 2] = 220;
+    rgba[i * 4 + 3] = 255;
+  }
+  const lattice = alignLatticePhase(rgba, width, height, {});
+  assert.ok(lattice.confidence < 0.15, `confidence ${lattice.confidence}`);
+  for (const v of Object.values(lattice)) {
+    assert.ok(Number.isFinite(v), "lattice values must stay finite");
+  }
+});
+
+test("alignLatticePhase locks fractional 20.4px pitch and rectangular grids without harmonic errors", () => {
+  const ids = ["A5", "C3", "E1", "F5", "H7", "A20"].map(idx);
+
+  // 37x31 oval at a fractional 20.4 px pitch, with air margins and a
+  // same-colour melted block whose holes are closed (the 3x harmonic used to
+  // win here because its 6.8px ring sat inside the flat bead wall).
+  const cols = 37;
+  const rows = 31;
+  const cellPx = 20.4;
+  const cx = (cols - 1) / 2;
+  const cy = (rows - 1) / 2;
+  const shape = (i, j) =>
+    Math.hypot(
+      (i - cx) / ((cols - 1) / 2 + 0.1),
+      (j - cy) / ((rows - 1) / 2 + 0.1),
+    ) <= 1;
+  const melt = (i, j) => i < 9 && j < 8;
+  const colorAt = (i, j) =>
+    melt(i, j) ? idx("F5") : ids[(i * 7 + j * 13) % ids.length];
+  const fx = renderLatticeFixture({
+    cols,
+    rows,
+    cellPx,
+    margins: { left: 0.7, top: 1.1, right: 0.9, bottom: 0.5 },
+    shape,
+    colorAt,
+    melt,
+  });
+  const lattice = alignLatticePhase(fx.rgba, fx.width, fx.height, {});
+  assert.equal(lattice.cols, cols, `fractional cols ${lattice.cols}`);
+  assert.equal(lattice.rows, rows, `fractional rows ${lattice.rows}`);
+  assert.ok(
+    Math.abs(lattice.phaseX - fx.ox) / lattice.pitchX < 0.12,
+    `fractional phaseX error ${((lattice.phaseX - fx.ox) / lattice.pitchX).toFixed(3)} cells`,
+  );
+  assert.ok(
+    Math.abs(lattice.phaseY - fx.oy) / lattice.pitchY < 0.12,
+    `fractional phaseY error ${((lattice.phaseY - fx.oy) / lattice.pitchY).toFixed(3)} cells`,
+  );
+
+  // 44x24 rectangular irregular piece with clipped corners.
+  const cols2 = 44;
+  const rows2 = 24;
+  const shape2 = (i, j) =>
+    !(
+      (i < 3 && j < 3) ||
+      (i > cols2 - 4 && j < 3) ||
+      (i < 3 && j > rows2 - 4) ||
+      (i > cols2 - 4 && j > rows2 - 4)
+    );
+  const colorAt2 = (i, j) => ids[(i * 5 + j * 11) % ids.length];
+  const fx2 = renderLatticeFixture({
+    cols: cols2,
+    rows: rows2,
+    cellPx,
+    margins: { left: 0.8, top: 0.6, right: 1.2, bottom: 0.9 },
+    shape: shape2,
+    colorAt: colorAt2,
+  });
+  const lattice2 = alignLatticePhase(fx2.rgba, fx2.width, fx2.height, {});
+  assert.equal(lattice2.cols, cols2, `rect cols ${lattice2.cols}`);
+  assert.equal(lattice2.rows, rows2, `rect rows ${lattice2.rows}`);
+  assert.ok(
+    Math.abs(lattice2.phaseX - fx2.ox) / lattice2.pitchX < 0.12,
+    `rect phaseX error ${((lattice2.phaseX - fx2.ox) / lattice2.pitchX).toFixed(3)} cells`,
+  );
+  assert.ok(
+    Math.abs(lattice2.phaseY - fx2.oy) / lattice2.pitchY < 0.12,
+    `rect phaseY error ${((lattice2.phaseY - fx2.oy) / lattice2.pitchY).toFixed(3)} cells`,
+  );
+});
+
+test("ironed_piece on green and grey mats keeps inner and outer-edge H1 beads with <=2% background leak", () => {
+  const w = 22;
+  const h = 22;
+  const cellPx = 24;
+  const width = w * cellPx;
+  const height = h * cellPx;
+  const cx = (w - 1) / 2;
+  const cy = (h - 1) / 2;
+  const shapeIds = [idx("C3"), idx("E1"), idx("A5"), idx("F5"), idx("H7")];
+  const innerWhite = { i: 11, j: 11 };
+  const outerWhite = { i: 16, j: 11 };
+
+  for (const [matName, matRgb, lineRgb] of [
+    ["green", [68, 128, 96], [46, 98, 72]],
+    ["grey", [145, 150, 152], [112, 118, 122]],
+  ]) {
+    const beads = new Array(w * h).fill(-1);
+    for (let j = 0; j < h; j++) {
+      for (let i = 0; i < w; i++) {
+        if (Math.hypot((i - cx) / 6.5, (j - cy) / 6.5) > 1) continue;
+        if (i === innerWhite.i && j === innerWhite.j) {
+          beads[j * w + i] = WHITE;
+        } else if (i === outerWhite.i && j === outerWhite.j) {
+          // Sits on the open outer silhouette, reachable by the border flood.
+          beads[j * w + i] = WHITE;
+        } else {
+          beads[j * w + i] = shapeIds[(i * 3 + j * 5) % shapeIds.length];
+        }
+      }
+    }
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = Math.floor(x / cellPx);
+        const j = Math.floor(y / cellPx);
+        const id = beads[j * w + i];
+        let r = matRgb[0];
+        let g = matRgb[1];
+        let b = matRgb[2];
+        // Printed cutting-mat grid lines, two pixels wide at every boundary.
+        if (x % cellPx < 2 || y % cellPx < 2) {
+          r = lineRgb[0];
+          g = lineRgb[1];
+          b = lineRgb[2];
+        }
+        // Bottom 28% of the frame is in a step shadow.
+        const shade = y > height * 0.72 ? 0.78 : 1;
+        if (id >= 0) {
+          const [pr, pg, pb] = paletteRgb[id];
+          const fx = x - (i + 0.5) * cellPx;
+          const fy = y - (j + 0.5) * cellPx;
+          const d = Math.hypot(fx, fy);
+          if (d < cellPx * 0.44) {
+            const k =
+              d < cellPx * 0.17
+                ? 0.55
+                : d > cellPx * 0.37
+                  ? 1 - 0.3 * ((d - cellPx * 0.37) / (cellPx * 0.07))
+                  : 1;
+            r = pr * k;
+            g = pg * k;
+            b = pb * k;
+          }
+        }
+        const o = (y * width + x) * 4;
+        rgba[o] = Math.max(0, Math.min(255, r * shade));
+        rgba[o + 1] = Math.max(0, Math.min(255, g * shade));
+        rgba[o + 2] = Math.max(0, Math.min(255, b * shade));
+        rgba[o + 3] = 255;
+      }
+    }
+    const features = extractBoardFeatures(rgba, w, h, cellPx);
+    const result = resolveBoardGrid(features, w, h, {
+      scanKind: "ironed_piece",
+      backgroundType: "grid_mat",
+      emptySensitivity: 50,
+    });
+    let bgTotal = 0;
+    let bgFalse = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (beads[i] >= 0) continue;
+      bgTotal++;
+      if (result.occupied[i]) bgFalse++;
+    }
+    assert.ok(
+      bgFalse / bgTotal <= 0.02,
+      `${matName} mat background false-positive rate ${(bgFalse / bgTotal).toFixed(3)}`,
+    );
+    const inner = innerWhite.j * w + innerWhite.i;
+    const outer = outerWhite.j * w + outerWhite.i;
+    assert.equal(beads[inner], WHITE);
+    assert.equal(beads[outer], WHITE);
+    assert.equal(
+      result.occupied[inner],
+      1,
+      `${matName} mat: inner H1 white bead must survive`,
+    );
+    assert.equal(
+      result.occupied[outer],
+      1,
+      `${matName} mat: outer-edge H1 white bead must block the flood`,
+    );
+  }
+});
+
+test("ironed_piece on a grid-mat rejects mat lines, shadow and watermark but keeps inner H1", () => {
+  const w = 22;
+  const h = 22;
+  const cellPx = 24;
+  const width = w * cellPx;
+  const height = h * cellPx;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const beads = new Array(w * h).fill(-1);
+  const cx = (w - 1) / 2;
+  const cy = (h - 1) / 2;
+  const shapeIds = [idx("C3"), idx("E1"), idx("A5"), idx("F5"), idx("H7")];
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      if (Math.hypot((i - cx) / 6.5, (j - cy) / 6.5) > 1) continue;
+      beads[j * w + i] =
+        i === Math.round(cx) && j === Math.round(cy)
+          ? WHITE
+          : shapeIds[(i * 3 + j * 5) % shapeIds.length];
+    }
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = Math.floor(x / cellPx);
+      const j = Math.floor(y / cellPx);
+      const id = beads[j * w + i];
+      let r = 226,
+        g = 228,
+        b = 222;
+      // Printed cutting-mat grid lines, two pixels wide at every boundary.
+      const lx = x % cellPx;
+      const ly = y % cellPx;
+      if (lx < 2 || ly < 2) {
+        r = 150;
+        g = 165;
+        b = 155;
+      }
+      // Bottom 28% of the frame is in shadow.
+      const shade = y > height * 0.72 ? 0.78 : 1;
+      if (id >= 0) {
+        const [pr, pg, pb] = paletteRgb[id];
+        const fx = x - (i + 0.5) * cellPx;
+        const fy = y - (j + 0.5) * cellPx;
+        const d = Math.hypot(fx, fy);
+        if (d < cellPx * 0.44) {
+          const k =
+            d < cellPx * 0.17
+              ? 0.55
+              : d > cellPx * 0.37
+                ? 1 - 0.3 * ((d - cellPx * 0.37) / (cellPx * 0.07))
+                : 1;
+          r = pr * k;
+          g = pg * k;
+          b = pb * k;
+        }
+      }
+      const o = (y * width + x) * 4;
+      rgba[o] = Math.max(0, Math.min(255, r * shade));
+      rgba[o + 1] = Math.max(0, Math.min(255, g * shade));
+      rgba[o + 2] = Math.max(0, Math.min(255, b * shade));
+      rgba[o + 3] = 255;
+    }
+  }
+  // Watermark occupying the bottom-right corner.
+  for (let y = Math.floor(height * 0.78); y < height; y++) {
+    for (let x = Math.floor(width * 0.72); x < width; x++) {
+      const o = (y * width + x) * 4;
+      rgba[o] = 60;
+      rgba[o + 1] = 60;
+      rgba[o + 2] = 60;
+    }
+  }
+  const features = extractBoardFeatures(rgba, w, h, cellPx);
+  const result = resolveBoardGrid(features, w, h, {
+    scanKind: "ironed_piece",
+    backgroundType: "grid_mat",
+    emptySensitivity: 50,
+    watermarkRegions: [[0.72, 0.78, 1, 1]],
+  });
+  let bgTotal = 0;
+  let bgFalse = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (beads[i] >= 0) continue;
+    bgTotal++;
+    if (result.occupied[i]) bgFalse++;
+  }
+  assert.ok(
+    bgFalse / bgTotal <= 0.02,
+    `background false-positive rate ${(bgFalse / bgTotal).toFixed(3)}`,
+  );
+  const whiteCell = Math.round(cy) * w + Math.round(cx);
+  assert.equal(beads[whiteCell], WHITE);
+  assert.equal(result.occupied[whiteCell], 1, "inner white bead must survive");
+});
+
+test("warm-lit ironed piece auto white balance plus VLM priors reaches high accuracy", () => {
+  const w = 19;
+  const h = 19;
+  const cellPx = 24;
+  const codes = ["A5", "A6", "C3", "E1", "F5", "H1", "H7"];
+  const ids = codes.map(idx);
+  const rand = rng(4242);
+  const truth = new Array(w * h).fill(-1);
+  const cx = (w - 1) / 2;
+  const cy = (h - 1) / 2;
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      if (Math.hypot(i - cx, j - cy) > w * 0.43) continue;
+      truth[j * w + i] = ids[Math.floor(rand() * ids.length)];
+    }
+  }
+  const fx = renderLatticeFixture({
+    cols: w,
+    rows: h,
+    cellPx,
+    margins: { left: 0, top: 0, right: 0, bottom: 0 },
+    colorAt: (i, j) => truth[j * w + i],
+    warp: "warm",
+  });
+  const features = extractBoardFeatures(
+    fx.rgba,
+    w,
+    h,
+    cellPx,
+    undefined,
+    fx.width,
+    fx.height,
+  );
+  const result = resolveBoardGrid(features, w, h, {
+    scanKind: "ironed_piece",
+    emptySensitivity: 50,
+    shadingCompensation: false,
+    autoWhiteBalance: true,
+    dominantColors: codes.map((mardCode) => ({ mardCode })),
+  });
+  let hit = 0;
+  let seen = 0;
+  for (let i = 0; i < truth.length; i++) {
+    if (truth[i] < 0) continue;
+    seen++;
+    if (result.grid[i] === truth[i]) hit++;
+  }
+  assert.ok(
+    hit / seen >= 0.9,
+    `warm-cast colour accuracy ${((hit / seen) * 100).toFixed(1)}%`,
   );
 });

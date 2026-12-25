@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
 import { buildSync } from "esbuild";
 import { aiService } from "../server/ai.mjs";
+import { sanitizeVisionAnalysis } from "../server/providers.mjs";
 import {
   SlidingRateGuard,
   assertSafeHttpsUrl,
@@ -405,32 +406,386 @@ test("redactSecrets and SlidingRateGuard prevent credential leaks and burst abus
   assert.equal(guard.acquire("u1", 1200).ok, true); // window rolled over
 });
 
-test("compileBeadPrompt incorporates target, grid size, color cap, pinned memory, and remix mode", async () => {
-  const bundle = buildSync({
-    entryPoints: ["src/studio/ai-prompt.ts"],
-    bundle: true,
-    write: false,
-    format: "esm",
-  }).outputFiles[0].contents;
-  const { compileBeadPrompt } = await import(
-    "data:text/javascript;base64," + Buffer.from(bundle).toString("base64")
-  );
-  const p = compileBeadPrompt({
-    prompt: "戴蓝围巾的橘猫",
-    target: "pendant",
-    size: 20,
-    colors: 6,
-    memory: ["保留蓝色围巾", "暖色调"],
-    hasReference: true,
-    isRemix: true,
-    transparentBg: true,
+test("sanitizeVisionAnalysis cleans fenced, out-of-range and injected vision payloads", () => {
+  const dirty = JSON.stringify({
+    subjectBox: [0.1, 0.2, 0.9, 0.8],
+    estimatedCols: 999,
+    estimatedRows: 3,
+    backgroundType: "grid_mat",
+    lightingCast: { kind: "warm", aOffset: 9, bOffset: -9 },
+    dominantColors: [
+      { name: "<b>蟹红</b>", hex: "#FF0000", mardCode: "F5", weight: 2 },
+      { hex: "not-a-color" },
+      { mardCode: "ZZZ999", hex: "#00ff00" },
+      { mardCode: "not-a-code", hex: "#123456" },
+    ],
+    watermarkRegions: [
+      [0.7, 0.8, 1, 1],
+      [2, 2, 1, 1],
+      [0.5, 0.5, 0.5, 0.6],
+    ],
+    confidence: 3,
   });
-  assert.ok(p.startsWith("戴蓝围巾的橘猫" + String.fromCharCode(10)));
-  assert.match(p, /保留蓝色围巾；暖色调/);
-  assert.match(p, /20×20 格/);
-  assert.match(p, /不超过 6 种主色块/);
-  assert.match(p, /透明干净/);
-  assert.match(p, /局部修改/);
+  const out = sanitizeVisionAnalysis("```json\n" + dirty + "\n```");
+  assert.deepEqual(out.subjectBox, [0.1, 0.2, 0.9, 0.8]);
+  assert.equal(out.estimatedCols, 128);
+  assert.equal(out.estimatedRows, 4);
+  assert.equal(out.backgroundType, "grid_mat");
+  assert.equal(out.lightingCast.aOffset, 0.12);
+  assert.equal(out.lightingCast.bOffset, -0.12);
+  assert.equal(out.dominantColors.length, 3);
+  assert.ok(!out.dominantColors[0].name.includes("<"));
+  assert.equal(out.dominantColors[0].mardCode, "F5");
+  assert.equal(out.dominantColors[0].weight, 1);
+  assert.equal(out.dominantColors[1].mardCode, null);
+  assert.equal(out.dominantColors[2].mardCode, null);
+  assert.deepEqual(out.watermarkRegions, [[0.7, 0.8, 1, 1]]);
+  assert.equal(out.confidence, 1);
+
+  // Completely unparseable text is rejected, while a missing-object payload
+  // degrades to a safe empty shape instead of throwing.
+  assert.throws(() => sanitizeVisionAnalysis("no json here"));
+  assert.deepEqual(sanitizeVisionAnalysis({}), {
+    subjectBox: null,
+    estimatedCols: null,
+    estimatedRows: null,
+    backgroundType: "unknown",
+    lightingCast: null,
+    dominantColors: [],
+    watermarkRegions: [],
+    confidence: 0,
+  });
+});
+
+test("sanitizeVisionAnalysis extracts the first balanced JSON object and ignores trailing chatter", () => {
+  const withNoise =
+    'Model answer: {"estimatedCols": 12, "note": "brace } here { ok", "estimatedRows": 10, "backgroundType": "plain", "dominantColors": [{"name": "a}b{c", "mardCode": "H7"}]} {"extra": 1} trailing';
+  const out = sanitizeVisionAnalysis(withNoise);
+  assert.equal(out.estimatedCols, 12);
+  assert.equal(out.estimatedRows, 10);
+  assert.equal(out.backgroundType, "plain");
+  assert.equal(out.dominantColors[0].mardCode, "H7");
+  assert.equal(out.dominantColors[0].name, "a}b{c");
+});
+
+test("analyze retries once without response_format when an OpenAI-compatible endpoint returns 400", async (t) => {
+  const pngBytes = makeRealPng(16, 16);
+  const dataUrl = "data:image/png;base64," + pngBytes.toString("base64");
+  const seen = [];
+  const analysisJson = JSON.stringify({
+    estimatedCols: 20,
+    estimatedRows: 10,
+    backgroundType: "plain",
+    confidence: 0.8,
+  });
+  const handler = aiService(async (url, init = {}) => {
+    seen.push({ url, init });
+    if (init.method === "GET") return Response.json({ id: "ok", data: [] });
+    if (url.endsWith("/chat/completions")) {
+      const body = JSON.parse(init.body);
+      if (body.response_format) {
+        return Response.json(
+          { error: "response_format is not supported" },
+          { status: 400 },
+        );
+      }
+      return Response.json({
+        choices: [{ message: { content: analysisJson } }],
+      });
+    }
+    return Response.json({ error: "unexpected" }, { status: 404 });
+  });
+  const server = createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const call = async (path, body, token = "") => {
+    const res = await fetch(origin + "/api/studio/" + path, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        "X-Douge": "studio",
+        "Content-Type": "application/json",
+        "X-Studio-Session": token,
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, doc: await res.json() };
+  };
+
+  const tested = await call("test", {
+    service: "OpenAI",
+    model: "gpt-image-1",
+    key: "sk-retry-secret-123456",
+  });
+  assert.equal(tested.status, 200, tested.doc.error);
+  seen.length = 0;
+  const analyzed = await call(
+    "analyze",
+    { image: dataUrl, scanKind: "ironed_piece", confirm: true },
+    tested.doc.token,
+  );
+  assert.equal(analyzed.status, 200, analyzed.doc.error);
+  assert.equal(analyzed.doc.analysis.estimatedCols, 20);
+  assert.equal(analyzed.doc.analysis.estimatedRows, 10);
+  const chatCalls = seen.filter((s) => s.url.endsWith("/chat/completions"));
+  assert.equal(chatCalls.length, 2, "expected one retry without response_format");
+  assert.ok(JSON.parse(chatCalls[0].init.body).response_format);
+  assert.equal(JSON.parse(chatCalls[1].init.body).response_format, undefined);
+});
+
+test("POST /api/studio/analyze routes five vendors' vision models and sanitizes output", async (t) => {
+  const pngBytes = makeRealPng(16, 16);
+  const pngB64 = pngBytes.toString("base64");
+  const dataUrl = "data:image/png;base64," + pngB64;
+  const seen = [];
+  const analysisJson = JSON.stringify({
+    subjectBox: [0.05, 0.1, 0.95, 0.9],
+    estimatedCols: 37,
+    estimatedRows: 31,
+    backgroundType: "grid_mat",
+    lightingCast: { kind: "warm", aOffset: 0.01, bOffset: 0.045, note: "暖光" },
+    dominantColors: [
+      { name: "蟹红", hex: "#e10328", mardCode: "F5", weight: 0.8 },
+      { name: "白", hex: "#ffffff", mardCode: "H1", weight: 0.2 },
+    ],
+    watermarkRegions: [[0.72, 0.78, 1, 1]],
+    confidence: 0.9,
+  });
+  let failWithSecret = null;
+
+  const handler = aiService(
+    async (url, init = {}) => {
+      seen.push({ url, init });
+      if (failWithSecret && url.includes("/chat/completions")) {
+        throw new Error(`upstream rejected Bearer ${failWithSecret}`);
+      }
+      if (init.method === "GET") return Response.json({ id: "ok", data: [] });
+      if (url.startsWith("https://generativelanguage.googleapis.com/v1beta/")) {
+        const body = JSON.parse(init.body);
+        if (body.generationConfig?.responseMimeType === "application/json") {
+          return Response.json({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: "```json\n" + analysisJson + "\n```" }],
+                },
+              },
+            ],
+          });
+        }
+      }
+      if (url.endsWith("/chat/completions")) {
+        return Response.json({
+          choices: [{ message: { content: analysisJson } }],
+        });
+      }
+      return Response.json({ error: "unexpected " + url }, { status: 404 });
+    },
+    { dashscopeOptions: { pollIntervalMs: 1, maxPolls: 2 } },
+  );
+
+  const server = createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const origin = "http://127.0.0.1:" + server.address().port;
+
+  const call = async (path, body, token = "") => {
+    const res = await fetch(origin + "/api/studio/" + path, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        "X-Douge": "studio",
+        "Content-Type": "application/json",
+        "X-Studio-Session": token,
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, doc: await res.json() };
+  };
+
+  const vendors = [
+    {
+      service: "OpenAI",
+      model: "gpt-image-1",
+      key: "sk-oa-vision-secret-123",
+      expectUrl: "https://api.openai.com/v1/chat/completions",
+      expectModel: "gpt-4o-mini",
+    },
+    {
+      service: "Gemini",
+      model: "gemini-2.5-flash-image",
+      key: "AIzaSyVisionSecretKey999",
+      expectUrl:
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+      expectModel: null,
+    },
+    {
+      service: "Volcengine",
+      model: "ep-20260101-custom",
+      key: "ak-volc-vision-secret",
+      expectUrl: "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+      expectModel: "doubao-1-5-vision-pro-32k-250115",
+    },
+    {
+      service: "DashScope",
+      model: "wanx2.1-t2i-turbo",
+      key: "sk-dash-vision-secret",
+      expectUrl:
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      expectModel: "qwen-vl-max",
+    },
+    {
+      service: "SiliconFlow",
+      model: "Kwai-Kolors/Kolors",
+      key: "sk-sf-vision-secret",
+      expectUrl: "https://api.siliconflow.cn/v1/chat/completions",
+      expectModel: "Qwen/Qwen2.5-VL-72B-Instruct",
+    },
+  ];
+
+  for (const v of vendors) {
+    const tested = await call("test", {
+      service: v.service,
+      model: v.model,
+      key: v.key,
+    });
+    assert.equal(tested.status, 200, `${v.service} connect: ${tested.doc.error}`);
+    assert.ok(tested.doc.token);
+
+    // Missing billing/egress confirmation is rejected before contacting upstream.
+    seen.length = 0;
+    const noConfirm = await call(
+      "analyze",
+      { image: dataUrl, scanKind: "ironed_piece" },
+      tested.doc.token,
+    );
+    assert.equal(noConfirm.status, 400, `${v.service} must require confirm`);
+    assert.equal(seen.length, 0, `${v.service} contacted upstream without confirm`);
+
+    // Invalid scan kind is rejected.
+    const badKind = await call(
+      "analyze",
+      { image: dataUrl, scanKind: "not-a-kind", confirm: true },
+      tested.doc.token,
+    );
+    assert.equal(badKind.status, 400);
+
+    seen.length = 0;
+    const analyzed = await call(
+      "analyze",
+      {
+        image: dataUrl,
+        scanKind: "ironed_piece",
+        hintCols: 37,
+        hintRows: 31,
+        confirm: true,
+      },
+      tested.doc.token,
+    );
+    assert.equal(
+      analyzed.status,
+      200,
+      `${v.service} analyze: ${analyzed.doc.error}`,
+    );
+    const analysis = analyzed.doc.analysis;
+    assert.deepEqual(analysis.subjectBox, [0.05, 0.1, 0.95, 0.9]);
+    assert.equal(analysis.estimatedCols, 37);
+    assert.equal(analysis.estimatedRows, 31);
+    assert.equal(analysis.backgroundType, "grid_mat");
+    assert.equal(analysis.lightingCast.kind, "warm");
+    assert.equal(analysis.dominantColors[0].mardCode, "F5");
+    assert.deepEqual(analysis.watermarkRegions, [[0.72, 0.78, 1, 1]]);
+    assert.equal(analysis.confidence, 0.9);
+
+    const req = seen.find((s) => s.url === v.expectUrl);
+    assert.ok(req, `${v.service} did not hit ${v.expectUrl}`);
+    if (v.expectModel) {
+      assert.equal(
+        JSON.parse(req.init.body).model,
+        v.expectModel,
+        `${v.service} vision model mismatch`,
+      );
+    }
+    if (v.service === "Gemini") {
+      assert.ok(!req.url.includes("key="));
+      assert.ok(req.init.headers["x-goog-api-key"]);
+    } else {
+      assert.equal(req.init.headers.Authorization, "Bearer " + v.key);
+    }
+  }
+
+  // SVG smuggling and pixel bombs are rejected on the analyze path too.
+  const oa = (
+    await call("test", {
+      service: "OpenAI",
+      model: "gpt-image-1",
+      key: "sk-oa-vision-secret-123",
+    })
+  ).doc;
+  const svg = await call(
+    "analyze",
+    {
+      image:
+        "data:image/png;base64," +
+        Buffer.from(
+          '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>',
+        ).toString("base64"),
+      scanKind: "ironed_piece",
+      confirm: true,
+    },
+    oa.token,
+  );
+  assert.equal(svg.status, 400);
+
+  const bomb = Buffer.from(pngBytes);
+  bomb.writeUInt32BE(10000, 16);
+  bomb.writeUInt32BE(10000, 20);
+  const bombRes = await call(
+    "analyze",
+    {
+      image: "data:image/png;base64," + bomb.toString("base64"),
+      scanKind: "ironed_piece",
+      confirm: true,
+    },
+    oa.token,
+  );
+  assert.equal(bombRes.status, 400);
+  assert.match(bombRes.doc.error, /超出安全上限/);
+
+  // Cross-site Origin is rejected.
+  const evil = await fetch(origin + "/api/studio/analyze", {
+    method: "POST",
+    headers: {
+      Origin: "https://evil.example.com",
+      "X-Douge": "studio",
+      "Content-Type": "application/json",
+      "X-Studio-Session": oa.token,
+    },
+    body: JSON.stringify({ image: dataUrl, confirm: true }),
+  });
+  assert.equal(evil.status, 403);
+
+  // Upstream errors must never echo sk-/AIza/ep- secrets back to the page.
+  for (const secret of ["sk-leak-secret-987654", "AIzaSyLeakSecret9999"]) {
+    const tested = await call("test", {
+      service: "OpenAI",
+      model: "gpt-image-1",
+      key: secret,
+    });
+    failWithSecret = secret;
+    const res = await call(
+      "analyze",
+      { image: dataUrl, scanKind: "ironed_piece", confirm: true },
+      tested.doc.token,
+    );
+    failWithSecret = null;
+    assert.equal(res.status, 502);
+    assert.ok(
+      !JSON.stringify(res.doc).includes(secret),
+      "response must not leak the API key",
+    );
+  }
 });
 
 // The image-to-image transport dialect is vendor-specific and getting it wrong

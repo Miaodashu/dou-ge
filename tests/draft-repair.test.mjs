@@ -522,3 +522,400 @@ test("AI repair falls back to local repair even when the model beats the raw dra
     globalThis.document = originalDocument;
   }
 });
+
+test("autoTrimWhiteMargin strips arbitrary white borders and keeps full-bleed images intact", async () => {
+  const { outputFiles } = buildSync({
+    stdin: {
+      contents: "export * from './scan-repair-ai'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { autoTrimWhiteMargin } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(outputFiles[0].contents).toString("base64")
+  );
+
+  const W = 48,
+    H = 40,
+    x0 = 7,
+    y0 = 5,
+    x1 = 40,
+    y1 = 33;
+  const rgba = new Uint8ClampedArray(W * H * 4).fill(255);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const o = (y * W + x) * 4;
+      rgba[o] = 200;
+      rgba[o + 1] = 30;
+      rgba[o + 2] = 40;
+      rgba[o + 3] = 255;
+    }
+  }
+  const trimmed = autoTrimWhiteMargin(rgba, W, H);
+  assert.equal(trimmed.trimmed, true);
+  assert.deepEqual(trimmed.bounds, {
+    x: x0,
+    y: y0,
+    width: x1 - x0 + 1,
+    height: y1 - y0 + 1,
+  });
+  assert.equal(trimmed.width, x1 - x0 + 1);
+  assert.equal(trimmed.height, y1 - y0 + 1);
+  assert.equal(trimmed.rgba[0], 200);
+
+  // Full-bleed input (no extra white margin) must keep its original size.
+  const full = new Uint8ClampedArray(8 * 8 * 4).fill(120);
+  const kept = autoTrimWhiteMargin(full, 8, 8);
+  assert.equal(kept.trimmed, false);
+  assert.equal(kept.width, 8);
+  assert.equal(kept.height, 8);
+
+  // A fully white image must not crash or invent a crop.
+  const blank = new Uint8ClampedArray(8 * 8 * 4).fill(255);
+  const blankOut = autoTrimWhiteMargin(blank, 8, 8);
+  assert.equal(blankOut.trimmed, false);
+  assert.equal(blankOut.width, 8);
+});
+
+test("gridFromRepairedImages auto-trims a white-margin model image before sampling", async () => {
+  const { outputFiles: repairFiles } = buildSync({
+    stdin: {
+      contents:
+        "export * from './scan-repair-ai';export * from '../algorithm/color';export * from '../algorithm/draft-repair'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { gridFromRepairedImages, paletteRgb } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(repairFiles[0].contents).toString("base64")
+  );
+
+  const cols = 8,
+    rows = 8,
+    margin = 18;
+  const quad = [BLACK, RED, YELLOW, idx("C3")];
+  const modelGrid = new Array(cols * rows).fill(-1);
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      // Cut the four single-cell corners so the chart is non-degenerate
+      // (<96% fill) while still reaching every edge (so trimming cannot mistake
+      // it for padding). A 2x2 corner would create a 5-neighbour concave cell
+      // that `repairScannedGrid(fillNeighbours: 5)` fills back in; a single
+      // corner cell has only 3 occupied neighbours and survives untouched.
+      if (
+        (gx === 0 || gx === cols - 1) &&
+        (gy === 0 || gy === rows - 1)
+      ) {
+        continue;
+      }
+      const q = (gy < rows / 2 ? 0 : 2) + (gx < cols / 2 ? 0 : 1);
+      modelGrid[gy * cols + gx] = quad[q];
+    }
+  }
+  // The local draft is broken (almost empty), which is the case the old
+  // `[0.34x, 2.2x]` gate wrongly rejected.
+  const inputGrid = new Array(cols * rows).fill(-1);
+
+  const url = "mock://padded-model-result";
+  const imageMap = new Map([[url, modelGrid]]);
+  const originalImage = globalThis.Image;
+  const originalDocument = globalThis.document;
+  globalThis.Image = class {
+    set src(v) {
+      this._src = v;
+      this._grid = imageMap.get(v);
+      queueMicrotask(() => this.onload?.());
+    }
+    get src() {
+      return this._src;
+    }
+  };
+  globalThis.document = {
+    createElement(tag) {
+      if (tag !== "canvas") return {};
+      const canvas = { width: 0, height: 0 };
+      let drawn = null;
+      canvas.getContext = () => ({
+        imageSmoothingEnabled: false,
+        drawImage(img, x, y, cw, ch) {
+          drawn = { img, cw, ch };
+        },
+        getImageData() {
+          const data = new Uint8ClampedArray(drawn.cw * drawn.ch * 4).fill(
+            255,
+          );
+          const innerW = drawn.cw - margin * 2;
+          const innerH = drawn.ch - margin * 2;
+          for (let gy = 0; gy < rows; gy++) {
+            for (let gx = 0; gx < cols; gx++) {
+              const id = drawn.img._grid[gy * cols + gx];
+              if (id < 0) continue;
+              const [r, g, b] = paletteRgb[id];
+              const cx = margin + ((gx + 0.5) * innerW) / cols;
+              const cy = margin + ((gy + 0.5) * innerH) / rows;
+              for (let dy = -3; dy <= 3; dy++) {
+                for (let dx = -3; dx <= 3; dx++) {
+                  const px = Math.round(cx + dx);
+                  const py = Math.round(cy + dy);
+                  if (px < 0 || py < 0 || px >= drawn.cw || py >= drawn.ch)
+                    continue;
+                  const o = (py * drawn.cw + px) * 4;
+                  data[o] = r;
+                  data[o + 1] = g;
+                  data[o + 2] = b;
+                  data[o + 3] = 255;
+                }
+              }
+            }
+          }
+          return { data };
+        },
+      });
+      return canvas;
+    },
+  };
+
+  try {
+    const outcome = await gridFromRepairedImages([url], {
+      warped: "",
+      cols,
+      rows,
+      grid: inputGrid,
+    });
+    assert.equal(outcome.fellBack, false, outcome.reason);
+    assert.equal(outcome.grid.length, cols * rows);
+    for (let i = 0; i < cols * rows; i++) {
+      assert.equal(
+        outcome.grid[i],
+        modelGrid[i],
+        `cell ${i} shifted after trimming the white margin`,
+      );
+    }
+  } finally {
+    globalThis.Image = originalImage;
+    globalThis.document = originalDocument;
+  }
+});
+
+// Shared mock for the two new counterexample tests. When `bitmap` is given the
+// mock canvas returns that prebuilt RGBA buffer at its natural dimensions;
+// otherwise it draws a per-cell square at `side` pixel pitch.
+function installMockModel({ side = 12, grid, width, height, bitmap, paletteRgb }) {
+  const originalImage = globalThis.Image;
+  const originalDocument = globalThis.document;
+  globalThis.Image = class {
+    constructor() {
+      if (width && height) {
+        this.naturalWidth = width;
+        this.naturalHeight = height;
+        this.width = width;
+        this.height = height;
+      }
+    }
+    set src(v) {
+      this._src = v;
+      queueMicrotask(() => this.onload?.());
+    }
+    get src() {
+      return this._src;
+    }
+  };
+  globalThis.document = {
+    createElement(tag) {
+      if (tag !== "canvas") return {};
+      const canvas = { width: 0, height: 0 };
+      let drawn = null;
+      canvas.getContext = () => ({
+        imageSmoothingEnabled: false,
+        drawImage(img, x, y, cw, ch) {
+          drawn = { img, cw, ch };
+          canvas.width = cw;
+          canvas.height = ch;
+        },
+        getImageData() {
+          if (bitmap) return { data: bitmap };
+          const cols = Math.round(drawn.cw / side);
+          const rowsN = Math.round(drawn.ch / side);
+          const out = new Uint8ClampedArray(drawn.cw * drawn.ch * 4).fill(255);
+          for (let gy = 0; gy < rowsN; gy++) {
+            for (let gx = 0; gx < cols; gx++) {
+              const id = grid[gy * cols + gx];
+              if (id < 0) continue;
+              const [r, g, b] = paletteRgb[id];
+              for (let dy = -3; dy <= 3; dy++) {
+                for (let dx = -3; dx <= 3; dx++) {
+                  const px = gx * side + side / 2 + dx;
+                  const py = gy * side + side / 2 + dy;
+                  if (px < 0 || py < 0 || px >= drawn.cw || py >= drawn.ch)
+                    continue;
+                  const o = (py * drawn.cw + px) * 4;
+                  out[o] = r;
+                  out[o + 1] = g;
+                  out[o + 2] = b;
+                  out[o + 3] = 255;
+                }
+              }
+            }
+          }
+          return { data: out };
+        },
+      });
+      return canvas;
+    },
+  };
+  return () => {
+    globalThis.Image = originalImage;
+    globalThis.document = originalDocument;
+  };
+}
+
+test("a full-frame phantom local draft does not veto a clean centered model subject", async () => {
+  const { outputFiles: repairFiles } = buildSync({
+    stdin: {
+      contents:
+        "export * from './scan-repair-ai';export * from '../algorithm/color';export * from '../algorithm/draft-repair'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { gridFromRepairedImages, paletteRgb } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(repairFiles[0].contents).toString("base64")
+  );
+
+  const w = 11;
+  const h = 11;
+  // Background overflow: every cell classified as a phantom bead (100% fill,
+  // craft score near 100). This is the misread cutting mat case.
+  const inputGrid = new Array(w * h).fill(YELLOW);
+
+  // Clean AI chart: a convex horizontal band across the full width (x=0..10,
+  // y=3..6 = 44 beads, 36% fill), two colours. A convex band has no 5-neighbour
+  // concave cells, so `repairScannedGrid` leaves it exactly as drawn, and its
+  // 1:1 aspect matches the 11x11 grid so whitespace trimming cannot crop it.
+  const F5 = idx("F5");
+  const modelGrid = new Array(w * h).fill(-1);
+  const set = (x, y) => {
+    modelGrid[y * w + x] = (x + y) % 2 === 0 ? BLACK : F5;
+  };
+  for (let y = 3; y <= 6; y++) for (let x = 0; x < w; x++) set(x, y);
+  const expectedBeads = modelGrid.filter((v) => v >= 0).length;
+  assert.equal(expectedBeads, 44);
+
+  const restore = installMockModel({ grid: modelGrid, paletteRgb });
+  try {
+    const outcome = await gridFromRepairedImages(["mock://clean-subject"], {
+      warped: "",
+      cols: w,
+      rows: h,
+      grid: inputGrid,
+    });
+    assert.equal(outcome.fellBack, false, outcome.reason);
+    const beads = outcome.grid.filter((v) => v >= 0).length;
+    assert.equal(beads, expectedBeads);
+    assert.equal(new Set(outcome.grid.filter((v) => v >= 0)).size, 2);
+  } finally {
+    restore();
+  }
+});
+
+test("a 20x10 chart centered inside a 1024 squared canvas trims top/bottom whitespace and samples exactly", async () => {
+  const { outputFiles: repairFiles } = buildSync({
+    stdin: {
+      contents:
+        "export * from './scan-repair-ai';export * from '../algorithm/color';export * from '../algorithm/draft-repair'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { gridFromRepairedImages, paletteRgb } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(repairFiles[0].contents).toString("base64")
+  );
+
+  const cols = 20;
+  const rows = 10;
+  const F5 = idx("F5");
+  const modelGrid = new Array(cols * rows).fill(-1);
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      // Bevel the four corners by 45 degrees (x+y<3 etc.): a convex octagon has
+      // no 5-neighbour concave cell so `repairScannedGrid` cannot fill it back
+      // in, while staying under the 96% plausibility ceiling and reaching all
+      // four edges so trimming keeps the full 20x10 lattice.
+      if (
+        x + y < 3 ||
+        cols - 1 - x + y < 3 ||
+        x + (rows - 1 - y) < 3 ||
+        cols - 1 - x + (rows - 1 - y) < 3
+      )
+        continue;
+      modelGrid[y * cols + x] = (x * 3 + y * 5) % 2 === 0 ? BLACK : F5;
+    }
+  }
+
+  const W = 1024;
+  const H = 1024;
+  const bandTop = 256;
+  const bandHeight = 512;
+  const bitmap = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i++) {
+    const o = i * 4;
+    bitmap[o] = 255;
+    bitmap[o + 1] = 255;
+    bitmap[o + 2] = 255;
+    bitmap[o + 3] = 255;
+  }
+  for (let y = bandTop; y < bandTop + bandHeight; y++) {
+    for (let x = 0; x < W; x++) {
+      const gx = Math.min(cols - 1, Math.floor((x / W) * cols));
+      const gy = Math.min(
+        rows - 1,
+        Math.floor(((y - bandTop) / bandHeight) * rows),
+      );
+      const id = modelGrid[gy * cols + gx];
+      if (id < 0) continue;
+      const [r, g, b] = paletteRgb[id];
+      const o = (y * W + x) * 4;
+      bitmap[o] = r;
+      bitmap[o + 1] = g;
+      bitmap[o + 2] = b;
+      bitmap[o + 3] = 255;
+    }
+  }
+
+  const restore = installMockModel({
+    width: W,
+    height: H,
+    bitmap,
+    paletteRgb,
+  });
+  try {
+    const outcome = await gridFromRepairedImages(["mock://wide-padded"], {
+      warped: "",
+      cols,
+      rows,
+      grid: new Array(cols * rows).fill(-1),
+    });
+    assert.equal(outcome.fellBack, false, outcome.reason);
+    for (let i = 0; i < cols * rows; i++) {
+      assert.equal(
+        outcome.grid[i],
+        modelGrid[i],
+        `cell ${i} shifted after trimming the top/bottom white bands`,
+      );
+    }
+  } finally {
+    restore();
+  }
+});

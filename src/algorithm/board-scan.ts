@@ -1,4 +1,9 @@
-import { type OklabTuple, paletteOklab, rgbToOklab } from "./color";
+import {
+  type OklabTuple,
+  paletteCodes,
+  paletteOklab,
+  rgbToOklab,
+} from "./color";
 
 // Reverse-engineering a photographed bead board back into a bead grid.
 //
@@ -33,6 +38,18 @@ export type AnchorCalibration = { cellIndex: number; paletteId: number };
 
 export type BoardScanKind = "pegboard_wip" | "ironed_piece";
 
+export type BoardScanBackgroundType =
+  | "pegboard"
+  | "grid_mat"
+  | "plain"
+  | "unknown";
+
+export type DominantColorPrior = {
+  hex?: string;
+  mardCode?: string;
+  weight?: number;
+};
+
 export type BoardScanOptions = {
   emptySensitivity?: number;
   emptySeedCells?: number[];
@@ -41,6 +58,44 @@ export type BoardScanOptions = {
   maxColors?: number;
   allowedPaletteIds?: number[];
   scanKind?: BoardScanKind;
+  backgroundType?: BoardScanBackgroundType;
+  // Watermark boxes in normalised [xmin, ymin, xmax, ymax] (0..1) coordinates.
+  watermarkRegions?: readonly (readonly [number, number, number, number])[];
+  // Intrinsic colours reported by the VLM, used to estimate a gentle white
+  // balance and to nudge near-tied palette matches.
+  dominantColors?: readonly DominantColorPrior[];
+  autoWhiteBalance?: boolean;
+  // Optional VLM subject box / lighting cast diagnosis, normalised to 0..1.
+  subjectBox?: readonly [number, number, number, number];
+  lightingCast?: {
+    kind?: string;
+    aOffset?: number;
+    bOffset?: number;
+    note?: string;
+  } | null;
+};
+
+// A lattice recovered from an already-rectified buffer by `alignLatticePhase`.
+// Coordinates are in that buffer's pixels; cell (i, j) has its centre at
+// (phaseX + (i + 0.5) * pitchX, phaseY + (j + 0.5) * pitchY).
+export type AlignedLattice = {
+  cols: number;
+  rows: number;
+  pitchX: number;
+  pitchY: number;
+  phaseX: number;
+  phaseY: number;
+  confidence: number;
+};
+
+export type PhaseAlignmentOptions = {
+  expectedCols?: number;
+  expectedRows?: number;
+  minCols?: number;
+  maxCols?: number;
+  scanKind?: BoardScanKind;
+  subjectBox?: readonly [number, number, number, number];
+  ignoreRegions?: readonly (readonly [number, number, number, number])[];
 };
 
 export type BoardScanResult = {
@@ -430,14 +485,694 @@ function rimGradient(
   return Math.abs(innerL - outerL);
 }
 
+// ---------------------------------------------------------------------------
+// Sub-pixel lattice locking
+// ---------------------------------------------------------------------------
+//
+// The cell grid used to be "whatever size the user typed, split evenly". In a
+// real photo that assumption fails catastrophically: one bead of error in the
+// count turns into a half-cell phase drift midway across the frame, and every
+// sampling ring then rides the seam between two beads (a moire). This stage
+// estimates the true pitch and phase from the image itself.
+//
+// The 1x/2x ambiguity is real: a bead's centre hole and the seam between beads
+// both produce periodic edges, so autocorrelation can peak at half or twice the
+// true pitch. We disambiguate by testing each candidate grid's wall-ring colour
+// variance: on the true lattice every ring sits on one bead wall, while a
+// harmonic grid puts half its rings on holes or seams and their variance jumps.
+
+type AxisCandidate = {
+  pitch: number; // in source pixels
+  phase: number; // left edge of cell 0, in source pixels
+  boundary: number;
+  cols: number;
+  confidence: number;
+  autocorr: number;
+  activeFirst: number;
+  activeLast: number;
+};
+
+function sampleProfile(profile: Float64Array, pos: number): number {
+  const i = Math.floor(pos);
+  const f = pos - i;
+  const n = profile.length;
+  const a = profile[Math.max(0, Math.min(n - 1, i))];
+  const b = profile[Math.max(0, Math.min(n - 1, i + 1))];
+  return a + (b - a) * f;
+}
+
+// Continuous-lag Pearson autocorrelation over the overlap window. Unlike the
+// old integer-lag sum divided by (n - lag), this is bounded to [-1, 1] and
+// never inflates long-lag harmonics. It also works on fractional pitches such
+// as 20.4 px. A real sub-period repeats (positive correlation); a harmonic
+// division lands the seam on the bead wall (negative correlation).
+function fractionalAutocorr(
+  profile: Float64Array,
+  first: number,
+  last: number,
+  lag: number,
+): number {
+  if (
+    !(lag > 0) ||
+    !Number.isFinite(lag) ||
+    first < 0 ||
+    last < first ||
+    last - first + 1 <= lag + 2
+  ) {
+    return 0;
+  }
+  const from = first;
+  const to = Math.floor(last - lag);
+  const n = to - from + 1;
+  if (n < 4) return 0;
+  let meanA = 0;
+  let meanB = 0;
+  for (let i = from; i <= to; i++) {
+    meanA += profile[i];
+    meanB += sampleProfile(profile, i + lag);
+  }
+  meanA /= n;
+  meanB /= n;
+  let cov = 0;
+  let va = 0;
+  let vb = 0;
+  for (let i = from; i <= to; i++) {
+    const a = profile[i] - meanA;
+    const b = sampleProfile(profile, i + lag) - meanB;
+    cov += a * b;
+    va += a * a;
+    vb += b * b;
+  }
+  const denom = Math.sqrt(va * vb);
+  return denom > 1e-12 ? cov / denom : 0;
+}
+
+function smoothProfile(profile: Float64Array): Float64Array {
+  const n = profile.length;
+  const out = new Float64Array(n);
+  if (!n) return out;
+  for (let i = 0; i < n; i++) {
+    const a = profile[Math.max(0, i - 1)];
+    const b = profile[i];
+    const c = profile[Math.min(n - 1, i + 1)];
+    out[i] = 0.25 * a + 0.5 * b + 0.25 * c;
+  }
+  return out;
+}
+
+function activeSpanOf(profile: Float64Array): [number, number] {
+  let maxProfile = 0;
+  for (let i = 0; i < profile.length; i++) {
+    if (profile[i] > maxProfile) maxProfile = profile[i];
+  }
+  if (maxProfile <= 1e-9) return [-1, -1];
+  const threshold = maxProfile * 0.04;
+  let first = -1;
+  let last = -1;
+  for (let i = 0; i < profile.length; i++) {
+    if (profile[i] >= threshold) {
+      if (first < 0) first = i;
+      last = i;
+    }
+  }
+  if (first < 0) first = 0;
+  if (last < first) last = first;
+  return [first, last];
+}
+
+// Complex-exponential Fourier energy over the active span. This is a genuine
+// sub-pixel period detector: unlike integer-lag autocorrelation it can lock on
+// a fractional pitch such as 20.4 px, and we do not divide by (n - lag), which
+// used to inflate long-lag harmonics into winning candidates.
+function fourierEnergy(
+  profile: Float64Array,
+  first: number,
+  last: number,
+  period: number,
+): number {
+  if (!(period > 0) || !Number.isFinite(period) || last < first) return 0;
+  const n = last - first + 1;
+  let mean = 0;
+  for (let i = first; i <= last; i++) mean += profile[i];
+  mean /= n;
+  let re = 0;
+  let im = 0;
+  const omega = (Math.PI * 2) / period;
+  for (let i = first; i <= last; i++) {
+    const d = profile[i] - mean;
+    if (d === 0) continue;
+    const ang = omega * i;
+    re += d * Math.cos(ang);
+    im += d * Math.sin(ang);
+  }
+  return (re * re + im * im) / (n * n);
+}
+
+function normalizedPeriodicity(
+  profile: Float64Array,
+  first: number,
+  last: number,
+  period: number,
+): number {
+  if (!(period > 0) || last < first) return 0;
+  const n = last - first + 1;
+  let mean = 0;
+  for (let i = first; i <= last; i++) mean += profile[i];
+  mean /= n;
+  let variance = 0;
+  for (let i = first; i <= last; i++) {
+    const d = profile[i] - mean;
+    variance += d * d;
+  }
+  variance /= n;
+  if (variance <= 1e-12) return 0;
+  const energy = fourierEnergy(profile, first, last, period);
+  return Math.max(0, Math.min(1, (2 * energy) / variance));
+}
+
+function periodCandidates(
+  profile: Float64Array,
+  first: number,
+  last: number,
+  minCols: number,
+  maxCols: number,
+  expectedCells: number | undefined,
+): number[] {
+  if (first < 0 || last < first) return [];
+  const activeSpan = Math.max(1, last - first + 1);
+  const lo = Math.max(2, activeSpan / maxCols);
+  const hi = Math.max(lo + 0.5, activeSpan / Math.max(2, minCols));
+  const kMin = Math.max(2, Math.ceil(activeSpan / hi));
+  const kMax = Math.min(maxCols, Math.floor(activeSpan / lo));
+  const raw: { p: number; score: number }[] = [];
+  // Sampling one candidate per integer column/row count automatically matches
+  // the Fourier peak width and keeps the search cheap for 4..128 cells.
+  for (let k = kMin; k <= kMax; k++) {
+    const p = activeSpan / k;
+    if (p < lo * 0.85 || p > hi * 1.15) continue;
+    raw.push({ p, score: fourierEnergy(profile, first, last, p) });
+  }
+  if (!raw.length) return [];
+  raw.sort((a, b) => b.score - a.score);
+  // Local sub-pixel refinement (0.02 px) on the strongest peaks.
+  const refined: { p: number; score: number }[] = [];
+  for (const s of raw.slice(0, Math.min(6, raw.length))) {
+    const span = Math.max(0.12, s.p * 0.02);
+    const from = Math.max(lo * 0.85, s.p - span);
+    const to = Math.min(hi * 1.15, s.p + span);
+    let bestP = s.p;
+    let bestScore = s.score;
+    for (let p = from; p <= to; p += 0.02) {
+      const sc = fourierEnergy(profile, first, last, p);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestP = p;
+      }
+    }
+    refined.push({ p: bestP, score: bestScore });
+  }
+  refined.sort((a, b) => b.score - a.score);
+  const peaks: number[] = [];
+  for (const r of refined) {
+    if (peaks.every((p) => Math.abs(p - r.p) > Math.max(0.3, r.p * 0.02))) {
+      peaks.push(r.p);
+    }
+    if (peaks.length >= 4) break;
+  }
+  const out: number[] = [];
+  const add = (p: number) => {
+    if (!(p >= lo * 0.85 && p <= hi * 1.15)) return;
+    if (out.some((q) => Math.abs(q - p) < Math.max(0.15, p * 0.005))) return;
+    out.push(p);
+  };
+  for (const p of peaks) add(p);
+  if (expectedCells && expectedCells > 0) add(activeSpan / expectedCells);
+  for (const p of peaks) {
+    // The double period is always worth checking (a true sub-period can win
+    // Fourier energy). For harmonic divisions, a Fourier peak normally carries
+    // strong p/2, p/3... overtones that can beat the fundamental when the
+    // sampling ring happens to sit inside a flat bead wall. A genuine
+    // sub-period repeats, so its lag is positively autocorrelated; a false
+    // division lands the seam on the bead centre and goes negative. Keep p/2
+    // unconditional so the hole/ring variance pass can still disambiguate the
+    // classic 1x/2x bead-hole ambiguity.
+    add(p * 2);
+    add(p / 2);
+    for (const m of [3, 4, 5, 6]) {
+      const sub = p / m;
+      if (fractionalAutocorr(profile, first, last, sub) > 0.12) add(sub);
+    }
+  }
+  return out.slice(0, 12);
+}
+
+function solveAxisCandidate(
+  profile: Float64Array,
+  pitch: number,
+  expectedCells: number | undefined,
+  maxCells: number,
+): AxisCandidate {
+  if (!(pitch > 0) || !Number.isFinite(pitch) || profile.length < 4) {
+    return {
+      pitch: 0,
+      phase: 0,
+      boundary: 0,
+      cols: 0,
+      confidence: 0,
+      autocorr: 0,
+      activeFirst: 0,
+      activeLast: 0,
+    };
+  }
+  const [first, last] = activeSpanOf(profile);
+  if (first < 0) {
+    return {
+      pitch,
+      phase: 0,
+      boundary: 0,
+      cols: expectedCells ?? 0,
+      confidence: 0,
+      autocorr: 0,
+      activeFirst: 0,
+      activeLast: 0,
+    };
+  }
+  // Find the phase (left edge of a cell) whose grid lines carry the most edge
+  // energy. Fine step so fractional pitches do not quantise away.
+  let bestPhase = 0;
+  let bestBoundary = -1;
+  const steps = Math.max(24, Math.min(192, Math.round(pitch * 8)));
+  for (let s = 0; s < steps; s++) {
+    const phase = (s / steps) * pitch;
+    const k0 = Math.ceil((first - phase - 0.5) / pitch);
+    let sum = 0;
+    let count = 0;
+    for (let k = k0; ; k++) {
+      const pos = phase + k * pitch;
+      if (pos > last + 0.5) break;
+      const idx = Math.round(pos);
+      let e = 0;
+      for (let d = -1; d <= 1; d++) {
+        const at = idx + d;
+        if (at >= 0 && at < profile.length) e = Math.max(e, profile[at]);
+      }
+      sum += e;
+      count++;
+    }
+    const score = count ? sum / count : 0;
+    if (score > bestBoundary) {
+      bestBoundary = score;
+      bestPhase = phase;
+    }
+  }
+
+  // Map the active span onto the lattice. `profile[i]` measures the edge
+  // between sample i and i+1, so the boundary sits near i + 0.5. The raw count
+  // is kept as-is here: the half-cell phase check below adds one cell when the
+  // detected edges are bead centres rather than cell boundaries.
+  const firstBoundary = Math.round((first + 0.5 - bestPhase) / pitch);
+  const lastBoundary = Math.round((last + 0.5 - bestPhase) / pitch);
+  const measuredCols = Math.max(1, lastBoundary - firstBoundary);
+  const cols = Math.min(maxCells, Math.max(1, measuredCols));
+  const origin = bestPhase + firstBoundary * pitch;
+  const norm = normalizedPeriodicity(profile, first, last, pitch);
+  return {
+    pitch,
+    phase: origin,
+    boundary: bestBoundary,
+    cols,
+    confidence: Math.max(0, Math.min(1, norm)),
+    autocorr: fractionalAutocorr(profile, first, last, pitch),
+    activeFirst: first,
+    activeLast: last,
+  };
+}
+
+function ringVarianceForLattice(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  pitchX: number,
+  pitchY: number,
+  phaseX: number,
+  phaseY: number,
+  cols: number,
+  rows: number,
+  mask: (nx: number, ny: number) => boolean,
+): number {
+  if (!(pitchX > 0) || !(pitchY > 0) || cols <= 0 || rows <= 0) return 1;
+  const stride = Math.max(1, Math.ceil(Math.sqrt((cols * rows) / 220)));
+  let totalVar = 0;
+  let cells = 0;
+  for (let j = 0; j < rows; j += stride) {
+    for (let i = 0; i < cols; i += stride) {
+      const cx = phaseX + (i + 0.5) * pitchX;
+      const cy = phaseY + (j + 0.5) * pitchY;
+      if (cx < 0 || cy < 0 || cx >= width || cy >= height) continue;
+      const nx = cx / width;
+      const ny = cy / height;
+      if (!mask(nx, ny)) continue;
+      let sl = 0,
+        sa = 0,
+        sb = 0,
+        sl2 = 0,
+        sa2 = 0,
+        sb2 = 0;
+      let n = 0;
+      for (let a = 0; a < 12; a++) {
+        const ang = (a / 12) * Math.PI * 2;
+        for (const rf of [0.28, 0.34, 0.4]) {
+          const px = Math.round(cx + Math.cos(ang) * pitchX * rf);
+          const py = Math.round(cy + Math.sin(ang) * pitchY * rf);
+          if (px < 0 || py < 0 || px >= width || py >= height) continue;
+          const o = (py * width + px) * 4;
+          if (rgba[o + 3] < 32) continue;
+          const lab = rgbToOklab(rgba[o], rgba[o + 1], rgba[o + 2]);
+          sl += lab[0];
+          sa += lab[1];
+          sb += lab[2];
+          sl2 += lab[0] * lab[0];
+          sa2 += lab[1] * lab[1];
+          sb2 += lab[2] * lab[2];
+          n++;
+        }
+      }
+      if (n < 6) continue;
+      const ml = sl / n,
+        ma = sa / n,
+        mb = sb / n;
+      const variance = Math.max(
+        0,
+        sl2 / n - ml * ml + (sa2 / n - ma * ma) + (sb2 / n - mb * mb),
+      );
+      totalVar += variance;
+      cells++;
+    }
+  }
+  return cells ? totalVar / cells : 1;
+}
+
+function emptyAlignedLattice(): AlignedLattice {
+  return {
+    cols: 0,
+    rows: 0,
+    pitchX: 0,
+    pitchY: 0,
+    phaseX: 0,
+    phaseY: 0,
+    confidence: 0,
+  };
+}
+
+export function alignLatticePhase(
+  warpedRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: PhaseAlignmentOptions = {},
+): AlignedLattice {
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width < 16 ||
+    height < 16 ||
+    !warpedRgba ||
+    warpedRgba.length < width * height * 4
+  ) {
+    return emptyAlignedLattice();
+  }
+  const minCols = Math.max(2, options.minCols ?? 4);
+  const maxCols = Math.max(minCols, options.maxCols ?? 128);
+  const subjectBox = options.subjectBox;
+  const ignoreRegions = options.ignoreRegions ?? [];
+
+  const inMask = (nx: number, ny: number): boolean => {
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return false;
+    if (subjectBox) {
+      const [x0, y0, x1, y1] = subjectBox;
+      if (nx < Math.min(x0, x1) || nx > Math.max(x0, x1)) return false;
+      if (ny < Math.min(y0, y1) || ny > Math.max(y0, y1)) return false;
+    }
+    for (const r of ignoreRegions) {
+      if (
+        nx >= Math.min(r[0], r[2]) &&
+        nx <= Math.max(r[0], r[2]) &&
+        ny >= Math.min(r[1], r[3]) &&
+        ny <= Math.max(r[1], r[3])
+      )
+        return false;
+    }
+    return true;
+  };
+
+  const step = Math.max(1, Math.ceil(Math.max(width, height) / 1024));
+  const sw = Math.floor((width - 1 - step) / step) + 1;
+  const sh = Math.floor((height - 1 - step) / step) + 1;
+  if (sw < 8 || sh < 8) return emptyAlignedLattice();
+
+  const labL = new Float32Array(sw * sh);
+  const labA = new Float32Array(sw * sh);
+  const labB = new Float32Array(sw * sh);
+  const valid = new Uint8Array(sw * sh);
+  for (let iy = 0; iy < sh; iy++) {
+    for (let ix = 0; ix < sw; ix++) {
+      const px = ix * step;
+      const py = iy * step;
+      if (!inMask((px + 0.5) / width, (py + 0.5) / height)) continue;
+      const o = (py * width + px) * 4;
+      if (warpedRgba[o + 3] < 32) continue;
+      const lab = rgbToOklab(warpedRgba[o], warpedRgba[o + 1], warpedRgba[o + 2]);
+      const idx = iy * sw + ix;
+      labL[idx] = lab[0];
+      labA[idx] = lab[1];
+      labB[idx] = lab[2];
+      valid[idx] = 1;
+    }
+  }
+
+  const colEdge = new Float64Array(sw);
+  const rowEdge = new Float64Array(sh);
+  let totalEdge = 0;
+  let edgeSamples = 0;
+  for (let iy = 0; iy < sh; iy++) {
+    for (let ix = 0; ix < sw; ix++) {
+      const idx = iy * sw + ix;
+      if (!valid[idx]) continue;
+      if (ix + 1 < sw && valid[idx + 1]) {
+        const dl = labL[idx] - labL[idx + 1];
+        const da = labA[idx] - labA[idx + 1];
+        const db = labB[idx] - labB[idx + 1];
+        const d = Math.sqrt(dl * dl + da * da + db * db);
+        colEdge[ix] += d;
+        totalEdge += d;
+        edgeSamples++;
+      }
+      if (iy + 1 < sh && valid[idx + sw]) {
+        const dl = labL[idx] - labL[idx + sw];
+        const da = labA[idx] - labA[idx + sw];
+        const db = labB[idx] - labB[idx + sw];
+        const d = Math.sqrt(dl * dl + da * da + db * db);
+        rowEdge[iy] += d;
+        totalEdge += d;
+        edgeSamples++;
+      }
+    }
+  }
+  if (edgeSamples === 0 || totalEdge / edgeSamples < 1e-4) {
+    return emptyAlignedLattice();
+  }
+
+  const colEdgeRaw = colEdge;
+  const rowEdgeRaw = rowEdge;
+  const colEdgeS = smoothProfile(colEdgeRaw);
+  const rowEdgeS = smoothProfile(rowEdgeRaw);
+  const [colFirst, colLast] = activeSpanOf(colEdgeS);
+  const [rowFirst, rowLast] = activeSpanOf(rowEdgeS);
+  if (colFirst < 0 || rowFirst < 0) return emptyAlignedLattice();
+
+  const pxCandidates = periodCandidates(
+    colEdgeS,
+    colFirst,
+    colLast,
+    minCols,
+    maxCols,
+    options.expectedCols,
+  );
+  const pyCandidates = periodCandidates(
+    rowEdgeS,
+    rowFirst,
+    rowLast,
+    minCols,
+    maxCols,
+    options.expectedRows,
+  );
+  if (!pxCandidates.length || !pyCandidates.length)
+    return emptyAlignedLattice();
+
+  const xCandidates = pxCandidates
+    .map((p) =>
+      solveAxisCandidate(colEdgeS, p, options.expectedCols, maxCols),
+    )
+    .filter((c) => c.pitch > 0 && c.cols > 0);
+  const yCandidates = pyCandidates
+    .map((p) =>
+      solveAxisCandidate(rowEdgeS, p, options.expectedRows, maxCols),
+    )
+    .filter((c) => c.pitch > 0 && c.cols > 0);
+  if (!xCandidates.length || !yCandidates.length)
+    return emptyAlignedLattice();
+
+  const maxEdge = Math.max(
+    1e-6,
+    Math.max(...colEdgeS, ...rowEdgeS),
+  );
+
+  let best: {
+    x: AxisCandidate;
+    y: AxisCandidate;
+    ringVar: number;
+    score: number;
+  } | null = null;
+  // Compare all four half-cell phase combinations. A melted, same-colour patch
+  // can make the centre holes look like the seams; shifting the grid half a
+  // cell (and growing the covered span by one cell on that axis so the subject
+  // stays fully inside) is the only way to tell bead centres from seams.
+  const halfCombos: readonly (readonly [number, number])[] = [
+    [0, 0],
+    [0.5, 0],
+    [0, 0.5],
+    [0.5, 0.5],
+  ];
+  for (const xc of xCandidates) {
+    for (const yc of yCandidates) {
+      // Bead cells are square in the rectified plane; reject pairs whose
+      // pitches disagree wildly unless the expected grid is rectangular.
+      const ratio = xc.pitch / Math.max(1e-6, yc.pitch);
+      const expectedRatio =
+        options.expectedCols && options.expectedRows
+          ? width / options.expectedCols /
+            Math.max(1e-6, height / options.expectedRows)
+          : 1;
+      if (ratio < 0.6 / expectedRatio || ratio > 1.7 * expectedRatio)
+        continue;
+      for (const [halfX, halfY] of halfCombos) {
+        const phaseX = (xc.phase - halfX * xc.pitch) * step;
+        const phaseY = (yc.phase - halfY * yc.pitch) * step;
+        const colsX = xc.cols + (halfX > 0 ? 1 : 0);
+        const rowsY = yc.cols + (halfY > 0 ? 1 : 0);
+        const ringVar = ringVarianceForLattice(
+          warpedRgba,
+          width,
+          height,
+          xc.pitch * step,
+          yc.pitch * step,
+          phaseX,
+          phaseY,
+          colsX,
+          rowsY,
+          (nx, ny) => inMask(nx, ny),
+        );
+        const boundary =
+          (xc.boundary + yc.boundary) / 2 / maxEdge;
+        // Lower wall variance is the stronger signal. Boundary alignment helps
+        // tie-break between the fundamental and its 2x harmonic. The old score
+        // also added log(cols * rows), which blindly rewarded more cells and
+        // let a 3x harmonic (p/3 = 8px, sampling rings inside flat bead walls)
+        // outscore the true fundamental; autocorrelation now carries that
+        // preference honestly (true lattice repeats positively, a false
+        // sub-harmonic does not).
+        const acX = xc.autocorr ?? 0;
+        const acY = yc.autocorr ?? 0;
+        const score =
+          -ringVar +
+          boundary * 0.003 +
+          Math.max(0, acX + acY) * 0.004;
+        if (!best || score > best.score) {
+          best = {
+            x: {
+              ...xc,
+              phase: xc.phase - halfX * xc.pitch,
+              cols: colsX,
+            },
+            y: {
+              ...yc,
+              phase: yc.phase - halfY * yc.pitch,
+              cols: rowsY,
+            },
+            ringVar,
+            score,
+          };
+        }
+      }
+    }
+  }
+  if (!best) return emptyAlignedLattice();
+
+  const snapExpected = (
+    measured: number,
+    expected: number | undefined,
+  ): number => {
+    if (
+      expected &&
+      expected > 0 &&
+      measured > 0 &&
+      Math.abs(measured - expected) / expected <= 0.25
+    ) {
+      return Math.max(1, Math.min(maxCols, expected));
+    }
+    return Math.max(1, Math.min(maxCols, measured));
+  };
+  const finalCols = snapExpected(best.x.cols, options.expectedCols);
+  const finalRows = snapExpected(best.y.cols, options.expectedRows);
+
+  const meanEdge = totalEdge / edgeSamples;
+  const presence = Math.max(0, Math.min(1, meanEdge / 0.002));
+  const periodicity = Math.max(
+    0,
+    Math.min(
+      1,
+      (normalizedPeriodicity(
+        colEdgeS,
+        colFirst,
+        colLast,
+        best.x.pitch,
+      ) +
+        normalizedPeriodicity(
+          rowEdgeS,
+          rowFirst,
+          rowLast,
+          best.y.pitch,
+        )) /
+        2,
+    ),
+  );
+  const ringQuality = 1 - Math.max(0, Math.min(1, best.ringVar / 0.05));
+  const confidence = Math.max(
+    0,
+    Math.min(1, presence * (0.55 * periodicity + 0.45 * ringQuality)),
+  );
+
+  return {
+    cols: finalCols,
+    rows: finalRows,
+    pitchX: best.x.pitch * step,
+    pitchY: best.y.pitch * step,
+    phaseX: best.x.phase * step,
+    phaseY: best.y.phase * step,
+    confidence,
+  };
+}
+
 export function extractBoardFeatures(
   warpedRgba: Uint8ClampedArray,
   w: number,
   h: number,
   cellPx = DEFAULT_CELL_PX,
+  lattice?: AlignedLattice,
+  bufferWidth?: number,
+  bufferHeight?: number,
 ): CellFeature[] {
-  const width = w * cellPx,
-    height = h * cellPx;
+  const width = bufferWidth ?? w * cellPx,
+    height = bufferHeight ?? h * cellPx;
   const features: CellFeature[] = new Array(w * h);
   const scratch: Samples = {
     l: new Float64Array(SAMPLE_CAPACITY),
@@ -451,11 +1186,23 @@ export function extractBoardFeatures(
     b: new Float64Array(SAMPLE_CAPACITY),
     count: 0,
   };
-  const radius = cellPx / 2;
+  const useLattice =
+    !!lattice &&
+    lattice.cols === w &&
+    lattice.rows === h &&
+    lattice.pitchX > 0 &&
+    lattice.pitchY > 0;
+  const radius = useLattice
+    ? Math.min(lattice!.pitchX, lattice!.pitchY) / 2
+    : cellPx / 2;
   for (let j = 0; j < h; j++) {
     for (let i = 0; i < w; i++) {
-      const nominalX = (i + 0.5) * cellPx,
-        nominalY = (j + 0.5) * cellPx;
+      const nominalX = useLattice
+        ? lattice!.phaseX + (i + 0.5) * lattice!.pitchX
+        : (i + 0.5) * cellPx;
+      const nominalY = useLattice
+        ? lattice!.phaseY + (j + 0.5) * lattice!.pitchY
+        : (j + 0.5) * cellPx;
       const [dx, dy] = refineCentre(
         warpedRgba,
         width,
@@ -527,6 +1274,40 @@ const labDist = (a: readonly number[], b: readonly number[]) => {
   return Math.sqrt(dl * dl + da * da + db * db);
 };
 
+function priorTargetLab(
+  prior: DominantColorPrior,
+): [number, number, number] | null {
+  if (prior.mardCode) {
+    const idx = paletteCodes.indexOf(prior.mardCode.trim().toUpperCase());
+    if (idx >= 0) return paletteOklab[idx];
+  }
+  if (prior.hex && /^#[0-9a-fA-F]{6}$/.test(prior.hex.trim())) {
+    const hex = prior.hex.trim();
+    return rgbToOklab(
+      parseInt(hex.slice(1, 3), 16),
+      parseInt(hex.slice(3, 5), 16),
+      parseInt(hex.slice(5, 7), 16),
+    );
+  }
+  return null;
+}
+
+function priorPaletteIds(
+  priors: readonly DominantColorPrior[] | undefined,
+  allowed: readonly number[] | undefined,
+): Set<number> | undefined {
+  if (!priors?.length) return undefined;
+  const set = new Set<number>();
+  for (const prior of priors) {
+    if (!prior.mardCode) continue;
+    const idx = paletteCodes.indexOf(prior.mardCode.trim().toUpperCase());
+    if (idx < 0) continue;
+    if (allowed?.length && !allowed.includes(idx)) continue;
+    set.add(idx);
+  }
+  return set.size ? set : undefined;
+}
+
 // Pick the reference colour of an empty peg or bare table. Explicit seeds win;
 // otherwise look for the brightest, flattest, most ring-free cluster, because a
 // bare pegboard is uniformly bright while any bead either darkens the cell or
@@ -557,6 +1338,10 @@ function estimateBoardRef(
   w: number,
   h: number,
   seeds: readonly number[] | undefined,
+  options: {
+    scanKind?: BoardScanKind;
+    watermarkRegions?: readonly (readonly [number, number, number, number])[];
+  } = {},
 ): [number, number, number] {
   if (seeds && seeds.length) {
     let l = 0,
@@ -572,6 +1357,75 @@ function estimateBoardRef(
       n++;
     }
     if (n) return [l / n, a / n, b / n];
+  }
+  const inWatermark = (
+    i: number,
+    j: number,
+    regions: readonly (readonly [number, number, number, number])[],
+  ): boolean => {
+    if (!regions.length) return false;
+    const nx = (i + 0.5) / Math.max(1, w);
+    const ny = (j + 0.5) / Math.max(1, h);
+    for (const r of regions) {
+      if (
+        nx >= Math.min(r[0], r[2]) &&
+        nx <= Math.max(r[0], r[2]) &&
+        ny >= Math.min(r[1], r[3]) &&
+        ny <= Math.max(r[1], r[3])
+      )
+        return true;
+    }
+    return false;
+  };
+  // An ironed piece sits on a table / cutting mat and has no bare peg inside.
+  // Never pick "brightest cell in the whole frame": a white bead (H1) near the
+  // centre would become the background and every real bead would vanish. The
+  // border frame is the table, so cluster the border cells in Oklab and take
+  // the densest colour cluster's component-wise median.
+  if (options.scanKind === "ironed_piece") {
+    const regions = options.watermarkRegions ?? [];
+    const borderLabs: [number, number, number][] = [];
+    const push = (i: number, j: number) => {
+      if (i < 0 || j < 0 || i >= w || j >= h) return;
+      if (inWatermark(i, j, regions)) return;
+      const f = features[j * w + i];
+      if (!f) return;
+      borderLabs.push(f.wallLab);
+    };
+    for (let x = 0; x < w; x++) {
+      push(x, 0);
+      push(x, h - 1);
+    }
+    for (let y = 1; y < h - 1; y++) {
+      push(0, y);
+      push(w - 1, y);
+    }
+    if (borderLabs.length) {
+      const radius = 0.1;
+      let bestCenter = 0;
+      let bestDensity = -1;
+      for (let i = 0; i < borderLabs.length; i++) {
+        let density = 0;
+        for (let j = 0; j < borderLabs.length; j++) {
+          if (labDist(borderLabs[i], borderLabs[j]) <= radius) density++;
+        }
+        if (density > bestDensity) {
+          bestDensity = density;
+          bestCenter = i;
+        }
+      }
+      const members: [number, number, number][] = [];
+      for (const lab of borderLabs) {
+        if (labDist(lab, borderLabs[bestCenter]) <= radius) members.push(lab);
+      }
+      if (members.length) {
+        const median = (k: 0 | 1 | 2): number => {
+          const sorted = members.map((m) => m[k]).sort((a, b) => a - b);
+          return sorted[Math.floor(sorted.length / 2)];
+        };
+        return [median(0), median(1), median(2)];
+      }
+    }
   }
   // A bare peg is the brightest thing on the board, so weight luminance far
   // above flatness. Without that, a large light-coloured bead area can win and
@@ -597,8 +1451,6 @@ function estimateBoardRef(
     b += f.wallLab[2];
     n++;
   }
-  void w;
-  void h;
   return n ? [l / n, a / n, b / n] : [0.92, 0, 0];
 }
 
@@ -665,31 +1517,39 @@ function nearestPalette(
   lab: readonly number[],
   allowed: readonly number[] | undefined,
   cache: number[],
+  preferred?: Set<number>,
 ): { id: number; distance: number } {
   let best = -1,
-    bestDist = Infinity;
+    bestDist = Infinity,
+    bestRaw = Infinity;
+  const penalize = (id: number, raw: number) =>
+    raw - (preferred?.has(id) && raw < 0.085 ? 0.024 : 0);
   const candidates = allowed && allowed.length ? allowed : null;
   if (candidates) {
     for (const id of candidates) {
       const p = paletteOklab[id];
       if (!p) continue;
-      const d = labDist(lab, p);
+      const raw = labDist(lab, p);
+      const d = penalize(id, raw);
       if (d < bestDist) {
         bestDist = d;
+        bestRaw = raw;
         best = id;
       }
     }
   } else {
     for (let id = 0; id < paletteOklab.length; id++) {
-      const d = labDist(lab, paletteOklab[id]);
+      const raw = labDist(lab, paletteOklab[id]);
+      const d = penalize(id, raw);
       if (d < bestDist) {
         bestDist = d;
+        bestRaw = raw;
         best = id;
       }
     }
   }
   void cache;
-  return { id: best, distance: bestDist };
+  return { id: best, distance: bestRaw };
 }
 
 export function resolveBoardGrid(
@@ -704,7 +1564,10 @@ export function resolveBoardGrid(
     Math.max(0, options.emptySensitivity ?? 50),
   );
   const kind: BoardScanKind = options.scanKind ?? "pegboard_wip";
-  const rawBoardRef = estimateBoardRef(features, w, h, options.emptySeedCells);
+  const rawBoardRef = estimateBoardRef(features, w, h, options.emptySeedCells, {
+    scanKind: kind,
+    watermarkRegions: options.watermarkRegions,
+  });
 
   // Board reference, and a per-cell reference luminance that follows the
   // lighting instead of assuming it is uniform.
@@ -744,7 +1607,7 @@ export function resolveBoardGrid(
   // bare cells gives it, and because bare cells surround the motif on all sides
   // the fit is well conditioned even when the motif is large.
   let tilt: [number, number, number] | null = null;
-  if (shading && kind === "pegboard_wip") {
+  if (shading) {
     // Normalised coordinates, so the coefficients are in luminance units.
     let n0 = 0,
       sx = 0,
@@ -757,10 +1620,33 @@ export function resolveBoardGrid(
       syl = 0;
     for (let i = 0; i < n; i++) {
       const f = features[i];
-      // Bare cells only: rim-free (no moulded ring) and board-coloured (not a
-      // dark motif whose side wall also reads as rim-free).
-      if (f.rimGrad > RIM_FREE_MAX) continue;
-      if (labDist(f.wallLab, rawBoardRef) >= 0.16) continue;
+      if (kind === "ironed_piece") {
+        // There are no bare pegs inside a fused piece. Only the surrounding
+        // table border anchors the lighting plane; fitting to the whole frame
+        // would let a pale bead pull the reference onto the motif.
+        const col = i % w;
+        const row = Math.floor(i / w);
+        if (col > 1 && col < w - 2 && row > 1 && row < h - 2) continue;
+        if (options.backgroundType === "grid_mat") {
+          // Printed mat lines give every border cell a rim gradient, so colour
+          // (chroma + a generous luminance envelope for shading) is the only
+          // valid filter here.
+          const chromaDist = Math.hypot(
+            f.wallLab[1] - rawBoardRef[1],
+            f.wallLab[2] - rawBoardRef[2],
+          );
+          if (chromaDist >= 0.06) continue;
+          if (f.wallLab[0] < rawBoardRef[0] - 0.32) continue;
+        } else {
+          if (f.rimGrad > RIM_FREE_MAX) continue;
+          if (labDist(f.wallLab, rawBoardRef) >= 0.16) continue;
+        }
+      } else {
+        // Bare cells only: rim-free (no moulded ring) and board-coloured (not a
+        // dark motif whose side wall also reads as rim-free).
+        if (f.rimGrad > RIM_FREE_MAX) continue;
+        if (labDist(f.wallLab, rawBoardRef) >= 0.16) continue;
+      }
       const x = (i % w) / Math.max(1, w - 1) - 0.5;
       const y = Math.floor(i / w) / Math.max(1, h - 1) - 0.5;
       n0++;
@@ -858,6 +1744,85 @@ export function resolveBoardGrid(
       const hasRim = f.rimGrad > rimThreshold;
       occupied[i] = dist > colorThreshold || hasRim ? 1 : 0;
     }
+    // A cutting mat's printed grid lines give every background cell a strong
+    // rim gradient, so the raw classifier fills the entire mat with phantom
+    // beads. Flood-fill from the four borders through cells that sit close to
+    // the background colour: printed lines are thin and their cell mean is
+    // still background, while a white bead inside a closed silhouette is
+    // unreachable from the border and survives.
+    if (options.backgroundType === "grid_mat") {
+      const reached = new Uint8Array(n);
+      const queue: number[] = [];
+      // A printed mat line gives a cell a rim gradient but its trimmed mean is
+      // still the mat colour and it has no centre-hole shadow. A real bead --
+      // including an unclosed white H1 on the outer edge -- blocks the flood
+      // either through a clear colour step or through the hole + closed rim
+      // signature. Inside the piece, the closed silhouette makes white beads
+      // unreachable from the border anyway, so this only protects white beads
+      // sitting on an open outer edge.
+      // A real bead leaves a hole/rim signature or a clear colour step. A step
+      // shadow on the mat only darkens it and leaves its hue untouched, so a
+      // cell that got darker without changing chroma or showing a true bead's
+      // hole+rim must stay passable. Without this, the seam of a 28% step
+      // shadow produced a ~-0.085 luminance residual and leaked ~3.6% phantom
+      // beads along the boundary.
+      const hasBeadSignature = (idx: number): boolean => {
+        const f = features[idx];
+        const holeDrop = f.wallLab[0] - f.holeL;
+        return (
+          f.wallVar < 0.02 &&
+          Number.isFinite(holeDrop) &&
+          holeDrop > 0.04 &&
+          f.rimGrad > 0.032
+        );
+      };
+      const isShadowedMat = (idx: number): boolean => {
+        if (hasBeadSignature(idx)) return false;
+        const f = features[idx];
+        const dl = f.wallLab[0] - localBoardL[idx];
+        const chromaDist = Math.hypot(
+          f.wallLab[1] - boardRef[1],
+          f.wallLab[2] - boardRef[2],
+        );
+        // A first-order plane tilts downward into a step shadow, so an unshaded
+        // mat cell just above the seam can sit slightly *brighter* than the
+        // fitted plane (dl > 0.035) while still matching the raw mat colour.
+        // Accept it as mat unless it shows a true bead's hole+rim signature.
+        const nearRawL = Math.abs(f.wallLab[0] - rawBoardRef[0]) <= 0.045;
+        return chromaDist < 0.032 && ((dl <= 0.035 && dl >= -0.22) || nearRawL);
+      };
+      const solidBead = (idx: number): boolean => {
+        if (isShadowedMat(idx)) return false;
+        if (hasBeadSignature(idx)) return true;
+        return cellDist(idx) > colorThreshold * 1.15;
+      };
+      const passable = (idx: number) =>
+        isShadowedMat(idx) ||
+        (cellDist(idx) <= colorThreshold * 1.35 && !solidBead(idx));
+      const seed = (idx: number) => {
+        if (reached[idx] || !passable(idx)) return;
+        reached[idx] = 1;
+        queue.push(idx);
+      };
+      for (let x = 0; x < w; x++) {
+        seed(x);
+        seed((h - 1) * w + x);
+      }
+      for (let y = 0; y < h; y++) {
+        seed(y * w);
+        seed(y * w + w - 1);
+      }
+      for (let head = 0; head < queue.length; head++) {
+        const idx = queue[head];
+        const x = idx % w;
+        const y = Math.floor(idx / w);
+        if (x > 0) seed(idx - 1);
+        if (x < w - 1) seed(idx + 1);
+        if (y > 0) seed(idx - w);
+        if (y < h - 1) seed(idx + w);
+      }
+      for (let i = 0; i < n; i++) if (reached[i]) occupied[i] = 0;
+    }
   } else {
     // The sign that means "bare peg" on this board, as a multiplier. If pegs are
     // bright, a bead's centre is darker than its wall, so a bead's signed drop
@@ -934,6 +1899,27 @@ export function resolveBoardGrid(
   if (options.emptySeedCells) {
     for (const idx of options.emptySeedCells) {
       if (idx >= 0 && idx < n) occupied[idx] = 0;
+    }
+  }
+  // Watermark boxes are supplied as normalised rectangles. Everything inside
+  // them is background: platform text must never become a phantom bead row.
+  if (options.watermarkRegions?.length) {
+    for (let j = 0; j < h; j++) {
+      const ny = (j + 0.5) / h;
+      for (let i = 0; i < w; i++) {
+        const nx = (i + 0.5) / w;
+        for (const r of options.watermarkRegions) {
+          if (
+            nx >= Math.min(r[0], r[2]) &&
+            nx <= Math.max(r[0], r[2]) &&
+            ny >= Math.min(r[1], r[3]) &&
+            ny <= Math.max(r[1], r[3])
+          ) {
+            occupied[j * w + i] = 0;
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -1014,6 +2000,89 @@ export function resolveBoardGrid(
     }
     aOffset = da / m;
     bOffset = db / m;
+  } else if (
+    options.autoWhiteBalance !== false &&
+    (options.autoWhiteBalance === true || kind === "ironed_piece")
+  ) {
+    // No hand-placed anchors: estimate the indoor lamp cast from the VLM's
+    // intrinsic palette and/or a near-neutral background. Clamped hard (0.06
+    // in Oklab) because an over-correction is worse than the cast: it turns
+    // every orange into red and every cream into yellow.
+    const entries = (options.dominantColors ?? [])
+      .map((prior) => ({ prior, target: priorTargetLab(prior) }))
+      .filter(
+        (
+          e,
+        ): e is {
+          prior: DominantColorPrior;
+          target: [number, number, number];
+        } => !!e.target,
+      );
+    const estA: number[] = [];
+    const estB: number[] = [];
+    const neutralL: number[] = [];
+    for (const { target } of entries) {
+      let bestI = -1;
+      let bestD = Infinity;
+      for (let i = 0; i < n; i++) {
+        if (!occupied[i]) continue;
+        const d = labDist(features[i].wallLab, target);
+        if (d < bestD) {
+          bestD = d;
+          bestI = i;
+        }
+      }
+      if (bestI >= 0 && bestD < 0.16) {
+        estA.push(target[1] - features[bestI].wallLab[1]);
+        estB.push(target[2] - features[bestI].wallLab[2]);
+        // Near-white / near-black priors (H1 / H7 or any neutral hex) also pin
+        // the luminance offset, which a warm lamp shifts on mid-tones.
+        const chroma = Math.hypot(target[1], target[2]);
+        if (chroma < 0.06 && (target[0] > 0.93 || target[0] < 0.2)) {
+          neutralL.push(target[0] - flat[bestI]);
+        }
+      }
+    }
+    const medianOf = (values: number[]) => {
+      const sorted = values.slice().sort((a, b) => a - b);
+      return sorted[Math.floor(sorted.length / 2)];
+    };
+    const clampOffset = (v: number) => Math.max(-0.06, Math.min(0.06, v));
+    const castA = clampOffset(-(options.lightingCast?.aOffset ?? 0));
+    const castB = clampOffset(-(options.lightingCast?.bOffset ?? 0));
+    const hasCast = Math.abs(castA) > 1e-4 || Math.abs(castB) > 1e-4;
+    if (estA.length) {
+      aOffset = clampOffset(medianOf(estA));
+      bOffset = clampOffset(medianOf(estB));
+      if (hasCast) {
+        aOffset = clampOffset(aOffset * 0.75 + castA * 0.25);
+        bOffset = clampOffset(bOffset * 0.75 + castB * 0.25);
+      }
+      if (neutralL.length) {
+        lOffset = Math.max(-0.08, Math.min(0.08, medianOf(neutralL)));
+      }
+    } else if (hasCast) {
+      aOffset = castA;
+      bOffset = castB;
+    }
+    // A near-neutral plain table is itself a white reference: its own chroma
+    // *is* the lamp cast. Use it as the primary estimate when the VLM gave no
+    // usable colours, or as a gentle second vote when it did so a single
+    // mismatched prior cannot dominate.
+    if (options.backgroundType !== "grid_mat") {
+      const chroma = Math.hypot(rawBoardRef[1], rawBoardRef[2]);
+      if (chroma > 0.004 && chroma < 0.14) {
+        const bgA = clampOffset(-rawBoardRef[1]);
+        const bgB = clampOffset(-rawBoardRef[2]);
+        if (estA.length) {
+          aOffset = clampOffset(aOffset * 0.75 + bgA * 0.25);
+          bOffset = clampOffset(bOffset * 0.75 + bgB * 0.25);
+        } else {
+          aOffset = bgA;
+          bOffset = bgB;
+        }
+      }
+    }
   }
 
   const corrected: [number, number, number][] = new Array(n);
@@ -1027,12 +2096,18 @@ export function resolveBoardGrid(
   }
 
   const allowed = options.allowedPaletteIds;
+  const preferred = priorPaletteIds(options.dominantColors, allowed);
   const cache: number[] = new Array(n);
   const grid: number[] = new Array(n).fill(EMPTY_CELL);
   const distances = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     if (!occupied[i]) continue;
-    const { id, distance } = nearestPalette(corrected[i], allowed, cache);
+    const { id, distance } = nearestPalette(
+      corrected[i],
+      allowed,
+      cache,
+      preferred,
+    );
     grid[i] = id;
     distances[i] = distance;
   }

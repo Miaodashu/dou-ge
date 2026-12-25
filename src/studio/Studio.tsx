@@ -10,7 +10,6 @@ import {
   ArrowRight,
   PenLine,
   Layers,
-  Sparkles,
   KeyRound,
   FileUp,
   Star,
@@ -48,7 +47,6 @@ import { BoardScan } from "./BoardScan";
 import { Canvas } from "./Canvas";
 import { Output, Follow, Prepare, Store } from "./Make";
 import { AI, canConfigureAI } from "./AI";
-import { AIStudio } from "./AIStudio";
 import { Lab } from "./Lab";
 import orbitExample from "../assets/workbench-orbit.png?inline";
 import "./studio.css";
@@ -57,7 +55,6 @@ import "./reference-neo.css";
 const nav = [
   ["首页", House],
   ["创作", Plus],
-  ["AI 创作", Sparkles],
   ["作品库", FolderOpen],
   ["豆仓", Boxes],
   ["数据实验室", FlaskConical],
@@ -68,11 +65,16 @@ const actions = [
   ["小挂件", KeyRound, "16–36 格"],
   ["自由绘制", PenLine, "空白画布"],
   ["垫图描绘", Layers, "对照原图"],
-  ["AI 创作", Sparkles, "灵感草稿"],
+  ["实拍还原", ScanLine, "成品与垫板"],
 ] as const;
 function route() {
   try {
-    return decodeURIComponent(window.location.hash.slice(1) || "首页");
+    const name = decodeURIComponent(window.location.hash.slice(1) || "首页");
+    if (name === "AI 创作") {
+      window.history.replaceState(null, "", "#首页");
+      return "首页";
+    }
+    return name;
   } catch {
     return "首页";
   }
@@ -273,7 +275,9 @@ export function Studio() {
         v.origin === filter ||
         (filter === "缺豆" && missing(v)) ||
         (filter === "收藏" && v.star)) &&
-      (v.name + " " + v.tags).toLowerCase().includes(q.toLowerCase()) &&
+      (v.name + " " + v.tags + " " + (v.origin ?? ""))
+        .toLowerCase()
+        .includes(q.toLowerCase()) &&
       (!size || size === v.cfg.w + "×" + v.cfg.h) &&
       (!color ||
         stats(v.grid).some(([id]) => codes[id] === color.toUpperCase())),
@@ -291,18 +295,9 @@ export function Studio() {
       导入作品
     </button>
   );
-  // The photo-recovery wizard lives next to the import entry, not inside the
-  // "创作方式" group: that group is capped at exactly five buttons by design
-  // (and by tests/studio.spec.js), and photo recovery is a different axis --
-  // it starts from a finished board rather than from a target picture.
-  const scanStart = (
-    <button className="line5" onClick={() => T({})}>
-      <ScanLine />
-      实拍还原
-    </button>
-  );
+  // The photo-recovery wizard is one of the five workbench entry points now.
   const start = (kind: string) =>
-    kind === "AI 创作" ? go("AI 创作") : A({ kind });
+    kind === "实拍还原" ? T({}) : A({ kind });
   const desk = p && { ...shared, p, update: save };
   if (!ready) return <div className="page5">正在打开工作室…</div>;
   return (
@@ -344,11 +339,6 @@ export function Studio() {
                 </button>
               ))}
             </div>
-            {canConfigureAI && (
-              <button onClick={() => I("创作")}>
-                <Sparkles /> AI
-              </button>
-            )}
             <button className="solid5" onClick={() => O(true)}>
               <Download />
               导出
@@ -402,11 +392,6 @@ export function Studio() {
                     <span className="navFull5">{n}</span>
                     <span className="navShort5">实验室</span>
                   </>
-                ) : n === "AI 创作" ? (
-                  <>
-                    <span className="navFull5">AI 创作</span>
-                    <span className="navShort5">AI</span>
-                  </>
                 ) : (
                   n
                 )}
@@ -418,9 +403,7 @@ export function Studio() {
             </small>
           </nav>
           <div className="stage5" key={page}>
-            {page === "AI 创作" ? (
-              <AIStudio onCreate={create} db={db} />
-            ) : page === "豆仓" ? (
+            {page === "豆仓" ? (
               <Store {...shared} />
             ) : page === "数据实验室" ? (
               <Lab {...shared} />
@@ -438,13 +421,9 @@ export function Studio() {
                         </p>
                       </div>
                       {home ? (
-                        <div className="flow5">
-                          {scanStart}
-                          {upload}
-                        </div>
+                        <div className="flow5">{upload}</div>
                       ) : (
                         <div className="flow5">
-                          {scanStart}
                           <span className="wideUpload5">{upload}</span>
                         </div>
                       )}
@@ -594,11 +573,12 @@ export function Studio() {
                   <>
                     <h1>设置</h1>
                     <div className="panel5">
-                      <h2>AI 创作</h2>
+                      <h2>AI 实拍还原服务</h2>
                       {canConfigureAI ? (
                         <>
                           <p>
-                            可选连接自己的图像服务。未配置时可使用离线演示。
+                            可选连接自己的多模态 AI 服务，用于实拍图的视觉分析与原图正交重绘；
+                            未配置时仍可使用完全离线的本机自动锁相识别。
                           </p>
                           <button className="solid5" onClick={() => I("设置")}>
                             配置 AI 服务
@@ -607,7 +587,7 @@ export function Studio() {
                       ) : (
                         <p>
                           此处为静态预览，不接受 API
-                          Key，也不会外发提示词或参考图。要连接图像服务，请在本机运行完整项目。
+                          Key，也不会外发照片或提示词。要连接 AI 服务，请在本机运行完整项目。
                         </p>
                       )}
                     </div>
@@ -689,6 +669,10 @@ export function Studio() {
                         "已完成",
                         "导入",
                         "实拍还原",
+                        ...(works.some((w) => w.origin === "AI 创作") ||
+                        filter === "AI 创作"
+                          ? ["AI 创作"]
+                          : []),
                         "缺豆",
                       ].map((s) => (
                         <button
@@ -866,29 +850,9 @@ export function Studio() {
       )}
       {canConfigureAI && ai && (
         <AI
-          settings={ai === "设置"}
-          settingsOnly={ai === "设置"}
-          reference={p?.ref}
+          settings
+          settingsOnly
           close={() => I(undefined)}
-          apply={(url, trace) => {
-            if (trace && p) {
-              if (p.ref && !confirm("更换当前垫图？豆稿保持不变。")) return;
-              save({
-                ...p,
-                stage: "创作",
-                ref: url,
-                layer: layer(),
-                keep: false,
-              });
-            } else
-              A({
-                kind: trace ? "垫图描绘" : "AI 创作",
-                url,
-                fromAI: true,
-                name: "AI 草稿",
-              });
-            I(undefined);
-          }}
         />
       )}
       {(message || deleted) && (

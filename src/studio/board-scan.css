@@ -44,6 +44,24 @@
   border: 1px solid #ffc9c9;
 }
 
+.scan-ai-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.02);
+  min-width: 0;
+}
+
+.scan-ai-bar button {
+  min-height: 32px;
+  white-space: nowrap;
+}
+
 /* --- step 1 ------------------------------------------------------------- */
 
 .scan-drop {
@@ -370,6 +388,73 @@
 }
 
 .scan-spell button {
+  min-height: 32px;
+  white-space: nowrap;
+}
+
+.scan-import5 {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+/* --- overlay comparison -------------------------------------------------- */
+
+.scan-overlay {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.scan-overlay-stack {
+  position: relative;
+  display: grid;
+  width: 100%;
+  max-width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #10131a;
+  min-width: 0;
+}
+
+.scan-overlay-stack > img {
+  grid-area: 1 / 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  border-radius: 8px;
+}
+
+.scan-overlay-layer {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  transition: opacity 60ms linear;
+}
+
+.scan-overlay-layer .scan-grid {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  border-radius: 8px;
+}
+
+.scan-overlay-controls {
+  flex-wrap: wrap;
+}
+
+.scan-overlay-controls button {
   min-height: 32px;
   white-space: nowrap;
 }
