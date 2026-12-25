@@ -1,0 +1,326 @@
+/* workbench-ux: new-work hints, canvas rulers, perspective warp and export overview. */
+
+/* New-work field hints: compact one/two-line notes outside the <label> so the
+   control keeps its exact accessible name. */
+.uxFieldHint5 {
+  display: block;
+  margin: -4px 0 2px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #52627a;
+  overflow-wrap: anywhere;
+}
+
+.studio5 .sample5 {
+  position: relative;
+}
+
+.uxDirtyBadge5 {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: #fff3d8;
+  color: #8a5a08;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  pointer-events: none;
+}
+
+.uxFrameToggle5 {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  min-height: 32px !important;
+  min-width: 0 !important;
+  padding: 4px 9px !important;
+  font-size: 12px;
+}
+.studio5 .uxFrameToggle5,
+.studio5[data-palette="reference-neo"] .uxFrameToggle5 {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--edge);
+  color: var(--ink);
+}
+.studio5 .uxFrameToggle5:enabled:hover,
+.studio5[data-palette="reference-neo"] .uxFrameToggle5:enabled:hover {
+  background: #ffffff;
+  border-color: var(--edge);
+  color: var(--ink);
+}
+
+.uxFramePreview5 {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.uxDirtyHint5 {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: #fff3d8;
+  color: #7a4f06;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Canvas rulers: fixed to the viewport edges, never intercepting paint or pinch. */
+.studio5 .viewport5 {
+  position: relative;
+}
+.studio5 .viewport5.uxRulersOn5 {
+  padding: 22px 0 0 22px;
+}
+.studio5 .uxRuler5 {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: #f7f9f8e8;
+}
+.studio5 .uxRulerTop5 {
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 22px;
+  border-bottom: 1px solid var(--edge);
+}
+.studio5 .uxRulerLeft5 {
+  top: 0;
+  left: 0;
+  width: 22px;
+  height: 100%;
+  border-right: 1px solid var(--edge);
+}
+.studio5 .uxRulerCorner5 {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 3;
+  width: 22px;
+  height: 22px;
+  pointer-events: none;
+  background: #f7f9f8;
+  border-right: 1px solid var(--edge);
+  border-bottom: 1px solid var(--edge);
+}
+.uxCoord5 {
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: #eef3f2;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 710px) {
+  .studio5 .viewport5.uxRulersOn5 {
+    padding: 18px 0 0 18px;
+  }
+  .studio5 .uxRulerTop5 {
+    height: 18px;
+  }
+  .studio5 .uxRulerLeft5 {
+    width: 18px;
+  }
+  .studio5 .uxRulerCorner5 {
+    width: 18px;
+    height: 18px;
+  }
+}
+
+/* Four-corner perspective warp dialog. */
+.uxWarp5 {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.uxWarp5 p {
+  margin: 0;
+}
+.uxWarpStage5 {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  max-height: 58vh;
+  padding: 8px;
+  border-radius: 12px;
+  background: #e9eeec;
+  overflow: hidden;
+}
+.uxWarpCanvas5 {
+  display: block;
+  max-width: 100%;
+  max-height: 56vh;
+  width: auto;
+  height: auto;
+  touch-action: none;
+  cursor: grab;
+  image-rendering: pixelated;
+}
+.uxWarpCanvas5:active {
+  cursor: grabbing;
+}
+.uxWarpLoupe5 {
+  position: absolute;
+  z-index: 4;
+  width: 112px;
+  height: 112px;
+  border: 2px solid #225ccc;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 8px 24px #10204040;
+  pointer-events: none;
+}
+.uxWarpLoupeTL5 {
+  top: 10px;
+  left: 10px;
+}
+.uxWarpLoupeBR5 {
+  right: 10px;
+  bottom: 10px;
+}
+
+/* Export dialog: overview + paginated single board, plain-language action cards. */
+.uxOutput5 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(260px, 0.92fr);
+  gap: 16px;
+  align-items: start;
+  min-width: 0;
+}
+.uxOutputPreview5,
+.uxOutputSide5 {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.uxPreviewSwitch5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.uxOverviewWrap5,
+.uxSingleWrap5 {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 10px;
+  border-radius: 12px;
+  background: #f1f4f3;
+  overflow: hidden;
+  min-width: 0;
+}
+.uxSingleWrap5 {
+  align-items: stretch;
+}
+.uxSingleWrap5 > .stack5 {
+  width: 100%;
+  min-width: 0;
+}
+.uxOverview5,
+.uxSingle5 {
+  display: block;
+  max-width: 100%;
+  max-height: 46vh;
+  width: auto;
+  height: auto;
+  image-rendering: pixelated;
+  cursor: pointer;
+}
+.uxSingle5 {
+  margin: 0 auto;
+  cursor: default;
+}
+.uxBoardPills5 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.studio5 .uxBoardPills5 button {
+  min-width: 42px;
+  min-height: 36px;
+  padding: 5px 9px;
+  font-size: 13px;
+}
+.uxExportSection5 {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.uxExportSection5 h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: #42516b;
+}
+.uxExportGrid5 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.studio5 .uxExportBtn5 {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  min-height: 52px;
+  padding: 9px 11px;
+  text-align: left;
+  white-space: normal;
+}
+.uxExportBtn5 b {
+  font-size: 13.5px;
+  line-height: 1.35;
+}
+.uxExportBtn5 small {
+  font-size: 11.5px;
+  line-height: 1.35;
+  font-weight: 400;
+  color: #52627a;
+  overflow-wrap: anywhere;
+}
+.studio5 .uxExportBtn5.solid5:not(:disabled) small,
+.studio5 .uxExportBtn5.solid5:enabled:hover small,
+.studio5[data-palette="reference-neo"] .uxExportBtn5.solid5:not(:disabled) small,
+.studio5[data-palette="reference-neo"] .uxExportBtn5.solid5:enabled:hover small {
+  color: rgba(255, 255, 255, 0.92);
+}
+.uxExportNote5 {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #52627a;
+}
+.uxOutput5 p {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 710px) {
+  .uxOutput5 {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .uxExportGrid5 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .uxOverview5,
+  .uxSingle5 {
+    max-height: 36vh;
+  }
+}

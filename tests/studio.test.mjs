@@ -251,3 +251,266 @@ test("stockedPaletteIds, perceptual shortage substitute, and extended config per
   assert.equal(imported.cfg.dither, 40);
   assert.deepEqual(imported.cfg.allowed, stocked);
 });
+
+async function bundleStudio(entry) {
+  const { outputFiles } = buildSync({
+    entryPoints: [entry],
+    format: "esm",
+    bundle: true,
+    write: false,
+    jsx: "automatic",
+    loader: { ".css": "empty" },
+  });
+  return import(
+    "data:text/javascript;base64," +
+      Buffer.from(outputFiles[0].contents).toString("base64")
+  );
+}
+
+test("workbench-ux: config dirty detection covers every conversion parameter", async () => {
+  const { cfgEquals, frameEquals } = await bundleStudio("src/studio/NewWork.tsx");
+  const base = m.config(24);
+  assert.equal(cfgEquals(base, { ...base, frame: { ...base.frame } }), true);
+  assert.equal(
+    cfgEquals({ ...base, allowed: [1, 2] }, { ...base, allowed: [1, 2] }),
+    true,
+  );
+  assert.equal(cfgEquals(base, { ...base, w: 16 }), false);
+  assert.equal(cfgEquals(base, { ...base, max: 32 }), false);
+  assert.equal(cfgEquals(base, { ...base, remove: false }), false);
+  assert.equal(cfgEquals(base, { ...base, bgTolerance: 40 }), false);
+  assert.equal(cfgEquals(base, { ...base, minBeads: 3 }), false);
+  assert.equal(cfgEquals(base, { ...base, dither: 20 }), false);
+  assert.equal(cfgEquals(base, { ...base, ink: 80 }), false);
+  assert.equal(cfgEquals(base, { ...base, allowed: [1, 2] }), false);
+  assert.equal(
+    cfgEquals({ ...base, allowed: [1, 2] }, { ...base, allowed: [2, 1] }),
+    false,
+  );
+  assert.equal(
+    frameEquals(base.frame, { ...base.frame, zoom: 1.2 }),
+    false,
+  );
+  assert.equal(
+    frameEquals(base.frame, { ...base.frame, x: 0.4 }),
+    false,
+  );
+  assert.equal(
+    frameEquals(base.frame, { ...base.frame, angle: 15 }),
+    false,
+  );
+});
+
+test("workbench-ux: ruler labels thin out without overlapping at any zoom", async () => {
+  const { rulerStep, rulerLabels } = await bundleStudio("src/studio/Canvas.tsx");
+  assert.equal(rulerStep(30), 1);
+  assert.equal(rulerStep(22), 1);
+  assert.equal(rulerStep(10), 5);
+  assert.equal(rulerStep(5.6), 5);
+  assert.equal(rulerStep(5.5), 10);
+  assert.equal(rulerStep(3), 10);
+  assert.equal(rulerStep(2), 20);
+  assert.ok(rulerStep(0.8) >= 20);
+  const dense = rulerLabels(24, 30);
+  assert.deepEqual(dense, Array.from({ length: 24 }, (_, i) => i));
+  for (const [count, cellPx] of [
+    [52, 8],
+    [96, 3.65],
+    [128, 2.1],
+    [96, 1.2],
+  ]) {
+    const labels = rulerLabels(count, cellPx);
+    assert.ok(labels.includes(0), "first column must be labelled");
+    assert.ok(labels.length >= 2);
+    for (let i = 1; i < labels.length; i++) {
+      assert.ok(
+        (labels[i] - labels[i - 1]) * cellPx >= 22,
+        `overlap at ${count}/${cellPx}: ${labels[i - 1]} -> ${labels[i]}`,
+      );
+    }
+    assert.ok(labels.every((i) => i >= 0 && i < count));
+  }
+});
+
+test("workbench-ux: rulerStep guards zero, negative, NaN and infinite cell widths", async () => {
+  const { rulerStep, rulerLabels } = await bundleStudio("src/studio/Canvas.tsx");
+  assert.equal(rulerStep(0), 10);
+  assert.equal(rulerStep(-5), 10);
+  assert.equal(rulerStep(NaN), 10);
+  assert.equal(rulerStep(Infinity), 10);
+  assert.deepEqual(rulerLabels(0, 0), []);
+  assert.ok(rulerLabels(96, NaN).includes(0));
+});
+
+test("workbench-ux: rotating the warp quad clockwise keeps corners upright and convex", async () => {
+  const { rotateQuadClockwise, rectifyQuadRgba } = await bundleStudio(
+    "src/studio/RefQuadWarp.tsx",
+  );
+  const { isConvexClockwiseQuad } = await bundleStudio(
+    "src/algorithm/board-scan.ts",
+  );
+  const { rotateRgba90Clockwise } = await bundleStudio(
+    "src/algorithm/image-rotate.ts",
+  );
+  const corners = [
+    { x: 0, y: 0 },
+    { x: 19, y: 0 },
+    { x: 19, y: 9 },
+    { x: 0, y: 9 },
+  ];
+  const rotatedCorners = rotateQuadClockwise(corners, 10);
+  // Old bottom-left becomes the new top-left, and every corner shifts to the
+  // next clockwise quadrant so the quad still starts at TL in the rotated image.
+  assert.deepEqual(rotatedCorners, [
+    { x: 0, y: 0 },
+    { x: 9, y: 0 },
+    { x: 9, y: 19 },
+    { x: 0, y: 19 },
+  ]);
+  assert.equal(isConvexClockwiseQuad(rotatedCorners), true);
+
+  // Asymmetric 20x10 source: TL red, TR green, BR yellow, BL blue.
+  const sw = 20,
+    sh = 10;
+  const rgba = new Uint8ClampedArray(sw * sh * 4);
+  const put = (x0, y0, r, g, b) => {
+    for (let y = y0; y < y0 + 5; y++)
+      for (let x = x0; x < x0 + 10; x++) {
+        const o = (y * sw + x) * 4;
+        rgba[o] = r;
+        rgba[o + 1] = g;
+        rgba[o + 2] = b;
+        rgba[o + 3] = 255;
+      }
+  };
+  put(0, 0, 255, 0, 0);
+  put(10, 0, 0, 255, 0);
+  put(10, 5, 255, 255, 0);
+  put(0, 5, 0, 0, 255);
+  const rot = rotateRgba90Clockwise(rgba, sw, sh);
+  assert.equal(rot.width, 10);
+  assert.equal(rot.height, 20);
+  const out = rectifyQuadRgba(
+    rot.rgba,
+    rot.width,
+    rot.height,
+    10,
+    20,
+    rotatedCorners,
+  );
+  const px = (cx, cy) => {
+    const x = Math.floor((cx + 0.5) * out.cellPx);
+    const y = Math.floor((cy + 0.5) * out.cellPx);
+    const o = (y * out.width + x) * 4;
+    return [out.rgba[o], out.rgba[o + 1], out.rgba[o + 2]];
+  };
+  // The rectified result stays upright: old BL (blue) is now at top-left.
+  assert.deepEqual(px(1, 1), [0, 0, 255]);
+  assert.deepEqual(px(8, 1), [255, 0, 0]);
+  assert.deepEqual(px(8, 18), [0, 255, 0]);
+  assert.deepEqual(px(1, 18), [255, 255, 0]);
+});
+
+test("workbench-ux: perspective rectification keeps the canvas aspect and bounds memory", async () => {
+  const {
+    refWarpOutputSize,
+    rectifyQuadRgba,
+    defaultQuadCorners,
+    rememberRefWarp,
+    recallRefWarp,
+    refWarpMemorySize,
+    resetRefWarpMemory,
+  } = await bundleStudio("src/studio/RefQuadWarp.tsx");
+  for (const [w, h] of [
+    [16, 24],
+    [24, 16],
+    [29, 29],
+    [96, 96],
+  ]) {
+    const out = refWarpOutputSize(w, h);
+    assert.equal(out.width, w * out.cellPx);
+    assert.equal(out.height, h * out.cellPx);
+    assert.ok(out.width / out.height === w / h);
+    assert.ok(out.cellPx >= 8 && out.cellPx <= 24);
+  }
+  const sw = 80,
+    sh = 120;
+  const rgba = new Uint8ClampedArray(sw * sh * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 200;
+    rgba[i + 1] = 80;
+    rgba[i + 2] = 40;
+    rgba[i + 3] = 255;
+  }
+  const corners = defaultQuadCorners(sw, sh);
+  const warped = rectifyQuadRgba(rgba, sw, sh, 16, 24, corners);
+  assert.equal(warped.width, 16 * warped.cellPx);
+  assert.equal(warped.height, 24 * warped.cellPx);
+  assert.equal(warped.width / warped.height, 16 / 24);
+  assert.equal(warped.rgba.length, warped.width * warped.height * 4);
+  assert.equal(warped.rgba[0], 200);
+
+  resetRefWarpMemory();
+  assert.equal(refWarpMemorySize(), 0);
+  const makeEntry = (i) => ({
+    rawUrl: "raw-" + i,
+    warpedUrl: "warped-" + i,
+    corners,
+    rotationSteps: 0,
+  });
+  for (let i = 0; i < 10; i++) rememberRefWarp("work-" + i, makeEntry(i));
+  assert.equal(refWarpMemorySize(), 8);
+  assert.equal(recallRefWarp("work-0"), undefined);
+  assert.equal(recallRefWarp("work-1"), undefined);
+  assert.equal(recallRefWarp("work-2").warpedUrl, "warped-2");
+  // Recalling work-2 made it the most recent, so work-3 is next to evict.
+  rememberRefWarp("work-10", makeEntry(10));
+  assert.equal(refWarpMemorySize(), 8);
+  assert.equal(recallRefWarp("work-3"), undefined);
+  assert.equal(recallRefWarp("work-2").warpedUrl, "warped-2");
+  assert.equal(recallRefWarp("work-10").warpedUrl, "warped-10");
+  resetRefWarpMemory();
+});
+
+test("workbench-ux: export board cuts and badge visibility handle normal and extreme splits", async () => {
+  const { exportBoardPlan } = await bundleStudio("src/studio/Make.tsx");
+  const mkPart = (sx, sy, cols, rows) =>
+    Array.from(
+      { length: cols * rows },
+      (_, i) => (sy + Math.floor(i / cols)) * 96 + sx + (i % cols),
+    );
+  const parts4 = [
+    mkPart(0, 0, 52, 52),
+    mkPart(52, 0, 44, 52),
+    mkPart(0, 52, 52, 44),
+    mkPart(52, 52, 44, 44),
+  ];
+  const plan = exportBoardPlan(96, 96, 52, 52, parts4, 400, 400);
+  assert.deepEqual(plan.vertical, [52]);
+  assert.deepEqual(plan.horizontal, [52]);
+  assert.deepEqual(
+    plan.badges.map((b) => b.label),
+    ["P1", "P2", "P3", "P4"],
+  );
+  assert.ok(plan.badges.every((b) => b.showBadge));
+  const tiny = exportBoardPlan(
+    96,
+    96,
+    8,
+    8,
+    Array.from({ length: 144 }, () => [0]),
+    400,
+    400,
+  );
+  assert.equal(tiny.vertical.length, 11);
+  assert.equal(tiny.horizontal.length, 11);
+  assert.ok(tiny.badges.every((b) => !b.showBadge));
+  const parts4Small = [
+    mkPart(0, 0, 48, 48),
+    mkPart(48, 0, 48, 48),
+    mkPart(0, 48, 48, 48),
+    mkPart(48, 48, 48, 48),
+  ];
+  const smallCanvas = exportBoardPlan(96, 96, 48, 48, parts4Small, 40, 40);
+  assert.ok(smallCanvas.badges.every((b) => !b.showBadge));
+});

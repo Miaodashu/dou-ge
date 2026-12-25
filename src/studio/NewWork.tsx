@@ -10,7 +10,7 @@ import { connectShort, focusFrame } from "../algorithm/pendant";
 import { structure } from "../algorithm/structure";
 import { autoTrimSubjectFrame } from "../algorithm/craft-harness";
 import { pendantPrint } from "../algorithm/pendant-print";
-import { modes, stats, full, colors } from "../render/render";
+import { modes, stats, full, colors, drawFrame } from "../render/render";
 import {
   config,
   createWork,
@@ -26,6 +26,101 @@ import {
 } from "./model";
 import { Popup, NumberBox, Preview, Range, pickFile } from "./common";
 import { SizeAdvice } from "./SizeAdvice";
+import {
+  RefQuadWarp,
+  forgetRefWarp,
+  recallRefWarp,
+  rememberRefWarp,
+} from "./RefQuadWarp";
+import "./workbench-ux.css";
+
+export function frameEquals(a: Config["frame"], b: Config["frame"]) {
+  return (
+    (a.zoom ?? 1) === (b.zoom ?? 1) &&
+    (a.x ?? 0.5) === (b.x ?? 0.5) &&
+    (a.y ?? 0.5) === (b.y ?? 0.5) &&
+    (a.angle ?? 0) === (b.angle ?? 0)
+  );
+}
+
+function sameAllowed(a: number[] | undefined, b: number[] | undefined) {
+  const x = a ?? [],
+    y = b ?? [];
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+}
+
+export function cfgEquals(a: Config, b: Config) {
+  return (
+    a.w === b.w &&
+    a.h === b.h &&
+    a.max === b.max &&
+    a.ink === b.ink &&
+    a.remove === b.remove &&
+    (a.bgTolerance ?? 0) === (b.bgTolerance ?? 0) &&
+    !!a.snap === !!b.snap &&
+    (a.minBeads ?? 0) === (b.minBeads ?? 0) &&
+    (a.dither ?? 0) === (b.dither ?? 0) &&
+    !!a.outline === !!b.outline &&
+    !!a.shadows === !!b.shadows &&
+    !!a.local === !!b.local &&
+    !!a.mini === !!b.mini &&
+    sameAllowed(a.allowed, b.allowed) &&
+    frameEquals(a.frame, b.frame)
+  );
+}
+
+function FramePreview({
+  img,
+  frame,
+  w,
+  h,
+}: {
+  img: HTMLImageElement;
+  frame: Config["frame"];
+  w: number;
+  h: number;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    const max = 512;
+    const ratio = w / h;
+    const cw = ratio >= 1 ? max : Math.max(32, Math.round(max * ratio));
+    const ch = ratio >= 1 ? Math.max(32, Math.round(max / ratio)) : max;
+    c.width = cw;
+    c.height = ch;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    drawFrame(c, img, frame);
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,255,255,0.55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 1; x < w; x++) {
+      const px = (x / w) * cw;
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, ch);
+    }
+    for (let y = 1; y < h; y++) {
+      const py = (y / h) * ch;
+      ctx.moveTo(0, py);
+      ctx.lineTo(cw, py);
+    }
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(34,92,204,0.75)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, cw - 2, ch - 2);
+    ctx.restore();
+  }, [img, frame, w, h]);
+  return (
+    <canvas
+      ref={ref}
+      className="uxFramePreview5"
+      aria-label="实时取景预览"
+    />
+  );
+}
 export type Draft = {
   fromAI?: boolean;
   kind: string;
@@ -67,7 +162,14 @@ export function NewWork({
     [error, E] = useState(""),
     [retryable, canRetry] = useState(false),
     [retry, bumpRetry] = useState(0),
+    [runToken, bumpRunToken] = useState(0),
+    [running, setRunning] = useState(false),
+    [decoded, setDecoded] = useState<HTMLImageElement>(),
+    [frameView, setFrameView] = useState<"live" | "draft">("live"),
+    [warpOpen, setWarpOpen] = useState(false),
     [busy, B] = useState(false);
+  const warpKey = useRef("new:" + (draft.old?.id ?? "draft"));
+  const initialStartedSrc = useRef("");
   const [result, R] = useState<{
     src: string;
     cfg: Config;
@@ -80,8 +182,12 @@ export function NewWork({
   const { w, h, frame, mini } = cfg;
   const valid = !mini || (Math.min(w, h) >= 16 && Math.max(w, h) <= 36);
   const pitchMm = (old?.spec ?? specs[0]) === specs[1] ? 5 : 2.6;
-  const current =
-    src === result?.src && result.cfg === cfg ? result : undefined;
+  const current = src === result?.src ? result : undefined;
+  const dirty = convert && !!current && !cfgEquals(current.cfg, cfg);
+  const frameDirty =
+    dirty && !!current && !frameEquals(current.cfg.frame, cfg.frame);
+  const showLive =
+    frameDirty && frameView === "live" && !!decoded;
   function set(change: Partial<Config>) {
     C({ ...cfg, ...change });
   }
@@ -92,75 +198,111 @@ export function NewWork({
       const id = ++request.current;
       const url = await imageFile(file);
       if (id !== request.current) return;
+      forgetRefWarp(warpKey.current);
+      initialStartedSrc.current = "";
       setSrc(url);
       N(file.name.replace(/\.[^.]+$/, ""));
       E("");
       canRetry(false);
+      setFrameView("live");
       C((v) => ({ ...v, frame: full }));
+      bumpRunToken((x) => x + 1);
     }, E);
   }
   useEffect(
     () => () => {
       runnerRef.current?.dispose();
       runnerRef.current = null;
+      forgetRefWarp(warpKey.current);
     },
     [],
   );
+  const traceKey = trace ? JSON.stringify(cfg) : "";
   useEffect(() => {
-    if (!src || !valid) return;
+    if (!src || !valid || blank) {
+      setRunning(false);
+      return;
+    }
+    initialStartedSrc.current = src;
     let live = true;
-    const runner = convert
-      ? (runnerRef.current ??= new Runner())
-      : null;
+    const requestCfg = cfg;
+    const runner = convert ? (runnerRef.current ??= new Runner()) : null;
     E("");
     canRetry(false);
+    setRunning(true);
     const timer = setTimeout(async () => {
       try {
         const img = await load(src);
         if (!live) return;
+        setDecoded(img);
         const [image, hash, res] = await Promise.all([
-          reference(src, cfg, img),
+          reference(src, requestCfg, img),
           digest(src),
-          runner?.run(src, cfg),
+          runner?.run(src, requestCfg),
         ]);
-        if (live)
+        if (live) {
           R({
             src,
-            cfg,
+            cfg: requestCfg,
             image,
             hash,
             grids: res?.grids || [],
             time: res?.time || 0,
             aspect: img.naturalWidth / img.naturalHeight,
           });
+          setRunning(false);
+        }
       } catch {
         if (live) {
           E("图像生成失败，可以用当前图片重试");
           canRetry(true);
+          setRunning(false);
         }
       }
     }, 65);
     return () => {
       live = false;
       clearTimeout(timer);
+      setRunning(false);
     };
-  }, [src, cfg, valid, convert, retry]);
-  const raw = current?.grids[mode],
+  }, [src, convert, blank, retry, runToken, traceKey]);
+  useEffect(() => {
+    if (
+      src &&
+      valid &&
+      !blank &&
+      !current &&
+      !running &&
+      !retryable &&
+      initialStartedSrc.current !== src
+    ) {
+      bumpRunToken((x) => x + 1);
+    }
+  }, [src, valid, blank, current, running, retryable]);
+  const activeCfg = current?.cfg ?? cfg;
+  const aw = activeCfg.w,
+    ah = activeCfg.h,
+    activeMini = !!activeCfg.mini;
+  const activeMode = current && current.grids[mode] ? mode : 7;
+  const raw = current?.grids[activeMode],
     g = convert
-      ? raw && mode === 9 && join
-        ? connectShort(raw, w, [])
+      ? raw && activeMode === 9 && join
+        ? connectShort(raw, aw, [])
         : raw
-      : Array(w * h).fill(-1);
-  const check = mini && g ? structure(g, w) : null;
-  const rawPendant = mini ? current?.grids[9] : undefined;
+      : Array(cfg.w * cfg.h).fill(-1);
+  const check = activeMini && g ? structure(g, aw) : null;
+  const rawPendant = activeMini ? current?.grids[9] : undefined;
   const printPair =
     rawPendant && current?.grids[7]
       ? {
           base: current.grids[7],
-          candidate: join ? connectShort(rawPendant, w, []) : rawPendant,
+          candidate: join ? connectShort(rawPendant, aw, []) : rawPendant,
         }
       : null;
-  const possible = valid && (blank || !!current) && !!g && !busy;
+  const canRegenerate =
+    convert && valid && !running && (dirty || !current || retryable);
+  const possible =
+    valid && (blank || !!current) && !!g && !busy && !dirty && !running;
   async function autoTrim() {
     if (!src || !valid) return;
     try {
@@ -188,7 +330,8 @@ export function NewWork({
   function apply(replace = false) {
     if (!possible || !g) return;
     B(true);
-    const n = createWork(name.trim() || "未命名作品", cfg, g, kind);
+    const useCfg = current?.cfg ?? cfg;
+    const n = createWork(name.trim() || "未命名作品", useCfg, g, kind);
     Object.assign(n, {
       join,
       layer: { ...layer(), visible: trace },
@@ -199,6 +342,18 @@ export function NewWork({
       ms: current?.time || 0,
       fingerprint: current?.hash || n.fingerprint,
     });
+    if (trace) {
+      const warp = recallRefWarp(warpKey.current);
+      if (warp && warp.warpedUrl === src) {
+        n.source = warp.rawUrl;
+        if (n.ref) {
+          rememberRefWarp(replace && old ? old.id : n.id, {
+            ...warp,
+            warpedUrl: n.ref,
+          });
+        }
+      }
+    }
     if (replace && old) {
       if (!confirm("将用新方案替换当前稿，旧稿可从历史版本恢复。")) {
         B(false);
@@ -207,12 +362,12 @@ export function NewWork({
       const r = revise(old, g);
       create({
         ...r,
-        cfg,
+        cfg: useCfg,
         mode,
         join,
         keep,
         origin:
-          old.origin === "AI 创作" ? old.origin : mini ? "小挂件" : "图片转图",
+          old.origin === "AI 创作" ? old.origin : useCfg.mini ? "小挂件" : "图片转图",
         baseline: g,
         ref: n.ref,
         source: n.source,
@@ -235,15 +390,44 @@ export function NewWork({
             ) : trace && current ? (
               <img src={current.image} />
             ) : g ? (
-              <Preview g={g} w={w} grid={blank} />
+              showLive ? (
+                <FramePreview
+                  img={decoded!}
+                  frame={cfg.frame}
+                  w={cfg.w}
+                  h={cfg.h}
+                />
+              ) : (
+                <Preview g={g} w={aw} grid={blank} />
+              )
             ) : (
-              <span>{valid ? "正在生成…" : "请调整挂件尺寸"}</span>
+              <span>
+                {valid
+                  ? running
+                    ? "正在生成…"
+                    : "请点击「重新生成图纸」"
+                  : "请调整挂件尺寸"}
+              </span>
+            )}
+            {dirty && (
+              <span className="uxDirtyBadge5">参数已改 · 待重新生成</span>
+            )}
+            {frameDirty && decoded && (
+              <button
+                type="button"
+                className="uxFrameToggle5"
+                onClick={() =>
+                  setFrameView((v) => (v === "live" ? "draft" : "live"))
+                }
+              >
+                {showLive ? "查看上次豆稿" : "查看实时取景"}
+              </button>
             )}
           </div>
           {g && (
             <p>
-              {w} × {h} 格　约 {((w * pitchMm) / 10).toFixed(1)} ×{" "}
-              {((h * pitchMm) / 10).toFixed(1)} cm　{stats(g).length} 色 ·{" "}
+              {aw} × {ah} 格　约 {((aw * pitchMm) / 10).toFixed(1)} ×{" "}
+              {((ah * pitchMm) / 10).toFixed(1)} cm　{stats(g).length} 色 ·{" "}
               {g.filter((v) => v >= 0).length} 颗
             </p>
           )}
@@ -262,8 +446,8 @@ export function NewWork({
                   pendantPrint(
                     printPair.base,
                     printPair.candidate,
-                    w,
-                    h,
+                    aw,
+                    ah,
                     colors,
                   ),
                   "text/html;charset=utf-8",
@@ -277,7 +461,7 @@ export function NewWork({
             <details>
               <summary>比较其他方案</summary>
               <div className="flow5">
-                {(mini ? [7, 9] : [6, 7, 8]).map((i) => (
+                {(activeMini ? [7, 9] : [6, 7, 8]).map((i) => (
                   <button
                     key={i}
                     aria-pressed={mode === i}
@@ -286,10 +470,10 @@ export function NewWork({
                     <Preview
                       g={
                         i === 9 && join
-                          ? connectShort(current.grids[i], w, [])
+                          ? connectShort(current.grids[i], aw, [])
                           : current.grids[i]
                       }
-                      w={w}
+                      w={aw}
                     />
                     {modes[i] || "挂件候选"}
                   </button>
@@ -309,6 +493,15 @@ export function NewWork({
           {!blank && (
             <button className="line5" onClick={upload}>
               {src ? "更换图片" : "选择图片"}
+            </button>
+          )}
+          {trace && src && (
+            <button
+              type="button"
+              className="line5"
+              onClick={() => setWarpOpen(true)}
+            >
+              四角透视拉正
             </button>
           )}
           <div className="flow5">
@@ -350,14 +543,19 @@ export function NewWork({
                 小挂件 · 16–36 格
               </label>
               {mini && (
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={join}
-                    onChange={() => J(!join)}
-                  />{" "}
-                  连接短间隙并加固
-                </label>
+                <>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={join}
+                      onChange={() => J(!join)}
+                    />{" "}
+                    连接短间隙并加固
+                  </label>
+                  <small className="uxFieldHint5">
+                    自动补齐单颗悬空豆与脆弱细颈，避免熨烫取板时挂件折断。
+                  </small>
+                </>
               )}
               <Range
                 label="颜色上限"
@@ -367,6 +565,9 @@ export function NewWork({
                 v={cfg.max}
                 on={(max) => set({ max })}
               />
+              <small className="uxFieldHint5">
+                限制整幅图纸最多用到的豆色种类；色越少越好备豆，人像建议 16–32 色、简笔卡通 8–16 色。
+              </small>
               <label>
                 <input
                   type="checkbox"
@@ -375,6 +576,9 @@ export function NewWork({
                 />{" "}
                 去白底
               </label>
+              <small className="uxFieldHint5">
+                自动抠除外圈纯白或透明背景（空格不放豆），保留角色眼白与内部浅色区域。
+              </small>
               {(() => {
                 const stocked = db
                   ? stockedPaletteIds(db.stock, old?.spec ?? specs[0])
@@ -402,6 +606,9 @@ export function NewWork({
                   />{" "}
                   像素网格对齐（适合 AI 像素画 / 现成像素图）
                 </label>
+                <small className="uxFieldHint5">
+                  原图本身是方块像素画时开启，自动贴合原始色块边界，消除双线糊边。
+                </small>
                 {src && current && (
                   <button
                     type="button"
@@ -433,13 +640,18 @@ export function NewWork({
                   </button>
                 )}
                 {cfg.remove && (
-                  <Range
-                    label="背景容差"
-                    min={0}
-                    max={100}
-                    v={cfg.bgTolerance || 0}
-                    on={(bgTolerance) => set({ bgTolerance })}
-                  />
+                  <>
+                    <Range
+                      label="背景容差"
+                      min={0}
+                      max={100}
+                      v={cfg.bgTolerance || 0}
+                      on={(bgTolerance) => set({ bgTolerance })}
+                    />
+                    <small className="uxFieldHint5">
+                      实拍白纸发灰、偏黄或浅色背景抠不干净时调高；过高可能吃掉主体浅色边缘。
+                    </small>
+                  </>
                 )}
                 <Range
                   label="最少单色豆数"
@@ -449,6 +661,9 @@ export function NewWork({
                   v={cfg.minBeads && cfg.minBeads >= 2 ? cfg.minBeads : 1}
                   on={(v) => set({ minBeads: v <= 1 ? 0 : v })}
                 />
+                <small className="uxFieldHint5">
+                  自动把全图仅出现几颗的零星杂色并入相近色，省去为一两颗豆翻找色号（眼神高光自动保留）。
+                </small>
                 <Range
                   label="渐变抖动"
                   min={0}
@@ -456,6 +671,9 @@ export function NewWork({
                   v={cfg.dither || 0}
                   on={(dither) => set({ dither })}
                 />
+                <small className="uxFieldHint5">
+                  用相近色交错排布模拟脸颊、天空的柔和过渡；喜欢干净纯色块请保持 0%。
+                </small>
               </details>
               <details>
                 <summary>取景与线条</summary>
@@ -467,14 +685,14 @@ export function NewWork({
                   自动裁边满框
                 </button>
                 <button onClick={() => set({ frame: full })}>完整构图</button>
-                {mini && current && frame.zoom === 1 && (
+                {activeMini && current && frame.zoom === 1 && (
                   <button
                     onClick={() =>
                       set({
                         frame: focusFrame(
                           current.grids[7],
-                          w,
-                          h,
+                          aw,
+                          ah,
                           current.aspect,
                         ),
                       })
@@ -511,6 +729,9 @@ export function NewWork({
                   v={cfg.ink}
                   on={(ink) => set({ ink })}
                 />
+                <small className="uxFieldHint5">
+                  防止缩成小格数后五官与细黑描边断线消失；动漫线稿建议 60%–85%，写实照片可调低。
+                </small>
               </details>
             </>
           )}
@@ -526,9 +747,39 @@ export function NewWork({
               重试当前图片
             </button>
           )}
+          {convert && (
+            <>
+              <button
+                type="button"
+                className={canRegenerate ? "solid5" : "line5"}
+                disabled={!canRegenerate}
+                onClick={() => {
+                  if (!canRegenerate) return;
+                  setFrameView("live");
+                  bumpRunToken((x) => x + 1);
+                }}
+              >
+                {running ? "正在重新生成…" : "重新生成图纸"}
+              </button>
+              {!canRegenerate && !running && !!current && !dirty && (
+                <small className="uxFieldHint5">图纸已是最新</small>
+              )}
+              {!valid ? (
+                <p className="uxDirtyHint5" role="status">
+                  小挂件宽高需在 16–36 格之间，请调整尺寸后再生成图纸
+                </p>
+              ) : (
+                dirty && (
+                  <p className="uxDirtyHint5" role="status">
+                    参数已调整，请先点击「重新生成图纸」预览确认后再进入创作台
+                  </p>
+                )
+              )}
+            </>
+          )}
           <button
             disabled={!possible}
-            className="solid5"
+            className={dirty ? "" : "solid5"}
             onClick={() => apply()}
           >
             {old ? "另存新作品" : "进入创作台"}
@@ -543,6 +794,19 @@ export function NewWork({
             ))}
         </div>
       </div>
+      {warpOpen && src && (
+        <RefQuadWarp
+          src={src}
+          w={w}
+          h={h}
+          memoryKey={warpKey.current}
+          close={() => setWarpOpen(false)}
+          onApply={(url) => {
+            setSrc(url);
+            setWarpOpen(false);
+          }}
+        />
+      )}
     </Popup>
   );
 }
