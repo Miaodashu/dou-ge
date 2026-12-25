@@ -130,7 +130,7 @@ export function Range({
 }) {
   return (
     <label className="range5">
-      {label}
+      <span>{label}</span>{" "}
       <b>
         {v}
         {unit}

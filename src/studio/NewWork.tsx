@@ -394,123 +394,133 @@ export function NewWork({
               })()}
               <details>
                 <summary>像素对齐与细节精控</summary>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={!!cfg.snap}
-                    onChange={(e) => set({ snap: e.target.checked })}
-                  />{" "}
-                  像素网格对齐（适合 AI 像素画 / 现成像素图）
-                </label>
-                {src && current && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const est = await inspectPixelGrid(
-                          src,
-                          frame,
-                          current.aspect,
-                        );
-                        if (!est.detected) {
-                          E("未识别到明显的规则像素网格，已保留当前格数");
-                          return;
-                        }
-                        const nw = mini
-                          ? Math.max(16, Math.min(36, est.cols))
-                          : Math.max(8, Math.min(128, est.cols));
-                        const nh = mini
-                          ? Math.max(16, Math.min(36, est.rows))
-                          : Math.max(8, Math.min(128, est.rows));
-                        E("");
-                        set({ w: nw, h: nh, snap: true });
-                      } catch {
-                        E("像素网格检测失败，请手动设置宽高");
-                      }
-                    }}
-                  >
-                    识别像素画格数
-                  </button>
-                )}
-                {cfg.remove && (
+                <div className="stack5">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={!!cfg.snap}
+                      onChange={(e) => set({ snap: e.target.checked })}
+                    />{" "}
+                    像素网格对齐（适合 AI 像素画 / 现成像素图）
+                  </label>
+                  {src && current && (
+                    <div className="flow5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const est = await inspectPixelGrid(
+                              src,
+                              frame,
+                              current.aspect,
+                            );
+                            if (!est.detected) {
+                              E("未识别到明显的规则像素网格，已保留当前格数");
+                              return;
+                            }
+                            const nw = mini
+                              ? Math.max(16, Math.min(36, est.cols))
+                              : Math.max(8, Math.min(128, est.cols));
+                            const nh = mini
+                              ? Math.max(16, Math.min(36, est.rows))
+                              : Math.max(8, Math.min(128, est.rows));
+                            E("");
+                            set({ w: nw, h: nh, snap: true });
+                          } catch {
+                            E("像素网格检测失败，请手动设置宽高");
+                          }
+                        }}
+                      >
+                        识别像素画格数
+                      </button>
+                    </div>
+                  )}
+                  {cfg.remove && (
+                    <Range
+                      label="背景容差"
+                      min={0}
+                      max={100}
+                      v={cfg.bgTolerance || 0}
+                      on={(bgTolerance) => set({ bgTolerance })}
+                    />
+                  )}
                   <Range
-                    label="背景容差"
+                    label="最少单色豆数"
+                    unit=" 颗"
+                    min={1}
+                    max={12}
+                    v={cfg.minBeads && cfg.minBeads >= 2 ? cfg.minBeads : 1}
+                    on={(v) => set({ minBeads: v <= 1 ? 0 : v })}
+                  />
+                  <Range
+                    label="渐变抖动"
                     min={0}
                     max={100}
-                    v={cfg.bgTolerance || 0}
-                    on={(bgTolerance) => set({ bgTolerance })}
+                    v={cfg.dither || 0}
+                    on={(dither) => set({ dither })}
                   />
-                )}
-                <Range
-                  label="最少单色豆数"
-                  unit=" 颗"
-                  min={1}
-                  max={12}
-                  v={cfg.minBeads && cfg.minBeads >= 2 ? cfg.minBeads : 1}
-                  on={(v) => set({ minBeads: v <= 1 ? 0 : v })}
-                />
-                <Range
-                  label="渐变抖动"
-                  min={0}
-                  max={100}
-                  v={cfg.dither || 0}
-                  on={(dither) => set({ dither })}
-                />
+                </div>
               </details>
               <details>
                 <summary>取景与线条</summary>
-                <button
-                  type="button"
-                  disabled={!src || !valid}
-                  onClick={() => void autoTrim()}
-                >
-                  自动裁边满框
-                </button>
-                <button onClick={() => set({ frame: full })}>完整构图</button>
-                {mini && current && frame.zoom === 1 && (
-                  <button
-                    onClick={() =>
-                      set({
-                        frame: focusFrame(
-                          current.grids[7],
-                          w,
-                          h,
-                          current.aspect,
-                        ),
-                      })
-                    }
-                  >
-                    主体特写
-                  </button>
-                )}
-                <Range
-                  label="放大"
-                  min={100}
-                  max={500}
-                  v={Math.round(frame.zoom * 100)}
-                  on={(v) => set({ frame: { ...frame, zoom: v / 100 } })}
-                />
-                {(["x", "y"] as const).map((k) => (
+                <div className="stack5">
+                  <div className="flow5">
+                    <button
+                      type="button"
+                      disabled={!src || !valid}
+                      onClick={() => void autoTrim()}
+                    >
+                      自动裁边满框
+                    </button>
+                    <button onClick={() => set({ frame: full })}>
+                      完整构图
+                    </button>
+                    {mini && current && frame.zoom === 1 && (
+                      <button
+                        onClick={() =>
+                          set({
+                            frame: focusFrame(
+                              current.grids[7],
+                              w,
+                              h,
+                              current.aspect,
+                            ),
+                          })
+                        }
+                      >
+                        主体特写
+                      </button>
+                    )}
+                  </div>
                   <Range
-                    key={k}
-                    label={k === "x" ? "水平" : "垂直"}
-                    v={Math.round(frame[k] * 100)}
-                    on={(v) => set({ frame: { ...frame, [k]: v / 100 } })}
+                    label="放大"
+                    min={100}
+                    max={500}
+                    v={Math.round(frame.zoom * 100)}
+                    on={(v) => set({ frame: { ...frame, zoom: v / 100 } })}
                   />
-                ))}
-                <Range
-                  label="旋转"
-                  min={-180}
-                  max={180}
-                  unit="°"
-                  v={frame.angle || 0}
-                  on={(angle) => set({ frame: { ...frame, angle } })}
-                />
-                <Range
-                  label="线条保护"
-                  v={cfg.ink}
-                  on={(ink) => set({ ink })}
-                />
+                  {(["x", "y"] as const).map((k) => (
+                    <Range
+                      key={k}
+                      label={k === "x" ? "水平" : "垂直"}
+                      v={Math.round(frame[k] * 100)}
+                      on={(v) => set({ frame: { ...frame, [k]: v / 100 } })}
+                    />
+                  ))}
+                  <Range
+                    label="旋转"
+                    min={-180}
+                    max={180}
+                    unit="°"
+                    v={frame.angle || 0}
+                    on={(angle) => set({ frame: { ...frame, angle } })}
+                  />
+                  <Range
+                    label="线条保护"
+                    v={cfg.ink}
+                    on={(ink) => set({ ink })}
+                  />
+                </div>
               </details>
             </>
           )}

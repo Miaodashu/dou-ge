@@ -68,8 +68,7 @@
     .strip5 > button,
     .stages5 > button,
     .line5,
-    .resume5,
-    .solid5
+    .resume5
   ):enabled:hover {
   color: var(--ink);
   background: var(--neo-base);
@@ -153,7 +152,8 @@
   box-shadow: var(--neo-raised);
   border-radius: 19px;
 }
-.studio5[data-palette="reference-neo"] .actions5 button:hover {
+.studio5[data-palette="reference-neo"]
+  .actions5 button:not(.solid5):hover {
   background: var(--neo-base);
   border-color: var(--edge);
 }
@@ -289,7 +289,7 @@
   position: relative;
 }
 .studio5[data-palette="reference-neo"] .benchActions5 .benchPrimary5 i {
-  background: #ffffff26;
+  background: #ffffff1c;
   color: white;
   box-shadow: inset 1px 1px 2px #122d635c;
 }

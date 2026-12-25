@@ -866,6 +866,236 @@ test("follow switches focus on another bead colour and blocks edits when locked"
   expect(ids.dark).toBeGreaterThanOrEqual(0);
 });
 
+test("home primary card hover keeps white copy and icon contrast", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  const card = p
+    .getByRole("group", { name: "创作方式" })
+    .locator("button.benchPrimary5");
+  await expect(card).toBeVisible();
+  const measure = () =>
+    card.evaluate((el) => {
+      const parse = (s) => {
+        const m = s.match(/rgba?\(([^)]+)\)/);
+        const n = m[1].split(/[,\s/]+/).map(Number);
+        return { r: n[0], g: n[1], b: n[2], a: n[3] ?? 1 };
+      };
+      const blend = (fg, bg) => ({
+        r: fg.r * fg.a + bg.r * (1 - fg.a),
+        g: fg.g * fg.a + bg.g * (1 - fg.a),
+        b: fg.b * fg.a + bg.b * (1 - fg.a),
+      });
+      const lum = (c) => {
+        const f = (v) => {
+          v /= 255;
+          return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+        };
+        return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+      };
+      const ratio = (a, b) => {
+        const l1 = lum(a),
+          l2 = lum(b);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const bg = parse(getComputedStyle(el).backgroundColor);
+      const icon = el.querySelector("i");
+      const iconBg = blend(parse(getComputedStyle(icon).backgroundColor), bg);
+      const titleColor = parse(getComputedStyle(el.querySelector("b")).color);
+      const smallColor = parse(
+        getComputedStyle(el.querySelector("small")).color,
+      );
+      const iconColor = parse(getComputedStyle(icon).color);
+      const iconSvgColor = parse(
+        getComputedStyle(icon.querySelector("svg")).color,
+      );
+      const arrowColor = parse(
+        getComputedStyle(el.querySelector(".benchArrow5")).color,
+      );
+      return {
+        bg,
+        title: ratio(titleColor, bg),
+        small: ratio(smallColor, bg),
+        icon: ratio(iconColor, iconBg),
+        iconSvg: ratio(iconSvgColor, iconBg),
+        arrow: ratio(arrowColor, bg),
+      };
+    });
+  const rest = await measure();
+  for (const key of ["title", "small", "icon", "iconSvg", "arrow"]) {
+    expect(rest[key], "rest " + key).toBeGreaterThanOrEqual(4.5);
+  }
+  await card.hover();
+  await expect(card).toHaveCSS("background-color", "rgb(24, 73, 168)");
+  const contrast = await measure();
+  expect(contrast.bg).not.toEqual({ r: 230, g: 233, b: 239, a: 1 });
+  for (const key of ["title", "small", "icon", "iconSvg", "arrow"]) {
+    expect(contrast[key], "hover " + key).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
+for (const viewport of [
+  { width: 1440, height: 900 },
+  { width: 710, height: 820 },
+  { width: 390, height: 844 },
+]) {
+  test(
+    "sliders stack on their own rows without overflow at " + viewport.width,
+    async ({ page: p }) => {
+      await p.setViewportSize(viewport);
+      const canvas = createCanvas(64, 64);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, 64, 64);
+      ctx.fillStyle = "#225ccc";
+      ctx.fillRect(12, 12, 40, 40);
+      const buffer = canvas.toBuffer("image/png");
+      await p.goto("/");
+      await click(p, "图片转图");
+      await choose(p, "选择本机图片", {
+        name: "slider-layout.png",
+        mimeType: "image/png",
+        buffer,
+      });
+      await p.getByLabel("去白底", { exact: true }).check();
+      const dialog = p.getByRole("dialog", { name: "图片转图" });
+      await dialog
+        .locator("summary", { hasText: "像素对齐与细节精控" })
+        .click();
+      await dialog.locator("summary", { hasText: "取景与线条" }).click();
+      for (const name of [
+        "颜色上限",
+        "背景容差",
+        "最少单色豆数",
+        "渐变抖动",
+        "放大",
+        "水平",
+        "垂直",
+        "旋转",
+        "线条保护",
+      ]) {
+        await expect(dialog.getByLabel(name, { exact: true })).toHaveCount(1);
+      }
+      await expect(
+        dialog.getByRole("slider", { name: "颜色上限" }),
+      ).toHaveCount(1);
+      const dialogLayout = await dialog.evaluate((el) => {
+        const ranges = [...el.querySelectorAll(".range5")].filter(
+          (r) => r.getClientRects().length,
+        );
+        const rows = ranges.map((r) => {
+          const span = r.querySelector("span");
+          const b = r.querySelector("b");
+          const input = r.querySelector('input[type="range"]');
+          const sr = span.getBoundingClientRect(),
+            br = b.getBoundingClientRect(),
+            ir = input.getBoundingClientRect();
+          return {
+            label: input.getAttribute("aria-label"),
+            gap: br.left - sr.right,
+            inputTop: ir.top,
+            labelBottom: Math.max(sr.bottom, br.bottom),
+          };
+        });
+        const stacks = [...el.querySelectorAll("details > .stack5")].map(
+          (stack) => {
+            const rects = [...stack.children].map((c) =>
+              c.getBoundingClientRect(),
+            );
+            return rects.every(
+              (r, i) => i === 0 || rects[i - 1].bottom <= r.top + 1,
+            );
+          },
+        );
+        return {
+          rows,
+          stacks,
+          sheet: el.scrollWidth <= el.clientWidth + 1,
+          doc:
+            document.documentElement.scrollWidth <=
+            document.documentElement.clientWidth + 1,
+        };
+      });
+      expect(dialogLayout.rows.length).toBeGreaterThanOrEqual(9);
+      for (const row of dialogLayout.rows) {
+        expect(row.gap, row.label).toBeGreaterThanOrEqual(4);
+        expect(row.inputTop, row.label).toBeGreaterThanOrEqual(
+          row.labelBottom - 2,
+        );
+      }
+      expect(dialogLayout.stacks).toEqual([true, true]);
+      expect(dialogLayout.sheet).toBe(true);
+      expect(dialogLayout.doc).toBe(true);
+      await click(dialog, "关闭");
+
+      await p.getByRole("button", { name: /垫图描绘/ }).click();
+      await choose(p, "选择本机图片", {
+        name: "slider-layout.png",
+        mimeType: "image/png",
+        buffer,
+      });
+      await click(p, "进入创作台");
+      await saved(p);
+      if (!(await p.locator(".inspector5").count())) {
+        await click(p, "切换侧栏");
+      }
+      const inspector = p.locator(".inspector5");
+      await expect(inspector).toBeVisible();
+      const refTab = inspector.getByRole("button", {
+        name: "垫图",
+        exact: true,
+      });
+      if ((await refTab.getAttribute("aria-pressed")) !== "true") {
+        await refTab.click();
+      }
+      for (const name of ["底图不透明度", "豆稿不透明度", "缩放", "旋转"]) {
+        await expect(inspector.getByLabel(name, { exact: true })).toHaveCount(1);
+      }
+      const inspectorLayout = await inspector.evaluate((el) => {
+        const rows = [...el.querySelectorAll(".range5")]
+          .filter((r) => r.getClientRects().length)
+          .map((r) => {
+            const span = r.querySelector("span");
+            const b = r.querySelector("b");
+            const input = r.querySelector('input[type="range"]');
+            const sr = span.getBoundingClientRect(),
+              br = b.getBoundingClientRect(),
+              ir = input.getBoundingClientRect(),
+              rr = r.getBoundingClientRect();
+            return {
+              label: input.getAttribute("aria-label"),
+              gap: br.left - sr.right,
+              inputTop: ir.top,
+              labelBottom: Math.max(sr.bottom, br.bottom),
+              top: rr.top,
+              bottom: rr.bottom,
+            };
+          });
+        return {
+          rows,
+          ordered: rows.every(
+            (r, i) => i === 0 || rows[i - 1].bottom <= r.top + 1,
+          ),
+          panel: el.scrollWidth <= el.clientWidth + 1,
+          doc:
+            document.documentElement.scrollWidth <=
+            document.documentElement.clientWidth + 1,
+        };
+      });
+      expect(inspectorLayout.rows).toHaveLength(4);
+      for (const row of inspectorLayout.rows) {
+        expect(row.gap, row.label).toBeGreaterThanOrEqual(4);
+        expect(row.inputTop, row.label).toBeGreaterThanOrEqual(
+          row.labelBottom - 2,
+        );
+      }
+      expect(inspectorLayout.ordered).toBe(true);
+      expect(inspectorLayout.panel).toBe(true);
+      expect(inspectorLayout.doc).toBe(true);
+    },
+  );
+}
+
 test("export dialog switches board sizes inline and the lab has no dead link", async ({
   page: p,
 }) => {
