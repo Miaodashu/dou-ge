@@ -1237,8 +1237,9 @@ test("workbench ux: toggling pendant mode before regenerating keeps the previous
     dialog.getByText("参数已改 · 待重新生成", { exact: true }),
   ).toBeVisible();
   await expect(dialog.locator(".sample5 canvas").first()).toBeVisible();
-  await dialog.locator("summary", { hasText: "比较其他方案" }).click();
-  const options = dialog.locator("details .flow5 button");
+  const compare = dialog.locator("details", { hasText: "比较其他方案" });
+  await compare.locator("summary").click();
+  const options = compare.locator(".flow5 button");
   await expect(options).toHaveCount(3);
   await expect(options.first().locator("canvas")).toBeVisible();
   await expect(btn(dialog, "进入创作台")).toBeDisabled();
