@@ -275,104 +275,45 @@ test("disabled storage and quota still allow file export", async ({
     await p.goto("about:blank");
   }
 });
-test("mock AI setup, canceled generation and recovery, no credentials in browser DB", async ({
+test("legacy AI route redirects home and historical AI works stay editable", async ({
   page: p,
 }) => {
-  let count = 0;
-  const generated = createCanvas(32, 32);
-  const paint = generated.getContext("2d");
-  paint.fillStyle = "#d66a4a";
-  paint.fillRect(6, 6, 20, 20);
-  const referenceBodies = [];
-  await p.route("**/api/studio/*", async (r) => {
-    const name = r.request().url().split("/").at(-1);
-    const number = name === "generate" ? ++count : 0;
-    const payload = number ? r.request().postDataJSON() : null;
-    if (payload) referenceBodies.push(payload.image);
-    if (payload?.prompt.startsWith("取消测试")) {
-      // Keep the first request pending. Its browser fetch is explicitly aborted.
-      await new Promise((resolve) => setTimeout(resolve, 1600));
-      await r.abort("aborted").catch(() => {});
-      return;
-    }
-    await r.fulfill({
-      status: payload?.prompt.startsWith("限流测试") ? 429 : 200,
-      json:
-        name === "options"
-          ? { services: ["OpenAI"] }
-          : name === "test"
-            ? { token: "mock-token" }
-            : name === "generate"
-              ? {
-                  error: "测试限流",
-                  image:
-                    "data:image/png;base64," +
-                    generated.toBuffer("image/png").toString("base64"),
-                }
-              : { ok: true },
+  await p.goto("/#AI 创作");
+  await expect(
+    p.getByRole("heading", { name: "工作台", exact: true }),
+  ).toBeVisible();
+  await expect
+    .poll(() => p.evaluate(() => decodeURIComponent(location.hash)))
+    .toBe("#首页");
+
+  // A work created by the retired AI studio must still load, edit and save.
+  await p.evaluate(async () => {
+    const m = await import("/src/studio/model.ts");
+    const current = await m.readDB();
+    const legacy = m.createWork(
+      "历史 AI 草稿",
+      m.config(4),
+      Array(16).fill(-1),
+      "AI 创作",
+    );
+    legacy.grid[0] = 0;
+    legacy.original = legacy.grid.slice();
+    await m.commit(current.rev, {
+      ...current,
+      rev: current.rev + 1,
+      works: [legacy],
     });
   });
-  await p.goto("/");
-  await click(p.getByRole("navigation", { name: "工作室导航" }), "AI 创作");
-  await click(p, "配置服务");
-  await p.getByLabel("API Key").fill("mock-credential");
-  await click(p, "测试连接");
-  await expect(p.getByText("已连接，本次会话有效期 30 分钟")).toBeVisible();
-  await click(p.getByRole("dialog", { name: "AI 服务设置" }), "关闭");
-  await btn(p, "从想法生成").click();
-  const prompt = p.getByLabel("描述你的拼豆构想");
-  await prompt.fill("取消测试");
-  await choose(p, "添加参考图", {
-    name: "private-reference.png",
-    mimeType: "image/png",
-    buffer: createCanvas(9, 9).toBuffer("image/png"),
-  });
-  await expect(p.getByText("private-reference.png")).toBeVisible();
-  expect(count).toBe(0);
-  p.on("dialog", (d) => d.accept());
-  const generate = () => click(p, "生成候选");
-  await generate();
-  await expect.poll(() => count).toBe(1);
-  const composer = p.locator(".aiComposer5");
-  await expect(composer).toHaveAttribute("data-generating", "true");
-  await expect(p.getByRole("heading", { name: "正在生成原图" })).toBeVisible();
-  expect(
-    await composer.evaluate(
-      (e) => getComputedStyle(e, "::after").animationName,
-    ),
-  ).toBe("aiBeamPass5");
-  await click(p, "取消请求");
-  await expect(composer).toHaveAttribute("data-generating", "false");
-  await expect(p.locator(".aiBusyArt5")).toHaveCount(0);
-  await expect(p.getByText("已停止等待。", { exact: false })).toBeVisible();
-  await prompt.fill("限流测试");
-  await generate();
-  await expect(p.getByText("测试限流")).toBeVisible();
-  await p.waitForTimeout(1650);
-  await expect(btn(p, "选择候选 1")).toHaveCount(0);
-  await prompt.fill("恢复测试");
-  await generate();
-  await expect(btn(p, "选择候选 1")).toBeVisible();
-  expect(
-    JSON.stringify([
-      await db(p),
-      await p.evaluate(() => [localStorage, sessionStorage]),
-      await p.evaluate(async () =>
-        (await import("/src/studio/ai-projects.ts")).readAIProjects(),
-      ),
-    ]),
-  ).not.toMatch(/mock-|private-reference/);
-  expect(referenceBodies).toHaveLength(3);
-  expect(
-    referenceBodies.every(
-      (v) => typeof v === "string" && v.startsWith("data:image/"),
-    ),
-  ).toBe(true);
-  const projects = await p.evaluate(async () =>
-    (await import("/src/studio/ai-projects.ts")).readAIProjects(),
-  );
-  expect(projects[0].runs).toHaveLength(1);
-  expect(JSON.stringify(projects)).not.toContain(referenceBodies[0]);
+  await p.reload();
+  await click(p, "作品库");
+  await expect(p.locator(".card5")).toHaveCount(1);
+  await expect(p.getByText("历史 AI 草稿")).toBeVisible();
+  await p.getByRole("button", { name: "历史 AI 草稿", exact: true }).click();
+  await expect(p.locator(".paint5")).toBeVisible();
+  await at(p);
+  await saved(p);
+  await click(p, "返回作品库");
+  await expect(p.locator(".card5")).toHaveCount(1);
 });
 test("desktop library, revision, deletion undo, copy and damaged import", async ({
   page: p,
@@ -494,9 +435,15 @@ for (const viewport of [
         await expect(dialog).toBeVisible();
         await click(dialog, "关闭");
       }
-      await btn(tools, "AI 创作").focus();
-      await btn(tools, "AI 创作").press("Enter");
-      await expect(p.getByRole("heading", { name: "AI 工作室" })).toBeVisible();
+      await btn(tools, "实拍还原").focus();
+      await btn(tools, "实拍还原").press("Enter");
+      const scanDialog = p.getByRole("dialog", { name: "实拍还原" });
+      await expect(scanDialog).toBeVisible();
+      await click(scanDialog, "关闭");
+      await expect(scanDialog).toHaveCount(0);
+      await expect(p.getByRole("navigation", { name: "工作室导航" })).not.toContainText(
+        "AI 创作",
+      );
       await click(p.getByRole("navigation", { name: "工作室导航" }), "首页");
       await expect(btn(p, "导入作品")).toBeInViewport({ ratio: 1 });
       expect(

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   assertSafeHttpsUrl,
   inspectImageBytes,
@@ -5,6 +6,177 @@ import {
 } from "./security.mjs";
 
 const MODEL_ID_RE = /^[A-Za-z0-9._:/-]{1,96}$/;
+
+// Real MARD palette codes, used to reject invented colour ids from a vision
+// model before they reach the UI. Read once at module load.
+let MARD_CODES = new Set();
+try {
+  const palette = JSON.parse(
+    readFileSync(new URL("../src/assets/palette.json", import.meta.url), "utf8"),
+  );
+  MARD_CODES = new Set(Object.keys(palette));
+} catch {
+  MARD_CODES = new Set();
+}
+
+// Extract the first balanced `{ ... }` object from model prose, respecting
+// double-quoted strings and backslash escapes. `indexOf("{")`..`lastIndexOf("}")`
+// broke whenever the model appended a trailing `{extra}` note or a brace inside
+// the JSON strings.
+function extractBalancedJsonObject(input) {
+  const start = input.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return input.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+// Clean whatever a vision model said into the shape the client expects. This
+// function must never throw: malformed model output is expected, not a bug.
+export function sanitizeVisionAnalysis(raw) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    let text = raw.trim();
+    // Tolerate Markdown code fences and prose around the JSON object.
+    text = text.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "");
+    const json = extractBalancedJsonObject(text);
+    if (!json) {
+      throw new Error("视觉模型返回了无法解析的内容");
+    }
+    parsed = JSON.parse(json);
+  }
+  const obj =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const finite = (v) => typeof v === "number" && Number.isFinite(v);
+  const cleanText = (v, max = 40) =>
+    typeof v === "string"
+      ? v
+          .replace(/[<>]/g, "")
+          .trim()
+          .slice(0, max)
+      : "";
+
+  const cleanBox = (value) => {
+    if (!Array.isArray(value) || value.length !== 4) return null;
+    if (!value.every(finite)) return null;
+    const box = value.map(clamp01);
+    if (box[0] >= box[2] || box[1] >= box[3]) return null;
+    return box;
+  };
+
+  const cleanDims = (value) => {
+    if (!finite(value)) return null;
+    return Math.max(4, Math.min(128, Math.round(value)));
+  };
+
+  const backgroundRaw =
+    typeof obj.backgroundType === "string" ? obj.backgroundType : "";
+  const backgroundType = [
+    "pegboard",
+    "grid_mat",
+    "plain",
+    "unknown",
+  ].includes(backgroundRaw)
+    ? backgroundRaw
+    : "unknown";
+
+  const castRaw =
+    obj.lightingCast && typeof obj.lightingCast === "object"
+      ? obj.lightingCast
+      : obj.colorCast && typeof obj.colorCast === "object"
+        ? obj.colorCast
+        : null;
+  const lightingCast = castRaw
+    ? {
+        kind: cleanText(castRaw.kind ?? castRaw.type, 32) || "neutral",
+        aOffset: finite(castRaw.aOffset)
+          ? Math.max(-0.12, Math.min(0.12, castRaw.aOffset))
+          : 0,
+        bOffset: finite(castRaw.bOffset)
+          ? Math.max(-0.12, Math.min(0.12, castRaw.bOffset))
+          : 0,
+        note: cleanText(castRaw.note ?? castRaw.description, 80),
+      }
+    : null;
+
+  const colorsRaw = Array.isArray(obj.dominantColors) ? obj.dominantColors : [];
+  const dominantColors = [];
+  for (const item of colorsRaw.slice(0, 16)) {
+    if (!item) continue;
+    if (typeof item === "string") {
+      const hex = /^#[0-9a-fA-F]{6}$/.test(item.trim())
+        ? item.trim().toLowerCase()
+        : null;
+      if (hex) dominantColors.push({ name: "", hex, mardCode: null, weight: 1 });
+      continue;
+    }
+    if (typeof item !== "object") continue;
+    const hex =
+      typeof item.hex === "string" && /^#[0-9a-fA-F]{6}$/.test(item.hex.trim())
+        ? item.hex.trim().toLowerCase()
+        : null;
+    const rawCode =
+      typeof item.mardCode === "string"
+        ? item.mardCode.trim().toUpperCase()
+        : "";
+    const mardCode =
+      rawCode && (!MARD_CODES.size || MARD_CODES.has(rawCode)) ? rawCode : null;
+    if (!hex && !mardCode) continue;
+    dominantColors.push({
+      name: cleanText(item.name, 24),
+      hex,
+      mardCode,
+      weight: finite(item.weight)
+        ? Math.max(0, Math.min(1, item.weight))
+        : 1,
+    });
+  }
+
+  const waterRaw = Array.isArray(obj.watermarkRegions)
+    ? obj.watermarkRegions
+    : [];
+  const watermarkRegions = [];
+  for (const item of waterRaw.slice(0, 8)) {
+    const box = cleanBox(item);
+    if (box) watermarkRegions.push(box);
+  }
+
+  return {
+    subjectBox: cleanBox(obj.subjectBox),
+    estimatedCols: cleanDims(obj.estimatedCols ?? obj.cols),
+    estimatedRows: cleanDims(obj.estimatedRows ?? obj.rows),
+    backgroundType,
+    lightingCast,
+    dominantColors,
+    watermarkRegions,
+    confidence: finite(obj.confidence) ? clamp01(obj.confidence) : 0,
+  };
+}
 
 export function validModelId(model) {
   return (
@@ -71,6 +243,8 @@ function createOpenAICompatibleAdapter({
   defaultModel,
   allowCustomModel = true,
   models,
+  visionModels = [],
+  defaultVisionModel,
   allowedImageHosts,
   probeMode = "model_endpoint",
   // How a reference image is transmitted for this vendor.
@@ -118,9 +292,61 @@ function createOpenAICompatibleAdapter({
     id,
     label,
     defaultModel,
+    defaultVisionModel,
     allowCustomModel,
     models,
+    visionModels,
     capabilities: resolveCapabilities,
+    async analyze({ apiKey, model, prompt, image, request, signal }) {
+      const dataUrl = `data:${image.mime};base64,${image.bytes.toString("base64")}`;
+      const messages = [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: prompt },
+            { type: "image_url", image_url: { url: dataUrl } },
+          ],
+        },
+      ];
+      const send = (withJsonFormat) =>
+        request(cleanBase + "/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model,
+            messages,
+            ...(withJsonFormat
+              ? { response_format: { type: "json_object" } }
+              : {}),
+            temperature: 0.1,
+            max_tokens: 1200,
+          }),
+          redirect: "error",
+          signal,
+        });
+      let res = await send(true);
+      // Some OpenAI-compatible endpoints reject `response_format` outright
+      // with HTTP 400. Retry once without it instead of failing the analysis.
+      if (res.status === 400) res = await send(false);
+      if (!res.ok) {
+        const err = new Error(statusFailure(res.status));
+        err.status = res.status === 429 ? 429 : 502;
+        throw err;
+      }
+      const doc = await res.json();
+      const content = doc?.choices?.[0]?.message?.content;
+      if (typeof content === "string" && content.trim()) return content;
+      if (Array.isArray(content)) {
+        const text = content
+          .map((p) => (typeof p === "string" ? p : (p?.text ?? "")))
+          .join("");
+        if (text.trim()) return text;
+      }
+      throw new Error("上游未返回视觉分析结果");
+    },
     async probe({ apiKey, model, request, signal }) {
       const probePath =
         probeMode === "models_list"
@@ -271,6 +497,10 @@ function createOpenAICompatibleAdapter({
 
 function createGeminiAdapter() {
   const baseUrl = "https://generativelanguage.googleapis.com/v1beta";
+  const visionModels = [
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash（视觉分析）" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro（视觉分析）" },
+  ];
   const models = [
     {
       id: "gemini-2.5-flash-image",
@@ -310,9 +540,57 @@ function createGeminiAdapter() {
     id: "Gemini",
     label: "Google Gemini",
     defaultModel: models[0].id,
+    defaultVisionModel: visionModels[0].id,
     allowCustomModel: true,
     models,
+    visionModels,
     capabilities: resolveCapabilities,
+    async analyze({ apiKey, model, prompt, image, request, signal }) {
+      const res = await request(
+        `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "x-goog-api-key": apiKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: prompt },
+                  {
+                    inlineData: {
+                      mimeType: image.mime,
+                      data: image.bytes.toString("base64"),
+                    },
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.1,
+            },
+          }),
+          redirect: "error",
+          signal,
+        },
+      );
+      if (!res.ok) {
+        const err = new Error(statusFailure(res.status));
+        err.status = res.status === 429 ? 429 : 502;
+        throw err;
+      }
+      const doc = await res.json();
+      const outParts = doc?.candidates?.[0]?.content?.parts;
+      const text = Array.isArray(outParts)
+        ? outParts.map((p) => p?.text ?? "").join("")
+        : "";
+      if (!text.trim()) throw new Error("上游未返回视觉分析结果");
+      return text;
+    },
     async probe({ apiKey, model, request, signal }) {
       const res = await request(
         `${baseUrl}/models/${encodeURIComponent(model)}`,
@@ -425,9 +703,13 @@ function createGeminiAdapter() {
 
 function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
   const apiBase = "https://dashscope.aliyuncs.com/api/v1";
-  const compatModelsUrl =
-    "https://dashscope.aliyuncs.com/compatible-mode/v1/models";
+  const compatBase = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+  const compatModelsUrl = `${compatBase}/models`;
   const allowedImageHosts = ["aliyuncs.com"];
+  const visionModels = [
+    { id: "qwen-vl-max", label: "Qwen-VL Max（视觉分析）" },
+    { id: "qwen-vl-plus", label: "Qwen-VL Plus（视觉分析）" },
+  ];
   const models = [
     {
       id: "wanx2.1-t2i-turbo",
@@ -458,10 +740,12 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
 
   return {
     id: "DashScope",
-    label: "阿里百炼（通义万相）",
+    label: "阿里百炼（通义万相 / Qwen-VL）",
     defaultModel: models[0].id,
+    defaultVisionModel: visionModels[0].id,
     allowCustomModel: true,
     models,
+    visionModels,
     capabilities: () => ({
       referenceImage: false,
       transparentBg: false,
@@ -481,6 +765,54 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
         err.status = res.status === 429 ? 429 : 400;
         throw err;
       }
+    },
+    async analyze({ apiKey, model, prompt, image, request, signal }) {
+      const dataUrl = `data:${image.mime};base64,${image.bytes.toString("base64")}`;
+      const messages = [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: prompt },
+            { type: "image_url", image_url: { url: dataUrl } },
+          ],
+        },
+      ];
+      const send = (withJsonFormat) =>
+        request(`${compatBase}/chat/completions`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model,
+            messages,
+            ...(withJsonFormat
+              ? { response_format: { type: "json_object" } }
+              : {}),
+            temperature: 0.1,
+            max_tokens: 1200,
+          }),
+          redirect: "error",
+          signal,
+        });
+      let res = await send(true);
+      if (res.status === 400) res = await send(false);
+      if (!res.ok) {
+        const err = new Error(statusFailure(res.status));
+        err.status = res.status === 429 ? 429 : 502;
+        throw err;
+      }
+      const doc = await res.json();
+      const content = doc?.choices?.[0]?.message?.content;
+      if (typeof content === "string" && content.trim()) return content;
+      if (Array.isArray(content)) {
+        const text = content
+          .map((p) => (typeof p === "string" ? p : (p?.text ?? "")))
+          .join("");
+        if (text.trim()) return text;
+      }
+      throw new Error("上游未返回视觉分析结果");
     },
     async submitTask({
       apiKey,
@@ -608,7 +940,12 @@ export function createProviderRegistry({
       label: "OpenAI",
       baseUrl: "https://api.openai.com/v1",
       defaultModel: "gpt-image-1",
+      defaultVisionModel: "gpt-4o-mini",
       allowCustomModel: true,
+      visionModels: [
+        { id: "gpt-4o-mini", label: "GPT-4o mini（视觉分析）" },
+        { id: "gpt-4o", label: "GPT-4o（视觉分析）" },
+      ],
       allowedImageHosts: ["oaiusercontent.com", "blob.core.windows.net"],
       probeMode: "model_endpoint",
       models: [
@@ -632,7 +969,14 @@ export function createProviderRegistry({
       label: "火山方舟（豆包 Seedream / SeedEdit）",
       baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
       defaultModel: "doubao-seedream-3-0-t2i-250415",
+      defaultVisionModel: "doubao-1-5-vision-pro-32k-250115",
       allowCustomModel: true,
+      visionModels: [
+        {
+          id: "doubao-1-5-vision-pro-32k-250115",
+          label: "豆包视觉 Pro（视觉分析，可填 ep- 接入点）",
+        },
+      ],
       // Ark has no /images/edits: image-to-image goes through
       // /images/generations with an `image` field.
       editTransport: "generations_json",
@@ -663,7 +1007,14 @@ export function createProviderRegistry({
       label: "SiliconFlow（Kolors / FLUX）",
       baseUrl: "https://api.siliconflow.cn/v1",
       defaultModel: "Kwai-Kolors/Kolors",
+      defaultVisionModel: "Qwen/Qwen2.5-VL-72B-Instruct",
       allowCustomModel: true,
+      visionModels: [
+        {
+          id: "Qwen/Qwen2.5-VL-72B-Instruct",
+          label: "Qwen2.5-VL 72B（视觉分析）",
+        },
+      ],
       // Same dialect as Ark: reference images ride inside the JSON body of
       // /images/generations, not a multipart /images/edits.
       editTransport: "generations_json",
@@ -696,7 +1047,11 @@ export function createProviderRegistry({
             label: "本机指定服务",
             baseUrl: validCustom.href.replace(/\/$/, ""),
             defaultModel: "gpt-image-1",
+            defaultVisionModel: "gpt-4o-mini",
             allowCustomModel: true,
+            visionModels: [
+              { id: "gpt-4o-mini", label: "GPT-4o mini（视觉分析）" },
+            ],
             allowedImageHosts: [validCustom.hostname],
             probeMode: "model_endpoint",
             models: [
@@ -722,8 +1077,10 @@ export function createProviderRegistry({
         id: p.id,
         label: p.label,
         defaultModel: p.defaultModel,
+        defaultVisionModel: p.defaultVisionModel ?? null,
         allowCustomModel: p.allowCustomModel,
         models: p.models,
+        visionModels: p.visionModels ?? [],
       }));
     },
     serviceNames() {

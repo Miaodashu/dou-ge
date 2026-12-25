@@ -142,23 +142,46 @@ function flatChart(colors, cell = 12) {
   return canvas.toBuffer("image/png");
 }
 
-// Connect the mock AI bridge. runRepair goes through callAI, which refuses to
-// send anything until a session token exists, so the flow under test genuinely
-// starts with the user configuring a service.
-//
-// Scoped to the nav: the workbench also offers an "AI 创作" quick action, so an
-// unscoped role query is ambiguous.
+// A flat chart with a random-width white margin, as an image model returns.
+function paddedFlatChart(colors, cell = 12, margin = 24) {
+  const w = W * cell + margin * 2;
+  const h = H * cell + margin * 2;
+  const canvas = createCanvas(w, h);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const code = colors[y * W + x];
+      if (code === -1) continue;
+      ctx.fillStyle = palette[code];
+      ctx.beginPath();
+      ctx.arc(
+        margin + x * cell + cell / 2,
+        margin + y * cell + cell / 2,
+        cell * 0.4,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+    }
+  }
+  return canvas.toBuffer("image/png");
+}
+
+// Connect the mock AI bridge from inside the photo-recovery wizard itself. The
+// old AI 创作 page that used to host the connect dialog is retired.
 async function connectAI(p) {
-  await p
-    .getByRole("navigation", { name: "工作室导航" })
-    .getByRole("button", { name: "AI 创作", exact: true })
-    .click();
-  await btn(p, "配置服务").click();
-  await p.getByLabel("API Key").fill("mock-credential");
-  await btn(p, "测试连接").click();
-  await expect(p.getByText("已连接，本次会话有效期 30 分钟")).toBeVisible();
-  await btn(p.getByRole("dialog", { name: "AI 服务设置" }), "关闭").click();
-  await btn(p, "首页").click();
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await config.getByLabel("API Key").fill("mock-credential");
+  await btn(config, "测试连接").click();
+  await expect(config.getByText("已连接，本次会话有效期 30 分钟")).toBeVisible();
+  await btn(config, "关闭").click();
+  await expect(dialog.getByText(/已连接：/)).toBeVisible();
+  await btn(dialog, "关闭").click();
 }
 
 // AI repair now asks for billing confirmation before sending. Existing repair
@@ -186,10 +209,30 @@ function mockAI(p, images, bodies = [], options = {}) {
     negativePrompt: true,
   };
   Object.assign(caps, options.caps ?? {});
+  const analysis = Object.assign(
+    {
+      subjectBox: [0.05, 0.05, 0.95, 0.95],
+      estimatedCols: W,
+      estimatedRows: H,
+      backgroundType: "pegboard",
+      lightingCast: { kind: "neutral", aOffset: 0, bOffset: 0 },
+      dominantColors: [
+        { name: "黑", hex: "#111111", mardCode: "H7", weight: 0.5 },
+      ],
+      watermarkRegions: [],
+      confidence: 0.9,
+    },
+    options.analysis ?? {},
+  );
   return p.route("**/api/studio/*", async (r) => {
     const name = r.request().url().split("/").at(-1);
-    const payload = name === "generate" ? r.request().postDataJSON() : null;
-    if (payload) bodies.push(payload);
+    const payload =
+      name === "generate" || name === "analyze"
+        ? r.request().postDataJSON()
+        : null;
+    if (payload && name === "generate") bodies.push(payload);
+    if (payload && name === "analyze" && options.analyzeBodies)
+      options.analyzeBodies.push(payload);
     // Reuse the last image once the queue drains, so a test that only cares
     // about one draw does not have to supply two.
     const png = queue.length > 1 ? queue.shift() : queue[0];
@@ -205,14 +248,16 @@ function mockAI(p, images, bodies = [], options = {}) {
       status: 200,
       json:
         name === "options"
-          ? { services: ["OpenAI"] }
+          ? { services: ["OpenAI"], providers: undefined }
           : name === "test"
-            ? { token: "mock-token", capabilities: caps }
-            : name === "generate"
-              ? {
-                  image: "data:image/png;base64," + png.toString("base64"),
-                }
-              : { ok: true },
+            ? { token: "mock-token", capabilities: caps, visionModel: "gpt-4o-mini" }
+            : name === "analyze"
+              ? { analysis }
+              : name === "generate"
+                ? {
+                    image: "data:image/png;base64," + png.toString("base64"),
+                  }
+                : { ok: true },
     });
   });
 }
@@ -249,7 +294,8 @@ test.beforeEach(async ({ context, page }) => {
     return url.origin !== origin ||
       url.pathname.startsWith("/api/archive") ||
       url.pathname.includes("cat.svg") ||
-      url.pathname.endsWith("/generate")
+      url.pathname.endsWith("/generate") ||
+      url.pathname.endsWith("/analyze")
       ? r.abort()
       : r.continue();
   });
@@ -416,11 +462,28 @@ test("photo recovery fits a 390px viewport without horizontal scrolling", async 
 // user must be able to get the local reading back.
 
 const BLACK_ID = Object.keys(palette).indexOf("H7");
+const F5_ID = Object.keys(palette).indexOf("F5");
 
-// A chart deliberately unlike the local reading: 8x8 of solid black. Seeing
-// 64 beads in 1 colour therefore proves the AI grid *replaced* the 75-bead
+// A chart deliberately unlike the local reading: an 8x8 convex octagon (each
+// corner bevelled by x+y<2 etc.) alternating H7 and F5 — 52 beads in 2 colours.
+// Convex so `repairScannedGrid(fillNeighbours: 5)` leaves it exact, two-colour
+// so the plausibility gate accepts it (a full-frame single-colour block is
+// rejected as degenerate), and touching all four edges so trimming cannot crop
+// it. Seeing 52 beads in 2 colours proves the AI grid *replaced* the 75-bead
 // 8-colour local draft rather than being merged into it.
-const SOLID_BLACK = new Array(W * H).fill("H7");
+const REPAIR_CHART = [];
+for (let y = 0; y < H; y++) {
+  for (let x = 0; x < W; x++) {
+    const bevelled =
+      x + y < 2 ||
+      W - 1 - x + y < 2 ||
+      x + (H - 1 - y) < 2 ||
+      W - 1 - x + (H - 1 - y) < 2;
+    REPAIR_CHART.push(bevelled ? -1 : (x + y) % 2 === 0 ? "H7" : "F5");
+  }
+}
+const REPAIR_BEADS = REPAIR_CHART.filter((c) => c !== -1).length;
+const REPAIR_STATS = `${REPAIR_BEADS} 颗　2 色`;
 
 // An empty board. A model that returns this has lost the figure entirely, and
 // the plausibility gate must refuse it rather than overwrite a good draft.
@@ -430,7 +493,7 @@ test("AI repair replaces the draft with the model's chart and can be undone", as
   page: p,
 }) => {
   const bodies = [];
-  await mockAI(p, flatChart(SOLID_BLACK), bodies);
+  await mockAI(p, flatChart(REPAIR_CHART), bodies);
   await p.goto("/");
   await connectAI(p);
   acceptDialogs(p);
@@ -446,9 +509,7 @@ test("AI repair replaces the draft with the model's chart and can be undone", as
   // The model's chart is what the panel now shows. Asking for the grid size in
   // the prompt is load-bearing: without it the model returns a plausible chart at
   // the wrong resolution, which cannot be sampled back onto the lattice.
-  await expect(dialog.locator(".scan-stats")).toContainText(
-    `${W * H} 颗　1 色`,
-  );
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   // Two draws are requested per repair so the better craft score can win.
   expect(bodies).toHaveLength(2);
   for (const body of bodies) {
@@ -479,14 +540,14 @@ test("AI repair replaces the draft with the model's chart and can be undone", as
 
   // Re-apply, then commit: the saved work must carry the repaired grid.
   await btn(dialog, "AI 修图").click();
-  await expect(dialog.locator(".scan-stats")).toContainText(
-    `${W * H} 颗　1 色`,
-  );
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   await btn(dialog, "进入像素编辑").click();
   await saved(p);
   const [work] = (await db(p)).works;
-  expect(work.grid.filter((v) => v >= 0)).toHaveLength(W * H);
-  expect([...new Set(work.grid.filter((v) => v >= 0))]).toEqual([BLACK_ID]);
+  expect(work.grid.filter((v) => v >= 0)).toHaveLength(REPAIR_BEADS);
+  expect([...new Set(work.grid.filter((v) => v >= 0))].sort()).toEqual(
+    [BLACK_ID, F5_ID].sort(),
+  );
 });
 
 test("the better of two model draws wins", async ({ page: p }) => {
@@ -496,7 +557,7 @@ test("the better of two model draws wins", async ({ page: p }) => {
   // user to retry by hand.
   const bodies = [];
   // First draw is a blank board (unusable), second is the real chart.
-  await mockAI(p, [flatChart(BLANK), flatChart(SOLID_BLACK)], bodies);
+  await mockAI(p, [flatChart(BLANK), flatChart(REPAIR_CHART)], bodies);
   await p.goto("/");
   await connectAI(p);
   acceptDialogs(p);
@@ -505,15 +566,13 @@ test("the better of two model draws wins", async ({ page: p }) => {
   await btn(dialog, "AI 修图").click();
 
   // The blank first draw must not win: the panel shows the solid chart.
-  await expect(dialog.locator(".scan-stats")).toContainText(
-    `${W * H} 颗　1 色`,
-  );
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   expect(bodies).toHaveLength(2);
 
   await btn(dialog, "进入像素编辑").click();
   await saved(p);
   const [work] = (await db(p)).works;
-  expect(work.grid.filter((v) => v >= 0)).toHaveLength(W * H);
+  expect(work.grid.filter((v) => v >= 0)).toHaveLength(REPAIR_BEADS);
 });
 
 test("an unusable model result falls back instead of destroying the draft", async ({
@@ -548,16 +607,14 @@ test("re-scanning after a repair drops back to the local reading", async ({
   // result. The repair is sampled from the *previous* reading, so leaving it on
   // screen after a re-scan would show a grid that no longer describes the photo.
   const bodies = [];
-  await mockAI(p, flatChart(SOLID_BLACK), bodies);
+  await mockAI(p, flatChart(REPAIR_CHART), bodies);
   await p.goto("/");
   await connectAI(p);
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
   await btn(dialog, "AI 修图").click();
-  await expect(dialog.locator(".scan-stats")).toContainText(
-    `${W * H} 颗　1 色`,
-  );
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   const callsAfterRepair = bodies.length;
 
   await dialog.locator("#scan-sens").fill("80");
@@ -574,7 +631,7 @@ test("re-scanning after a repair drops back to the local reading", async ({
 test("a failing AI call reports the error and keeps the local draft usable", async ({
   page: p,
 }) => {
-  await mockAI(p, flatChart(SOLID_BLACK), [], {
+  await mockAI(p, flatChart(REPAIR_CHART), [], {
     status: 429,
     error: "测试限流",
   });
@@ -604,7 +661,7 @@ test("vendors without a negative-prompt field get the negatives folded in", asyn
   // simply ignored -- so the negatives have to travel inside the prompt text or
   // the model never sees them and keeps drawing watermarks.
   const bodies = [];
-  await mockAI(p, flatChart(SOLID_BLACK), bodies, {
+  await mockAI(p, flatChart(REPAIR_CHART), bodies, {
     caps: { negativePrompt: false },
   });
   await p.goto("/");
@@ -613,9 +670,7 @@ test("vendors without a negative-prompt field get the negatives folded in", asyn
   const dialog = await scanBoard(p);
 
   await btn(dialog, "AI 修图").click();
-  await expect(dialog.locator(".scan-stats")).toContainText(
-    `${W * H} 颗　1 色`,
-  );
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
 
   expect(bodies.length).toBeGreaterThan(0);
   for (const body of bodies) {
@@ -708,7 +763,7 @@ test("AI repair asks for confirmation and sends nothing when cancelled", async (
   page: p,
 }) => {
   const bodies = [];
-  await mockAI(p, flatChart(SOLID_BLACK), bodies);
+  await mockAI(p, flatChart(REPAIR_CHART), bodies);
   await p.goto("/");
   await connectAI(p);
   const dialog = await scanBoard(p);
@@ -874,7 +929,7 @@ test("default photo scan links 29×29 to 5 mm stock and saves the 5 mm spec", as
 test("a failed AI repair keeps an existing local structural repair", async ({
   page: p,
 }) => {
-  await mockAI(p, flatChart(SOLID_BLACK), [], {
+  await mockAI(p, flatChart(REPAIR_CHART), [], {
     status: 429,
     error: "测试限流",
   });
@@ -941,4 +996,327 @@ test("rotating after starting AI repair aborts the request without stale writes"
     dialog.getByRole("heading", { name: /对齐四个角/ }),
   ).toBeVisible();
   await expect(dialog.locator(".scan-stats")).toHaveCount(0);
+});
+
+// --- new acceptance: dual modes, VLM analysis, overlay, offline loop ------
+
+test("AC-07: dual photo modes and connecting AI inside the wizard keep the photo", async ({
+  page: p,
+}) => {
+  await mockAI(p, flatChart(REPAIR_CHART));
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+
+  const kinds = dialog.getByRole("group", { name: "实拍类型" });
+  const wip = kinds.getByRole("button", {
+    name: "钉板垫板图（半成品）",
+    exact: true,
+  });
+  const ironed = kinds.getByRole("button", {
+    name: "已熨烫成品图",
+    exact: true,
+  });
+  await expect(wip).toHaveAttribute("aria-pressed", "true");
+  await ironed.click();
+  await expect(ironed).toHaveAttribute("aria-pressed", "true");
+  await expect(wip).toHaveAttribute("aria-pressed", "false");
+  await wip.click();
+  await expect(wip).toHaveAttribute("aria-pressed", "true");
+
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+
+  // Connecting from inside the wizard must not unmount it or lose alignment.
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await config.getByLabel("API Key").fill("mock-credential");
+  await btn(config, "测试连接").click();
+  await expect(config.getByText("已连接，本次会话有效期 30 分钟")).toBeVisible();
+  await btn(config, "关闭").click();
+
+  await expect(dialog.getByText(/已连接：/)).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: /对齐四个角/ })).toBeVisible();
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+});
+
+test("AC-08: AI analysis confirms first and +/-1 relocks locally without another AI call", async ({
+  page: p,
+}) => {
+  const analyzeBodies = [];
+  await mockAI(p, flatChart(REPAIR_CHART), [], {
+    analyzeBodies,
+    analysis: {
+      estimatedCols: 10,
+      estimatedRows: 10,
+      backgroundType: "grid_mat",
+      dominantColors: [
+        { name: "黑", hex: "#111111", mardCode: "H7", weight: 1 },
+      ],
+    },
+  });
+  await p.goto("/");
+  await connectAI(p);
+
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+
+  p.once("dialog", (d) => d.dismiss());
+  await btn(dialog, "AI 智能识别").click();
+  await p.waitForTimeout(100);
+  expect(analyzeBodies).toHaveLength(0);
+  await expect(
+    dialog.getByRole("heading", { name: /对齐四个角/ }),
+  ).toBeVisible();
+
+  p.once("dialog", (d) => d.accept());
+  await btn(dialog, "AI 智能识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).toContainText("10 × 10 格");
+  expect(analyzeBodies).toHaveLength(1);
+  expect(analyzeBodies[0].scanKind).toBe("pegboard_wip");
+  expect(analyzeBodies[0].confirm).toBe(true);
+
+  // Nudging rows/columns re-locks locally, no second paid call.
+  await btn(dialog, "列 -1").click();
+  await btn(dialog, "行 -1").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("9 × 9 格");
+  expect(analyzeBodies).toHaveLength(1);
+});
+
+test("AC-09: overlay perspective slider, hold-to-see-original and zero leaked secrets", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "叠图透视").click();
+  const layer = dialog.locator(".scan-overlay-layer");
+  await expect(layer).toBeVisible();
+
+  const slider = dialog.getByLabel("叠图透明度");
+  await slider.evaluate((el) => {
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    ).set;
+    setter.call(el, "40");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await expect
+    .poll(() => layer.evaluate((el) => getComputedStyle(el).opacity))
+    .toBe("0.4");
+
+  const hold = btn(dialog, "按住看原图");
+  await hold.dispatchEvent("pointerdown");
+  await expect
+    .poll(() => layer.evaluate((el) => getComputedStyle(el).opacity))
+    .toBe("0");
+  await hold.dispatchEvent("pointerup");
+  await expect
+    .poll(() => layer.evaluate((el) => getComputedStyle(el).opacity))
+    .toBe("0.4");
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const dump = JSON.stringify([
+    await db(p),
+    await p.evaluate(() => [
+      Object.entries(localStorage),
+      Object.entries(sessionStorage),
+    ]),
+  ]);
+  expect(dump).not.toMatch(/mock-|data:image\//);
+});
+
+test("AC-10: no-key external flat chart import relocks on 390px without overflow", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+
+  await dialog.locator(".scan-spell summary").click();
+  await dialog
+    .getByLabel("导入外部白底平涂图")
+    .setInputFiles({
+      name: "flat.png",
+      mimeType: "image/png",
+      buffer: paddedFlatChart(REPAIR_CHART, 12, 24),
+    });
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+
+  const overflow = await dialog.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return {
+      doc: document.documentElement.scrollWidth - window.innerWidth,
+      inner: el.scrollWidth - Math.ceil(box.width),
+    };
+  });
+  expect(overflow.doc).toBeLessThanOrEqual(1);
+  expect(overflow.inner).toBeLessThanOrEqual(1);
+
+  await btn(dialog, "撤销修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+});
+
+// --- P1-02: request cancellation, sessionEpoch guard and import safety -------
+
+// Slow studio mock: options/test/clear answer immediately, the named action
+// stalls for 4s before aborting. Mirrors the real gateway being slow.
+async function slowStudio(p, stalledName) {
+  await p.route("**/api/studio/*", async (r) => {
+    const name = r.request().url().split("/").at(-1);
+    if (name === "options")
+      return r.fulfill({ json: { services: ["OpenAI"] } });
+    if (name === "test")
+      return r.fulfill({
+        json: {
+          token: "mock-token",
+          capabilities: {
+            referenceImage: true,
+            transparentBg: false,
+            negativePrompt: true,
+          },
+          visionModel: "gpt-4o-mini",
+        },
+      });
+    if (name === stalledName) {
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      await r.abort("aborted").catch(() => {});
+      return;
+    }
+    return r.fulfill({ json: { ok: true } });
+  });
+}
+
+test("cancelling an in-flight AI analysis aborts it and keeps the corner step", async ({
+  page: p,
+}) => {
+  const failed = [];
+  p.on("requestfailed", (request) => {
+    if (request.url().endsWith("/api/studio/analyze")) failed.push(request);
+  });
+  await slowStudio(p, "analyze");
+  await p.goto("/");
+  await connectAI(p);
+  acceptDialogs(p);
+
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+
+  await btn(dialog, "AI 智能识别").click();
+  await expect(btn(dialog, "取消分析")).toBeVisible();
+  await btn(dialog, "取消分析").click();
+
+  await expect
+    .poll(() => failed.length, { timeout: 3000 })
+    .toBeGreaterThanOrEqual(1);
+  await expect(
+    dialog.getByRole("heading", { name: /对齐四个角/ }),
+  ).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).toHaveCount(0);
+});
+
+test("cancelling an in-flight AI repair aborts it and keeps the local draft", async ({
+  page: p,
+}) => {
+  const failed = [];
+  p.on("requestfailed", (request) => {
+    if (request.url().endsWith("/api/studio/generate")) failed.push(request);
+  });
+  await slowStudio(p, "generate");
+  await p.goto("/");
+  await connectAI(p);
+  acceptDialogs(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "AI 修图").click();
+  await expect(btn(dialog, "取消请求")).toBeVisible();
+  await btn(dialog, "取消请求").click();
+
+  await expect
+    .poll(() => failed.length, { timeout: 3000 })
+    .toBeGreaterThanOrEqual(1);
+  await expect(btn(dialog, "取消请求")).toHaveCount(0);
+  await expect(dialog.getByRole("alert")).toContainText("已取消等待");
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await expect(dialog.locator(".scan-stats")).not.toContainText("AI 修图后");
+});
+
+test("changing the AI session mid-repair discards the stale result", async ({
+  page: p,
+}) => {
+  const failed = [];
+  p.on("requestfailed", (request) => {
+    if (request.url().endsWith("/api/studio/generate")) failed.push(request);
+  });
+  await slowStudio(p, "generate");
+  await p.goto("/");
+  await connectAI(p);
+  acceptDialogs(p);
+  const dialog = await scanBoard(p);
+
+  await btn(dialog, "AI 修图").click();
+  await expect(btn(dialog, "取消请求")).toBeVisible();
+
+  // Open the config dialog and clear the connection: sessionEpoch advances, so
+  // the in-flight repair belongs to a dead session and must not land.
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await btn(config, "清除配置").click();
+  await expect(config.getByText("连接已清除")).toBeVisible();
+  await btn(config, "关闭").click();
+
+  await expect
+    .poll(() => failed.length, { timeout: 3000 })
+    .toBeGreaterThanOrEqual(1);
+  await expect(btn(dialog, "取消请求")).toHaveCount(0);
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await expect(dialog.locator(".scan-stats")).not.toContainText("AI 修图后");
+  await p.waitForTimeout(200);
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+});
+
+test("importing an SVG as an external flat chart is rejected", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+
+  await dialog.locator(".scan-spell summary").click();
+  await dialog
+    .getByLabel("导入外部白底平涂图")
+    .setInputFiles({
+      name: "evil.svg",
+      mimeType: "image/svg+xml",
+      buffer: Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#000"/></svg>',
+      ),
+    });
+  await expect(dialog.getByRole("alert")).toContainText("不接受 SVG");
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
 });

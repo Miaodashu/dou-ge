@@ -36,6 +36,9 @@ export type RepairFacts = {
   // Palette codes present, for naming the actual plastics. Optional because the
   // caller may not have them resolved.
   colorNames?: readonly string[];
+  // Intrinsic colours reported by the VLM (semantic names, hex, or MARD codes).
+  // These describe the real subject, not a possibly broken local draft.
+  dominantColors?: readonly string[];
 };
 
 export type CraftPrompt = {
@@ -103,35 +106,53 @@ function fit(text: string, max: number): string {
 //      which is the single most common complaint about this kind of tool;
 //   4. `纯白色背景` -- the sampler reads near-white as an empty cell, so a
 //      tinted or gradient background turns into a phantom silhouette.
-export function repairPromptFor(facts: RepairFacts): CraftPrompt {
-  const { cols, rows, fill, colors, kind } = facts;
-  const pct = Math.round(fill * 100);
+//
+// Deliberately NOT included: statistics from the local draft (fill %, colour
+// count). Those came from a classifier that is broken precisely when the user
+// needs the model's help; feeding them in turns a wrong reading into an
+// instruction to preserve it (e.g. a mat full of phantom beads tells the model
+// to keep the whole background). The prompt describes only the photo and the
+// VLM's intrinsic colours.
+export function orthographicCleanPromptFor(facts: RepairFacts): CraftPrompt {
+  const { cols, rows, kind } = facts;
 
   const surface =
     kind === "pegboard_wip"
       ? "拼豆钉板半成品实拍照片（能看到钉板与空钉）"
       : "已熨烫成型的拼豆成品照片（表面平整、无钉板、无钉孔）";
 
+  const colors = [
+    ...(facts.colorNames ?? []),
+    ...(facts.dominantColors ?? []),
+  ]
+    .map((c) => c.trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  const colorHint = colors.length ? `主色参考：${colors.join("、")}。` : "";
+
   const affirmative = fit(
     [
       `把这张${surface}还原成一张扁平的拼豆图纸：${cols} 列 × ${rows} 行的规则网格，正视角，完全无透视、无阴影、无反光、无镜头畸变。`,
       "每一格画一颗圆形拼豆，豆子之间留清晰缝隙，豆心可留一个小圆孔；空白格留纯白色。",
-      "严格保持原图的人物轮廓、姿态、构图与每一块颜色分布，不要美化、不要换风格、不要重绘成插画、不要添加或删除元素。",
-      `当前自动识别已判出约 ${pct}% 的格位、${colors} 种颜色：请以这些已判出的格位为基准修补，不要推翻整体构图。`,
+      "严格保持原图的主体轮廓、姿态、构图与每一块颜色分布，不要美化、不要换风格、不要重绘成插画、不要添加或删除元素。",
       "把断开的外轮廓接上、把被遮挡或漏掉的内部格位补齐、把噪点碎色并成整块平涂。",
       kind === "pegboard_wip"
         ? "空钉位要画成纯白色空格，不要把钉柱画成豆子。"
         : "熨烫件没有钉孔，不要把孔洞画成黑点。",
-      "纯白色背景，主体完整位于画面内，四周留出一格空白边。",
+      "纯白色背景（#FFFFFF），不要底纸方格线、刻度或桌面纹理，主体完整位于画面内且紧贴网格边缘。",
       "不要任何文字、字母、数字、水印、签名、边框、标尺或网格线。",
-    ].join(""),
+      colorHint,
+    ]
+      .filter(Boolean)
+      .join(""),
     LIMITS.prompt,
   );
 
   const negative = fit(
     [
       "文字，字母，数字，水印，签名，logo，边框，网格线，标尺，图例，色号标签，",
-      "照片感，真实照片，景深，虚化，镜头光晕，反光，投影，明暗渐变，环境光，",
+      "切割垫方格线，底纸方格，桌面纹理，刻度线，阴影，投影，手影，暗角，",
+      "照片感，真实照片，景深，虚化，镜头光晕，反光，明暗渐变，环境光，",
       "透视，俯拍，倾斜，旋转，梯形变形，桶形畸变，",
       "写实渲染，3D 渲染，塑料质感，珠子高光，金属反光，",
       "美化，插画化，动漫化，换风格，重绘，换脸，改造型，添加配饰，添加背景元素，",
@@ -143,16 +164,23 @@ export function repairPromptFor(facts: RepairFacts): CraftPrompt {
     LIMITS.negative,
   );
 
-  // Guidance: a sparse draft needs the model to add structure, so it should be
-  // allowed to move further from the photo. A nearly complete draft needs the
-  // opposite -- any drift destroys detail that was already correct.
+  // Guidance is fixed per photo kind. It deliberately ignores the local
+  // draft's fill ratio: that ratio comes from the classifier that is broken
+  // precisely when the model is needed (a misread cutting mat reads as 95%
+  // full), and feeding it into strength made the prompt order the model to
+  // preserve the mistake.
   const strength = clamp(
-    fill < 0.25 ? 0.62 : fill < 0.55 ? 0.52 : fill < 0.8 ? 0.42 : 0.34,
+    kind === "ironed_piece" ? 0.48 : 0.44,
     LIMITS.strengthMin,
     LIMITS.strengthMax,
   );
 
   return { affirmative, negative, strength };
+}
+
+// Backwards-compatible name used by the existing call sites.
+export function repairPromptFor(facts: RepairFacts): CraftPrompt {
+  return orthographicCleanPromptFor(facts);
 }
 
 // Some vendors ignore `negative_prompt` entirely (Gemini, and most
@@ -236,165 +264,8 @@ export function externalSpell(
   ].join("\n");
 }
 
-// ---------------------------------------------------------------------------
-// Controlled restyle cards (Img2Img)
-// ---------------------------------------------------------------------------
-//
-// The repair prompt above assumes the source is already a chart. These three
-// assume the opposite: the source is a *photo*, and the model is being asked to
-// reconstruct it. That is the one thing a local algorithm genuinely cannot do --
-// a 24x24 pendant cannot carry fur texture, so a real cat photo has to be
-// redrawn as flat colour blocks before it is worth converting.
-//
-// Three cards, not a free-text box. The reason is not convenience: an open
-// prompt on an Img2Img endpoint reliably produces a redraw of a *different*
-// character, and the user has no way to tell that happened until they have
-// already spent the call. Each card is a fixed reconstruction contract with one
-// optional free-text slot for a feature the user wants preserved.
-
-export type RestyleCardId = "pet-chibi" | "portrait-q" | "line-clean";
-
 // How a vendor wants to receive the negative terms. Vendors with a native
 // `negative_prompt` field get them separately; the rest need them folded in, or
 // the model never sees them at all (it does not error -- it just carries on
 // drawing watermarks).
 export type PromptDialect = "affirmative" | "split_negative";
-
-export type RestyleCard = {
-  id: RestyleCardId;
-  title: string;
-  subtitle: string;
-  // Colours beyond this stop being a hand-designed chart and start being a
-  // quantiser artefact. The UI seeds its colour cap with it.
-  recommendedMaxColors: number;
-  // Img2Img guidance per card. `line-clean` has to stay close to the source --
-  // it is a repair, not a redraw -- while `pet-chibi` is asked to change the
-  // proportions of the subject, which needs room to move.
-  strength: number;
-  buildPrompts: (opts: {
-    size: number;
-    isPendant: boolean;
-    // One line of "keep this" from the user, e.g. "保留红项圈和左耳白斑".
-    keepNote?: string;
-    dialect: PromptDialect;
-  }) => { prompt: string; negativePrompt?: string; strength: number };
-};
-
-// The negatives that are true for all three cards. Each corresponds to a fault
-// that shipped: fur texture survives quantisation as grey mush, a soft shadow
-// becomes a second figure, and "photorealistic" is what a model produces when it
-// decides to ignore the flat-fill instruction.
-const ALL_CARD_NEGATIVE =
-  "写实毛发纹理，摄影质感，景深虚化，柔和渐变阴影，地面投影，复杂背景，场景元素，文字，字母，数字，水印，签名，logo，边框，网格线，照片感，3D 渲染，塑料质感，珠光高光，金属反光，多个人物，多余肢体，畸变的脸，模糊，噪点，JPEG 压缩块";
-
-// A flat, front-lit, white-background reconstruction contract.
-//
-// The trailing clauses are the ones the *converter* needs rather than the user:
-//   * `纯白色背景` -- the sampler reads near-white as an empty cell, so a tinted
-//     or gradient background becomes a phantom silhouette;
-//   * `四周留一格空白边` -- without it the subject runs to the frame edge and the
-//     auto-trim has no background left to anchor on;
-//   * `不要文字` -- a caption or watermark becomes beads, and it is unrecoverable
-//     after conversion because it is not distinguishable from the figure.
-function restylePrompt(
-  body: string,
-  opts: {
-    size: number;
-    isPendant: boolean;
-    keepNote?: string;
-    dialect: PromptDialect;
-    // Carried through so the card declares its guidance once, on the card,
-    // rather than duplicating the number at the call site.
-    strength: number;
-  },
-): { prompt: string; negativePrompt?: string; strength: number } {
-  const { size, isPendant, keepNote, dialect, strength } = opts;
-  const grid = `${size} 列 × ${size} 行`;
-  const scale = isPendant
-    ? "主体要占满画面、轮廓粗、色块大、五官极简，不要细碎装饰或背景物件。"
-    : "主体居中偏大，外轮廓连贯，分区色块明确，减少细碎纹理。";
-
-  const note = keepNote?.trim()
-    ? `必须保留这些特征：${keepNote.trim().slice(0, 80)}。`
-    : "";
-
-  const affirmative = fit(
-    [
-      body,
-      scale,
-      note,
-      `画面按 ${grid} 的规则网格来构思，每个格子一颗圆豆，色块平整、边界清晰、同一色块内不要渐变。`,
-      "扁平正视角，无透视、无阴影、无反光，纯白色背景，主体完整位于画面内，四周留出一格空白边。",
-      "不要任何文字、字母、数字、水印、签名、边框、标尺或网格线。",
-    ]
-      .filter(Boolean)
-      .join(""),
-    LIMITS.prompt,
-  );
-
-  if (dialect === "split_negative")
-    return {
-      prompt: affirmative,
-      negativePrompt: fit(ALL_CARD_NEGATIVE, LIMITS.negative),
-      strength,
-    };
-
-  // Folded dialect: the negatives have to become part of the positive text, and
-  // the *whole thing* still has to fit the prompt budget, so `fit` runs on the
-  // merged string rather than on each half.
-  return {
-    prompt: fit(`${affirmative}避免出现：${ALL_CARD_NEGATIVE}`, LIMITS.prompt),
-    strength,
-  };
-}
-
-const PET_CHIBI: RestyleCard = {
-  id: "pet-chibi",
-  title: "萌宠大头章",
-  subtitle: "猫狗小宠生活照 → 圆头大眼的挂件底稿",
-  recommendedMaxColors: 10,
-  strength: 0.68,
-  buildPrompts: (opts) =>
-    restylePrompt(
-      "把这张宠物照片改画成 Q 版拼豆风格的萌宠大头章：提取毛色的分界、耳朵形状和身上的配饰，归纳成 6 到 10 种纯平涂色块（flat cel-shading），加闭合的粗黑外轮廓，把眼睛适度放大变圆但不改变眼色。",
-      { ...opts, strength: 0.68 },
-    ),
-};
-
-const PORTRAIT_Q: RestyleCard = {
-  id: "portrait-q",
-  title: "Q 版半身头像",
-  subtitle: "情侣照 / 爱豆照 / 自拍 → 2 头身日系扁平贴纸风",
-  recommendedMaxColors: 12,
-  strength: 0.6,
-  buildPrompts: (opts) =>
-    restylePrompt(
-      "把这张人物照片改画成 2 头身的 Q 版半身头像：保留发型轮廓、发色、眼镜和服装领口这些能认出是谁的特征，转成日系扁平矢量贴纸风，面部不要阴影杂色，五官简化并提高对比。",
-      { ...opts, strength: 0.6 },
-    ),
-};
-
-const LINE_CLEAN: RestyleCard = {
-  id: "line-clean",
-  title: "糊图修线去杂",
-  subtitle: "模糊网图 / 老旧表情包 → 边缘清晰的可转图纸",
-  recommendedMaxColors: 14,
-  strength: 0.35,
-  buildPrompts: (opts) =>
-    restylePrompt(
-      "严格保持原图的主体构图与比例不变（高图像忠实度），只做清理：清除 JPEG 噪点、渐变杂光与模糊的抗锯齿边缘，把色块拉平，把断开的外轮廓黑线补齐连上，把零散杂色并成整块平涂。不要重画成别的角色、不要改风格、不要增删元素。",
-      { ...opts, strength: 0.35 },
-    ),
-};
-
-export const RESTYLE_CARDS: readonly RestyleCard[] = [
-  PET_CHIBI,
-  PORTRAIT_Q,
-  LINE_CLEAN,
-];
-
-export function restyleCard(id: RestyleCardId): RestyleCard {
-  const found = RESTYLE_CARDS.find((c) => c.id === id);
-  if (!found) throw Error(`未知的重构卡：${id}`);
-  return found;
-}

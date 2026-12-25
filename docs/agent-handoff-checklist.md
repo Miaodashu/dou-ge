@@ -13,7 +13,6 @@
 1. **构建与验收基线命令**：
    - 全量类型检查 + 生产构建 + Node 单元测试：`npm test`
    - 全量浏览器端到端验收（390px 手机 + 1440px 桌面）：`npm run test:acceptance`（若本机未装 Playwright 浏览器缓存，可设 `DOUGE_CHROMIUM_EXECUTABLE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`）
-   - 平台前端契约测试：`npx playwright test --config=tests/playwright.platform.config.mjs`
 2. **隐私与存储不变量（`tests/studio.spec.js:368` 会全库正则扫描断言）**：
    - **严禁**将 API Key、会话 `token`、或用户上传的未处理原始照片写入 `localStorage`、`sessionStorage` 或 `ai-projects` IndexedDB；
    - `Work` 默认 `keep: false`，写入 `douge-studio` IndexedDB 时 `access()` 会自动剥离 `source` 与 `ref`，仅在当前页面内存中保留；导出的 `douge/1` JSON（`fileOf()`）也必须剥离 `source` 与 `ref`。
@@ -253,6 +252,8 @@
 
 ### WP-4：「AI 洗图与来图萌化台」UI 转型与 E2E 同步迁移
 
+> **已下线（历史存档）**：原「AI 创作」页面及 `AIStudio.tsx`、`RestylePanel.tsx`、`WashPanel.tsx`、`AIMotion.tsx`、`PlatformAI.tsx`、`ai-*.spec.js`、`playwright.platform*.config.mjs` 均已删除，产品入口收敛为「实拍还原」。以下记录仅保留设计背景，其中文件路径与测试命令不再有效；当前验收入口为 `npm test && npm run test:acceptance`。
+
 - **优先级**：P2
 - **依赖**：WP-2
 - **任务清单**：
@@ -265,7 +266,7 @@
     - 右侧预览区展示 **Before（普通直转）/ After（洗图萌化后）对比切换** + **`CraftScore` 可拼性体检标签**（连通块数、细连接数、耗豆颗数）。
   - [x] **同提交同步更新 Playwright E2E 测试套件**：（模式 A 由 WP-4a、模式 B/C 由 WP-4b/c 完成）
     - 核对并同步更新 `tests/ai-studio.spec.js`、`tests/ai-split.spec.js`、`tests/ai-preview-history.spec.js` 及 `tests/studio.spec.js:287-379` 中涉及旧文本输入框的按钮与流程断言，保留全部安全、取消请求、限流报错、响应式防溢出与密钥/原图零残留断言。
-- **验收标准（DoD）**：`npm test && npm run test:acceptance` 及 `playwright.platform.config.mjs` 全部通过。
+- **验收标准（DoD）**：`npm test && npm run test:acceptance` 全部通过（原 `playwright.platform.config.mjs` 已随平台前端面板下线）。
 
 #### WP-4a 施工记录：模式 A（本机洗图）落地
 

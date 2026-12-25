@@ -4,7 +4,7 @@ Node 20.20 或更新版本（纯 Node.js + 浏览器本地架构，无 Python �
 
 ## 日常使用
 
-在首页选「图片转图」「小挂件」「自由绘制」「垫图描绘」或「AI 创作」。普通转图默认 64 格、24 色，小挂件从 24 格开始（16–36 格范围）。可调整宽高、构图和色数，在「比较其他方案」切换结果，直接进入创作台编辑。
+在首页选「图片转图」「小挂件」「自由绘制」「垫图描绘」或「实拍还原」。普通转图默认 64 格、24 色，小挂件从 24 格开始（16–36 格范围）。可调整宽高、构图和色数，在「比较其他方案」切换结果，直接进入创作台编辑。「实拍还原」支持上传已熨烫成品图或钉板垫板图，自动锁相识别行列与色号并 1:1 挂垫图进画布。
 
 ### 1. 转图与细节精控
 
@@ -37,21 +37,22 @@ Node 20.20 或更新版本（纯 Node.js + 浏览器本地架构，无 Python �
 
 ---
 
-## AI 工作室与多厂商配置
+## AI 实拍还原与多厂商配置
 
-从左侧「AI 创作」或首页入口打开工作室。提示词、会话固定要求、候选图和选稿按会话保存在当前浏览器 IndexedDB（单会话最多保留 24 轮）。
+原「AI 创作」文生图页面已下线，访问旧路由 `#AI 创作` 会自动重定向回首页；历史 `origin: "AI 创作"` 作品仍可在作品库正常查看与编辑。AI 能力全面聚焦「实拍还原」：
 
-- **多厂商预设连接（BYOK）**：本地开发服务（`npm run dev`）挂载 `server/ai.mjs`，仅接受本机回环地址（`127.0.0.1` / `localhost`）同源调用。点击右上角「配置服务」可一键切换五大内置预设：
-  - **OpenAI**（`gpt-image-1` 支持参考图改绘与原生透明底、`dall-e-3`）
-  - **Google Gemini**（`gemini-2.5-flash-image` 支持参考图多模态改绘、`imagen-3.0-generate-002`）
-  - **火山方舟 · 豆包 Seedream**（支持标准模型 ID 或 `ep-...` 推理接入点）
-  - **阿里百炼 · 通义万相**（内置异步任务提交与轮询拉图适配）
-  - **SiliconFlow · 硅基流动**（`Kwai-Kolors/Kolors` 支持参考图、`FLUX.1-schnell`）
+- **实拍还原工作台**：在「实拍还原」弹窗内直接配置 AI 服务（无需跳转）；支持「钉板垫板图（半成品）」与「已熨烫成品图」双模式，四角透视拉正、4× 放大镜、锁相采样圆点预览、`列/行 ±1` 实时微调、同屏半透明重叠 + 按住看原图核对，并可 1:1 挂载拉直原图进入像素编辑。
+- **本地优先与隐私分层**：本机自动锁相识别（`alignLatticePhase`）完全离线不上传；仅点击「AI 智能识别」（`POST /api/studio/analyze`）或「AI 修图」（原图正交重构）时，经用户二次确认才通过本机回环网关发往用户自配厂商，原图与密钥不落盘。无 API Key 时可复制动态格数咒语到豆包/即梦处理，再导入白底平涂图自动裁边落格。
+- **多厂商预设连接（BYOK）**：本地开发服务（`npm run dev`）挂载 `server/ai.mjs`，仅接受本机回环地址（`127.0.0.1` / `localhost`）同源调用。支持五大内置预设并分别选择图像重构模型与视觉分析模型：
+  - **OpenAI**（`gpt-image-1` 支持参考图改绘、视觉 `gpt-4o-mini`）
+  - **Google Gemini**（`gemini-2.5-flash-image`、视觉 `gemini-2.5-flash`）
+  - **火山方舟 · 豆包**（支持标准模型 ID、`ep-...` 推理接入点与视觉模型）
+  - **阿里百炼 · 通义**（图像重构与 `qwen-vl-max` / `qwen-vl-plus` 多模态视觉分析）
+  - **SiliconFlow · 硅基流动**（`Kwai-Kolors/Kolors`、视觉 `Qwen/Qwen2.5-VL-72B-Instruct`）
   - 也可在启动前通过环境变量 `DOUGE_IMAGE_BASE` 注入受信任的 HTTPS 兼容接口根地址。
-- **会话体验**：支持添加 **「会话固定要求」**（如“保留蓝色围巾”，每轮自动编译入拼豆专用提示词）、选中任意候选点 **「以此稿继续改绘」**、勾选右侧 **「像素网格对齐」**；点击「进入像素编辑」生成独立作品时，会自动将候选原图挂载为编辑器垫图以便对照微调。
 - **密钥与安全边界**：
   - API Key **零落盘**：提交测试连接后输入框立即清空，密钥仅存于本机 Node 进程内存中（有效期 30 分钟，重启服务或点「清除配置」立即销毁，绝不写入浏览器存储、数据库或日志）；
-  - 服务端内置 `server/security.mjs`：拦截私网/云元数据 IP 与 DNS 重绑定（防 SSRF）、强制厂商图片下载域名白名单、校验 PNG/JPEG/WebP 二进制帧头并拦截 `> 4096×4096` 像素解压炸弹与 SVG 脚本注入、全量报错密钥脱敏及单会话并发限流。
+  - 服务端内置 `server/security.mjs`：拦截私网/云元数据 IP 与 DNS 重绑定（防 SSRF）、强制厂商图片下载域名白名单、校验 PNG/JPEG/WebP 二进制帧头并拦截 `> 4096×4096` 像素解压炸弹与 SVG 脚本注入、全量报错密钥脱敏及单会话并发限流；`/api/studio/analyze` 返回的模型 JSON 经 `sanitizeVisionAnalysis` 逐字段白名单清洗与范围夹紧。
 
 构建纯静态托管包（自动关闭本机配置入口，仅提供离线演示）：
 
@@ -96,7 +97,7 @@ npx playwright install chromium
 npm run test:acceptance
 ```
 
-该命令自动生成合成测试图，在隔离的 `127.0.0.1:5182` 启动测试服务并运行全部创作台、移动端 390px/710px 响应式布局、小挂件、AI 工作室与 Worker 故障恢复测试，无需真实图片或真实 API Key。
+该命令自动生成合成测试图，在隔离的 `127.0.0.1:5182` 启动测试服务并运行全部创作台、移动端 390px/710px 响应式布局、小挂件、实拍还原（含 VLM 分析、±1 锁相、叠图核对与密钥零落盘）与 Worker 故障恢复测试，无需真实图片或真实 API Key。
 
 ---
 
@@ -112,14 +113,14 @@ DOUGE_PLATFORM_DB_URL=postgres://localhost:5432/douge_dev npm run dev:platform
 ```
 
 3. 如需接入真实生图厂商联调，附加 `DOUGE_PLATFORM_PROVIDER`、`DOUGE_PLATFORM_API_KEY`（及可选 `DOUGE_PLATFORM_MODEL`、`DOUGE_PLATFORM_PRICE`）。
-4. 账本与并发事务测试：指定独立测试库 `DOUGE_PLATFORM_TEST_DB_URL` 后执行 `npm run test:platform`。平台前端契约测试执行 `npx playwright test --config=tests/playwright.platform.config.mjs`。
+4. 账本与并发事务测试：指定独立测试库 `DOUGE_PLATFORM_TEST_DB_URL` 后执行 `npm run test:platform`。
 
 ---
 
 ## 目录结构
 
 - `src/main.tsx`：前端挂载入口
-- `src/studio/`：统一工作台（首页、新建转图、像素画布与精修、豆仓备料与分板跟拼、AI 工作室、数据实验室与盲选评估）
+- `src/studio/`：统一工作台（首页、新建转图、实拍还原、像素画布与精修、豆仓备料与分板跟拼、数据实验室与盲选评估）
 - `src/algorithm/`：拼豆转换核心与 Web Worker（`color.ts` 统一 Oklab/CIEDE2000 度量、`engine.ts` 多模式采样与锚点限色、`grid-snap.ts` 像素网格检测与吸附、`mini.ts` / `pendant.ts` / `structure.ts` 小挂件与连通结构、`size-advice.ts` 尺寸推荐、`quality.ts` / `retouch.ts` / `smart.ts` 智能精修）
 - `src/render/`：色板映射、画布渲染与取景变换
 - `src/storage/`：分板与库存纯函数（`boards.ts`）、评测汇总（`eval.ts`）、画笔插值（`records.ts`）

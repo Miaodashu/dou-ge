@@ -1,7 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { Popup, pickFile } from "./common";
-import { imageFile } from "./model";
-import { scene } from "./art";
+import { Popup } from "./common";
 
 export type ProviderModelOption = {
   id: string;
@@ -10,12 +8,19 @@ export type ProviderModelOption = {
   transparentBg: boolean;
 };
 
+export type ProviderVisionModelOption = {
+  id: string;
+  label: string;
+};
+
 export type ProviderOption = {
   id: string;
   label: string;
   defaultModel: string;
+  defaultVisionModel?: string | null;
   allowCustomModel: boolean;
   models: ProviderModelOption[];
+  visionModels?: ProviderVisionModelOption[];
 };
 
 export type AICapabilities = {
@@ -43,6 +48,7 @@ let session = {
   service: "OpenAI",
   label: "OpenAI",
   model: "gpt-image-1",
+  visionModel: "gpt-4o-mini",
   token: "",
   capabilities: defaultCapabilities("gpt-image-1"),
 };
@@ -88,6 +94,7 @@ export const currentAIService = () => ({
   service: session.service,
   name: session.label || session.service,
   model: session.model,
+  visionModel: session.visionModel || session.model,
   capabilities: session.capabilities,
   epoch: sessionEpoch,
 });
@@ -109,6 +116,7 @@ function normalizeProviders(doc: {
         id: s,
         label: s,
         defaultModel: "gpt-image-1",
+        defaultVisionModel: "gpt-4o-mini",
         allowCustomModel: true,
         models: [
           {
@@ -124,36 +132,38 @@ function normalizeProviders(doc: {
             transparentBg: false,
           },
         ],
+        visionModels: [
+          { id: "gpt-4o-mini", label: "GPT-4o mini（视觉分析）" },
+        ],
       }));
   }
   return [];
 }
 
+// The AI service configuration dialog. It only manages the in-memory provider
+// session (30-minute TTL, key never persisted); the photo-recovery wizard opens
+// it without unmounting its own state, so uploading a photo then connecting a
+// key does not lose the image or the corner alignment.
 export function AI({
   close,
-  apply,
-  reference,
-  settings,
+  settings = true,
   settingsOnly = false,
+  reference: _reference,
+  apply: _apply,
 }: {
   close: () => void;
-  apply: (url: string, trace: boolean) => void;
-  reference?: string;
-  settings: boolean;
+  settings?: boolean;
   settingsOnly?: boolean;
+  reference?: string;
+  apply?: (url: string, trace: boolean) => void;
 }) {
-  const [config, C] = useState(settings),
-    [providers, P] = useState<ProviderOption[]>([]),
+  const [providers, P] = useState<ProviderOption[]>([]),
     [service, V] = useState(session.service),
     [model, M] = useState(session.model),
+    [visionModel, VM] = useState(session.visionModel),
     [reveal, R] = useState(false),
-    [edit, E] = useState(false),
-    [img, I] = useState(reference || ""),
-    [desc, D] = useState(""),
-    [generated, G] = useState(""),
     [msg, N] = useState(""),
-    [busy, B] = useState(false),
-    [demo, A] = useState(!session.token);
+    [busy, B] = useState(false);
   const key = useRef<HTMLInputElement>(null),
     task = useRef<AbortController>(undefined);
 
@@ -183,6 +193,11 @@ export function AI({
         if (list.length && !list.some((p) => p.id === service)) {
           V(list[0].id);
           M(list[0].defaultModel);
+          VM(list[0].defaultVisionModel || "");
+        } else if (list.length) {
+          const found = list.find((p) => p.id === service);
+          if (found && !visionModel)
+            VM(found.defaultVisionModel || "");
         }
       })
       .catch(() => {});
@@ -190,21 +205,10 @@ export function AI({
       ac.abort();
       task.current?.abort();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function run(action: string) {
-    if (
-      action === "generate" &&
-      !confirm(
-        "将向 " +
-          (session.label || session.service) +
-          " 发送下方提示词" +
-          (edit ? "和所选图片" : "") +
-          "，可能产生费用。确认调用？",
-      )
-    )
-      return;
-    if (action === "generate") G("");
+  async function run(action: "test" | "clear") {
     const ctrl = new AbortController();
     task.current = ctrl;
     B(true);
@@ -215,10 +219,13 @@ export function AI({
       const v = await callAI(
         action,
         action === "test"
-          ? { service, model, key: secret }
-          : action === "clear"
-            ? {}
-            : { prompt: desc, image: edit ? img : undefined, confirm: true },
+          ? {
+              service,
+              model,
+              visionModel: visionModel.trim() || undefined,
+              key: secret,
+            }
+          : {},
         ctrl.signal,
       );
       if (ctrl.signal.aborted) return;
@@ -234,37 +241,28 @@ export function AI({
                 negativePrompt: v.capabilities.negativePrompt === true,
               }
             : currentCaps;
+        const resolvedVision =
+          typeof v.visionModel === "string" && v.visionModel
+            ? v.visionModel
+            : visionModel.trim() ||
+              activeProvider?.defaultVisionModel ||
+              model;
         session = {
           service,
           label: activeProvider?.label ?? service,
           model,
+          visionModel: resolvedVision,
           token: v.token,
           capabilities: caps,
         };
         sessionEpoch++;
-        E(false);
-        G("");
-        A(false);
+        VM(resolvedVision);
         N("已连接，本次会话有效期 30 分钟");
-        if (!settingsOnly) C(false);
       }
       if (action === "clear") {
         session.token = "";
         sessionEpoch++;
-        G("");
         N("连接已清除");
-        A(true);
-      }
-      if (action === "generate") {
-        const im = new Image();
-        if (
-          typeof v.image !== "string" ||
-          !/^data:image\/(?:png|jpeg|webp);base64,/.test(v.image)
-        )
-          throw Error("服务未返回图片");
-        im.src = v.image;
-        await im.decode();
-        if (!ctrl.signal.aborted) G(v.image);
       }
     } catch (e) {
       if (!ctrl.signal.aborted) N((e as Error).message);
@@ -273,8 +271,10 @@ export function AI({
     }
   }
 
+  void settings;
+  void settingsOnly;
   return (
-    <Popup title={config ? "AI 服务设置" : "AI 创作"} close={close}>
+    <Popup title="AI 服务设置" close={close}>
       <div className="stack5">
         <div className="row5">
           <b>
@@ -282,186 +282,108 @@ export function AI({
               ? (session.label || session.service) + " · " + session.model
               : "尚未连接服务"}
           </b>
-          {!settingsOnly && (
-            <button
-              className="line5"
-              disabled={busy}
-              onClick={() => C(!config)}
-            >
-              {config ? "返回创作" : "配置服务"}
-            </button>
-          )}
         </div>
-        {config ? (
+        <p>
+          仅在本机服务会话中使用密钥。测试连接只验证厂商与模型权限，刷新页面需重新连接。
+        </p>
+        {providers.length ? (
           <>
-            <p>
-              仅在本机服务会话中使用密钥。测试连接只验证厂商与模型权限，刷新页面需重新连接。
-            </p>
-            {providers.length ? (
-              <>
-                <select
-                  disabled={busy}
-                  aria-label="服务商"
-                  value={service}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    V(nextId);
-                    const found = providers.find((p) => p.id === nextId);
-                    if (found) M(found.defaultModel);
-                  }}
-                >
-                  {providers.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-                {activeProvider && activeProvider.models.length > 0 && (
-                  <div className="flow5" role="group" aria-label="预设模型">
-                    {activeProvider.models.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        disabled={busy}
-                        aria-pressed={model === m.id}
-                        onClick={() => M(m.id)}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <input
-                  disabled={busy || activeProvider?.allowCustomModel === false}
-                  aria-label="模型"
-                  value={model}
-                  onChange={(e) => M(e.target.value)}
-                  placeholder="图像模型 ID（如 gpt-image-1 或火山 ep- 接入点）"
-                />
-                <small>
-                  当前能力：
-                  {currentCaps.referenceImage ? "支持参考图改绘" : "仅文字生图"}
-                  {currentCaps.transparentBg ? " · 支持原生透明底" : ""}
-                </small>
-                <input
-                  ref={key}
-                  disabled={busy}
-                  aria-label="API Key"
-                  type={reveal ? "text" : "password"}
-                  autoComplete="off"
-                  placeholder="API Key"
-                />
-                <div className="flow5">
-                  <button onClick={() => R(!reveal)}>
-                    {reveal ? "隐藏" : "显示"}密钥
-                  </button>
+            <select
+              disabled={busy}
+              aria-label="服务商"
+              value={service}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                V(nextId);
+                const found = providers.find((p) => p.id === nextId);
+                if (found) {
+                  M(found.defaultModel);
+                  VM(found.defaultVisionModel || "");
+                }
+              }}
+            >
+              {providers.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+            {activeProvider && activeProvider.models.length > 0 && (
+              <div className="flow5" role="group" aria-label="预设模型">
+                {activeProvider.models.map((m) => (
                   <button
+                    key={m.id}
+                    type="button"
                     disabled={busy}
-                    className="solid5"
-                    onClick={() => run("test")}
+                    aria-pressed={model === m.id}
+                    onClick={() => M(m.id)}
                   >
-                    测试连接
+                    {m.label}
                   </button>
-                  <button disabled={busy} onClick={() => run("clear")}>
-                    清除配置
-                  </button>
-                </div>
-              </>
-            ) : (
-              <p>本机服务未就绪，请返回创作体验演示。</p>
+                ))}
+              </div>
             )}
-          </>
-        ) : (
-          <>
+            <input
+              disabled={busy || activeProvider?.allowCustomModel === false}
+              aria-label="模型"
+              value={model}
+              onChange={(e) => M(e.target.value)}
+              placeholder="图像模型 ID（如 gpt-image-1 或火山 ep- 接入点）"
+            />
+            {activeProvider?.visionModels &&
+              activeProvider.visionModels.length > 0 && (
+                <div className="flow5" role="group" aria-label="预设视觉模型">
+                  {activeProvider.visionModels.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={visionModel === m.id}
+                      onClick={() => VM(m.id)}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            <input
+              disabled={busy || activeProvider?.allowCustomModel === false}
+              aria-label="视觉模型"
+              value={visionModel}
+              onChange={(e) => VM(e.target.value)}
+              placeholder="视觉分析模型 ID（留空自动用厂商默认多模态模型）"
+            />
+            <small>
+              当前能力：
+              {currentCaps.referenceImage ? "支持参考图改绘" : "仅文字生图"}
+              {currentCaps.transparentBg ? " · 支持原生透明底" : ""}
+            </small>
+            <input
+              ref={key}
+              disabled={busy}
+              aria-label="API Key"
+              type={reveal ? "text" : "password"}
+              autoComplete="off"
+              placeholder="API Key"
+            />
             <div className="flow5">
+              <button onClick={() => R(!reveal)}>
+                {reveal ? "隐藏" : "显示"}密钥
+              </button>
               <button
                 disabled={busy}
-                aria-pressed={!edit}
-                onClick={() => E(false)}
+                className="solid5"
+                onClick={() => run("test")}
               >
-                文字生图
+                测试连接
               </button>
-              <button
-                disabled={
-                  busy || (!demo && !session.capabilities.referenceImage)
-                }
-                aria-pressed={edit}
-                onClick={() => E(true)}
-              >
-                参考图改绘
+              <button disabled={busy} onClick={() => run("clear")}>
+                清除配置
               </button>
             </div>
-            {edit && (
-              <>
-                <button
-                  className="line5"
-                  disabled={busy}
-                  onClick={() =>
-                    pickFile(async (f) => I(await imageFile(f)), N)
-                  }
-                >
-                  选择参考图
-                </button>
-                {img && <img className="aiImage5" src={img} />}
-              </>
-            )}
-            <textarea
-              disabled={busy}
-              placeholder="描述主体、配色和风格，例如海边灯塔，暖色像素画"
-              maxLength={1500}
-              rows={4}
-              value={desc}
-              onChange={(e) => D(e.target.value)}
-            />
-            <label>
-              <input
-                type="checkbox"
-                disabled={!session.token || busy}
-                checked={demo}
-                onChange={(e) => {
-                  A(e.target.checked);
-                  if (!e.target.checked && !session.capabilities.referenceImage)
-                    E(false);
-                  G("");
-                }}
-              />{" "}
-              本机演示 · 固定示意图，不调用模型
-            </label>
-            {demo ? (
-              <button
-                className="solid5"
-                onClick={() => {
-                  const c = document.createElement("canvas");
-                  scene(c, false, true);
-                  G(c.toDataURL());
-                }}
-              >
-                查看模拟结果
-              </button>
-            ) : (
-              <button
-                className="solid5"
-                disabled={busy || !desc.trim() || (edit && !img)}
-                onClick={() => run("generate")}
-              >
-                确认内容并生成 · 可能计费
-              </button>
-            )}
-            {generated && (
-              <>
-                <b>{demo ? "模拟结果" : "生成结果"}</b>
-                <img className="aiImage5" src={generated} />
-                <div className="flow5">
-                  <button onClick={() => apply(generated, true)}>
-                    设为垫图
-                  </button>
-                  <button onClick={() => apply(generated, false)}>
-                    另开转图草稿
-                  </button>
-                </div>
-              </>
-            )}
           </>
+        ) : (
+          <p>本机服务未就绪，可稍后重试或使用离线识别。</p>
         )}
         {busy && (
           <button

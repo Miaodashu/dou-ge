@@ -1,7 +1,9 @@
 # 实拍拼豆板（半成品 / 成品）逆向还原图纸设计规范
 
 > 模块定位：用户用手机拍摄**钉板上拼了一半的半成品**或**已熨烫的成品/样品照片**，在浏览器本地逆向识别每格是否有豆及对应 MARD 色号，一键还原为可继续编辑、跟拼或导出分享的标准豆格图纸。  
-> 隐私与成本边界：**100% 纯浏览器本地计算（Canvas + Web Worker / TypeScript 纯数组运算），照片不上传服务器，零云端算力成本。**
+> 隐私与成本边界：**本机自动锁相识别与几何还原完全在浏览器本地计算（Canvas + TypeScript 纯数组运算），图片不上传**；仅当用户主动点击「AI 智能识别」或「AI 修图」并确认后，照片才通过本机回环网关（`127.0.0.1` / `localhost`）发往用户自配的厂商 API，原图与 API Key 均不落盘（`keep: false`）。
+
+> 当前实现已升级为「多模态 VLM 结构与色盘分析（`POST /api/studio/analyze`）+ 亚像素周期网格自动锁相（`alignLatticePhase`）+ 原图直入受控正交重构 + 1:1 同屏半透明叠图微调」管线。产品入口收敛为实拍还原单主线，原「AI 创作」文生图页面已下线，旧路由 `#AI 创作` 自动重定向至首页。
 
 ---
 
@@ -16,10 +18,24 @@
 
 ---
 
-## 二、 五步逆向识豆算法管线（`src/algorithm/board-scan.ts`）
+## 二、 两阶段 AI 协同 + 五步逆向识豆算法管线（`src/algorithm/board-scan.ts`）
+
+### 阶段 A：多模态 VLM 结构与色盘诊断（可选，需用户确认外发）
+
+- 接口 `POST /api/studio/analyze`（`server/ai.mjs` + `server/providers.mjs`），适配 OpenAI、Google Gemini、火山方舟豆包、阿里百炼 `qwen-vl`、SiliconFlow 五大厂商及自定义兼容服务；
+- 返回经 `sanitizeVisionAnalysis` 严格白名单清洗的 `VisionAnalysis`：主体外包框、逻辑宽高 `[cols, rows]`、背景类型（`pegboard` / `grid_mat` / `plain` / `unknown`）、偏色诊断、本征主色语义与推荐 MARD 色号、水印区域；
+- 不要求大模型直接输出逐格色号数组；精确落格由本地亚像素锁相完成。
+
+### 阶段 B：本机亚像素周期锁相与前景感知判空
+
+- `alignLatticePhase`：Oklab 正交梯度投影 + 1×/2× 豆孔谐波消歧 + 半格反相 `wallVar` 校验，输出真实 `pitchX/pitchY` 与亚像素相位；
+- 几何锁相与判空支持 `pegboard_wip`（空钉柱）与 `ironed_piece`（不规则熨烫成品）双模式：`ironed_piece` 启用二维光照平面补偿、切割垫方格细线抑制、边界连通漫水背景剥离、水印掩码剔除与自动色温白平衡（含 VLM `dominantColors` 先验）；
+- 支持 `±1` 列/行步进实时重采样，无需重新调用付费模型；另可选 Stage B 原图正交重绘（纯白底平涂图 + `autoTrimWhiteMargin` + 锁相回采），并以基于前景空间一致性的合理性闸门防止坏结果覆盖本地豆稿。
 
 ```text
-[实拍照片 RGBA]
+[实拍照片 RGBA] ──(可选)──> POST /api/studio/analyze ──> VisionAnalysis 先验
+      │
+      ▼  Step 0: alignLatticePhase（亚像素周期/相位锁相，消歧 1×/2× 谐波）
       │
       ▼  Step 1: 8-DoF Projective Homography（四角透视单应性拉直）
 [正交规整缓冲区: (W × 24) × (H × 24) px，每格固定 24×24 px]

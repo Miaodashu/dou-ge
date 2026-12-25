@@ -1,5 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { createProviderRegistry, validModelId } from "./providers.mjs";
+import {
+  createProviderRegistry,
+  sanitizeVisionAnalysis,
+  validModelId,
+} from "./providers.mjs";
 import {
   SlidingRateGuard,
   inspectImageBytes,
@@ -9,6 +13,43 @@ import {
 
 const MAX_SESSIONS = 32;
 const SESSION_TTL_MS = 30 * 60 * 1000;
+
+function buildVisionPrompt({ scanKind, hintCols, hintRows }) {
+  const kindText =
+    scanKind === "ironed_piece"
+      ? "这张照片是已经熨烫成型的拼豆成品（无钉板、豆孔已融化或半闭合，可能放在桌面/切割垫方格纸上，可能有手影、暖光和平台水印）。"
+      : "这张照片是放在带钉板上的未熨烫半成品（能看到钉板与空钉柱）。";
+  const hint =
+    hintCols && hintRows
+      ? `用户给出的粗略格数先验约为 ${hintCols} 列 × ${hintRows} 行（可能不准，请按画面实测修正）。`
+      : "";
+  return [
+    "你是拼豆图纸反推助手。请分析这张实拍照片，只输出一个严格合法的 JSON 对象，不要输出 Markdown 代码块或解释文字。",
+    kindText,
+    hint,
+    "JSON 字段要求：",
+    '{"subjectBox":[xmin,ymin,xmax,ymax]（0~1 归一化，主体外接框，可为 null）,',
+    '"estimatedCols": 整数（主体横向豆格数，4~128）, "estimatedRows": 整数（主体纵向豆格数，4~128）,',
+    '"backgroundType": "pegboard"|"grid_mat"|"plain"|"unknown",',
+    '"lightingCast": {"kind":"neutral"|"warm"|"cool"|"shadow", "aOffset": 数字, "bOffset": 数字, "note": "简述偏色"},',
+    '"dominantColors": [{"name":"颜色语义", "hex":"#rrggbb", "mardCode":"MARD 色号如 H1/A5", "weight":0~1}],',
+    '"watermarkRegions": [[xmin,ymin,xmax,ymax]], "confidence": 0~1}',
+    "要求 estimatedCols/estimatedRows 尽量准确数清主体最宽与最高的豆子列数/行数，不要被外侧切割垫方格线干扰。dominantColors 最多 12 个，优先给最准确的 MARD 色号。",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function parseImageDataUrl(image) {
+  const parts =
+    /^data:image\/(jpeg|png|webp);base64,([a-zA-Z0-9+/=\s]+)$/.exec(image);
+  if (!parts) return { error: "参考图格式不支持", status: 400 };
+  const raw = Buffer.from(parts[2].replace(/\s+/g, ""), "base64");
+  if (raw.length === 0 || raw.length > 12 * 1024 * 1024) {
+    return { error: "参考图体积无效或超出上限", status: 413 };
+  }
+  return { raw, format: parts[1] };
+}
 
 // Explicitly configured by the local operator. The browser cannot supply an arbitrary URL.
 export function aiService(request = fetch, options = {}) {
@@ -127,6 +168,17 @@ export function aiService(request = fetch, options = {}) {
       }
 
       if (isTest) {
+        let visionModel = provider.defaultVisionModel || v.model;
+        if (
+          b.visionModel !== undefined &&
+          b.visionModel !== null &&
+          b.visionModel !== ""
+        ) {
+          if (!validModelId(b.visionModel)) {
+            return reply(400, { error: "视觉模型 ID 不合法" });
+          }
+          visionModel = b.visionModel;
+        }
         const lease = testGuard.acquire("local-probe");
         if (!lease.ok) return reply(429, { error: lease.reason });
         releaseGuard = lease.release;
@@ -148,12 +200,96 @@ export function aiService(request = fetch, options = {}) {
           key: v.key,
           service: v.service,
           model: v.model,
+          visionModel,
           until: Date.now() + SESSION_TTL_MS,
         });
         return reply(200, {
           token: id,
+          visionModel,
           capabilities: provider.capabilities(v.model),
         });
+      }
+
+      if (action === "analyze") {
+        if (b.confirm !== true) {
+          return reply(400, { error: "请确认视觉分析请求" });
+        }
+        const scanKind =
+          b.scanKind === undefined ? "ironed_piece" : b.scanKind;
+        if (scanKind !== "ironed_piece" && scanKind !== "pegboard_wip") {
+          return reply(400, { error: "实拍类型不支持" });
+        }
+        const clampHint = (value) => {
+          if (value === undefined || value === null) return null;
+          if (
+            typeof value !== "number" ||
+            !Number.isInteger(value) ||
+            value < 4 ||
+            value > 128
+          )
+            return { error: "格数先验需为 4 至 128 的整数" };
+          return value;
+        };
+        const hintCols = clampHint(b.hintCols);
+        if (hintCols && typeof hintCols === "object")
+          return reply(400, { error: hintCols.error });
+        const hintRows = clampHint(b.hintRows);
+        if (hintRows && typeof hintRows === "object")
+          return reply(400, { error: hintRows.error });
+        if (typeof b.image !== "string" || !b.image) {
+          return reply(400, { error: "请提供需要分析的实拍图" });
+        }
+        const parsed = parseImageDataUrl(b.image);
+        if (parsed.error) return reply(parsed.status, { error: parsed.error });
+        let image;
+        if (request === fetch || parsed.raw.length >= 8) {
+          const check = inspectImageBytes(parsed.raw);
+          if (!check.ok) return reply(400, { error: check.reason });
+          image = {
+            bytes: parsed.raw,
+            mime: check.mime,
+          };
+        } else {
+          const head = parsed.raw.toString("utf8").trimStart();
+          if (head.startsWith("<"))
+            return reply(400, { error: "参考图格式不支持" });
+          image = {
+            bytes: parsed.raw,
+            mime: "image/" + parsed.format,
+          };
+        }
+        if (typeof provider.analyze !== "function") {
+          return reply(400, {
+            error: "当前服务不支持视觉分析，请更换服务商",
+          });
+        }
+        const visionModel =
+          typeof v.visionModel === "string" &&
+          v.visionModel &&
+          validModelId(v.visionModel)
+            ? v.visionModel
+            : provider.defaultVisionModel || v.model;
+        if (!validModelId(visionModel)) {
+          return reply(401, { error: "视觉模型配置无效，请重新连接" });
+        }
+        const lease = genGuard.acquire(token);
+        if (!lease.ok) return reply(429, { error: lease.reason });
+        releaseGuard = lease.release;
+        const rawText = await provider.analyze({
+          apiKey: v.key,
+          model: visionModel,
+          prompt: buildVisionPrompt({
+            scanKind,
+            hintCols: typeof hintCols === "number" ? hintCols : undefined,
+            hintRows: typeof hintRows === "number" ? hintRows : undefined,
+          }),
+          image,
+          request,
+          signal: ctrl.signal,
+        });
+        const analysis = sanitizeVisionAnalysis(rawText);
+        reply(200, { analysis });
+        return;
       }
 
       if (

@@ -4,15 +4,13 @@
 
 ## 启动与验证
 
-先按 [README 的平台联调说明](../README.md#平台-ai-点数服务本地联调) 准备独立的本机 PostgreSQL 数据库。运行 `npm run dev:platform` 会同时启动 Vite、平台 API 与后台 Worker，均仅监听本机回环地址。打开「AI 创作 → 平台生成 · 测试点数」即可联调。面向静态托管构建时按 `VITE_DOUGE_STATIC_PREVIEW=1 VITE_DOUGE_PLATFORM=0 npm run build` 显式关闭该入口，只部署 `dist/`。
+先按 [README 的平台联调说明](../README.md#平台-ai-点数服务本地联调) 准备独立的本机 PostgreSQL 数据库。运行 `npm run dev:platform` 会同时启动 Vite、平台 API 与后台 Worker，均仅监听本机回环地址。原前端「AI 创作 → 平台生成 · 测试点数」面板已随「AI 创作」页面一并下线，平台能力改为通过本机 API 与 `npm run test:platform` 验证。面向静态托管构建时按 `VITE_DOUGE_STATIC_PREVIEW=1 VITE_DOUGE_PLATFORM=0 npm run build` 显式关闭本机配置入口，只部署 `dist/`。
 
-| 入口                                                                     | 用途                                                                                                                |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `npm run dev:platform`                                                   | 本机一键启动（需设置 `DOUGE_PLATFORM_DB_URL`），默认页面端口 `5173`、API 端口 `8789`                                |
-| `npm run platform:api`、`npm run platform:worker`                        | 配合 `DOUGE_PLATFORM_LOCAL=1` 与 `DOUGE_PLATFORM_DB_URL` 分别启动 API 与后台 Worker                                 |
-| `npm run test:platform`                                                  | 指定 `DOUGE_PLATFORM_TEST_DB_URL`，在真实 PostgreSQL 下验证并发抢占、幂等冲突、失败退点、落盘恢复与会话隔离         |
-| `npx playwright test --config=tests/playwright.platform.config.mjs`      | 验证前端点数状态展示、幂等重试与转图进编辑器契约                                                                    |
-| `npx playwright test --config=tests/playwright.platform-live.config.mjs` | 先以 `DOUGE_PLATFORM_WEB_PORT=5193 npm run dev:platform` 启动真实本机进程，再用浏览器端到端验证刷新恢复与成图入画布 |
+| 入口                                              | 用途                                                                                                        |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `npm run dev:platform`                            | 本机一键启动（需设置 `DOUGE_PLATFORM_DB_URL`），默认页面端口 `5173`、API 端口 `8789`                        |
+| `npm run platform:api`、`npm run platform:worker` | 配合 `DOUGE_PLATFORM_LOCAL=1` 与 `DOUGE_PLATFORM_DB_URL` 分别启动 API 与后台 Worker                         |
+| `npm run test:platform`                           | 指定 `DOUGE_PLATFORM_TEST_DB_URL`，在真实 PostgreSQL 下验证并发抢占、幂等冲突、失败退点、落盘恢复与会话隔离 |
 
 ## 当前已实现能力
 

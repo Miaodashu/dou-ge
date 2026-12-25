@@ -21,12 +21,11 @@ const { outputFiles } = buildSync({
 });
 const {
   repairPromptFor,
+  orthographicCleanPromptFor,
   flattenPrompt,
   externalSpell,
   EXTERNAL_SPELLS,
   LIMITS,
-  RESTYLE_CARDS,
-  restyleCard,
 } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
@@ -56,6 +55,31 @@ test("the repair prompt pins the grid size and the flat front view", () => {
   assert.match(p.affirmative, /不要换风格/);
   // The sampler reads near-white as empty, so the background must be white.
   assert.match(p.affirmative, /纯白色背景/);
+  assert.match(p.affirmative, /#FFFFFF/);
+  // Background mat lines and shadows must be named explicitly for ironed pieces.
+  assert.match(p.negative, /方格线/);
+  assert.match(p.negative, /阴影/);
+});
+
+test("the repair prompt never feeds broken local-draft statistics back to the model", () => {
+  // A misread cutting mat can make the local draft 80% full of phantom beads.
+  // Saying "already detected ~80% / 3 colours, keep them" orders the model to
+  // preserve the mistake. The prompt must describe only the photo and the VLM's
+  // intrinsic colours.
+  const p = orthographicCleanPromptFor({
+    ...facts({ fill: 0.83, colors: 3, lowConfidence: 400 }),
+    dominantColors: ["蟹壳红 #c0392b", "F5", "H1 白"],
+  });
+  assert.ok(
+    !/已判出/.test(p.affirmative),
+    "local draft statistics must not leak into the prompt",
+  );
+  assert.ok(!/83%/.test(p.affirmative), "fill percentage must not leak");
+  assert.ok(!/3 种颜色/.test(p.affirmative), "colour count must not leak");
+  // The VLM's intrinsic palette is legitimate guidance and must survive.
+  assert.match(p.affirmative, /主色参考/);
+  assert.match(p.affirmative, /蟹壳红 #c0392b/);
+  assert.match(p.affirmative, /F5/);
 });
 
 test("the repair prompt always fits the gateway budgets", () => {
@@ -100,15 +124,26 @@ test("the repair prompt always fits the gateway budgets", () => {
   }
 });
 
-test("guidance follows completeness: sparse drafts drift further", () => {
-  // A sparse draft needs the model to add structure, so it must be allowed to
-  // move further from the photo. A nearly complete draft needs the opposite --
-  // any drift destroys detail that was already correct.
-  const sparse = repairPromptFor(facts({ fill: 0.1 })).strength;
-  const half = repairPromptFor(facts({ fill: 0.5 })).strength;
-  const almost = repairPromptFor(facts({ fill: 0.9 })).strength;
-  assert.ok(sparse > half, `sparse ${sparse} should exceed half ${half}`);
-  assert.ok(half > almost, `half ${half} should exceed almost ${almost}`);
+test("strength is fixed per photo kind and ignores broken draft fill", () => {
+  // The local draft is most broken precisely when the model is needed (a mat
+  // misread as 95% full). Feeding that broken fill into guidance ordered the
+  // model to preserve the mistake, so guidance is now a fixed per-kind value.
+  const ironedSparse = repairPromptFor(
+    facts({ fill: 0.05, kind: "ironed_piece" }),
+  ).strength;
+  const ironedDense = repairPromptFor(
+    facts({ fill: 0.95, kind: "ironed_piece" }),
+  ).strength;
+  assert.equal(ironedSparse, ironedDense);
+  assert.equal(ironedSparse, 0.48);
+  const wipSparse = repairPromptFor(
+    facts({ fill: 0.05, kind: "pegboard_wip" }),
+  ).strength;
+  const wipDense = repairPromptFor(
+    facts({ fill: 0.95, kind: "pegboard_wip" }),
+  ).strength;
+  assert.equal(wipSparse, wipDense);
+  assert.equal(wipSparse, 0.44);
 });
 
 test("ironed pieces get no peg instructions", () => {
@@ -172,174 +207,6 @@ test("external spells are generated per grid size", () => {
     for (const text of [small, large]) {
       assert.match(text, /正视角/);
       assert.match(text, /不要.*文字/);
-    }
-  }
-});
-
-test("the three restyle cards exist and stay distinct", () => {
-  assert.deepEqual(
-    RESTYLE_CARDS.map((c) => c.id),
-    ["pet-chibi", "portrait-q", "line-clean"],
-  );
-  for (const card of RESTYLE_CARDS) {
-    assert.ok(card.title && card.subtitle, `${card.id} needs user-facing copy`);
-    assert.ok(
-      card.recommendedMaxColors >= 4 && card.recommendedMaxColors <= 20,
-      `${card.id} colour cap ${card.recommendedMaxColors} is not a chart budget`,
-    );
-    assert.equal(restyleCard(card.id), card);
-  }
-  assert.throws(() => restyleCard("nope"));
-  // Each card must actually ask for something different, or the UI's choice
-  // between them is meaningless.
-  const prompts = RESTYLE_CARDS.map(
-    (c) =>
-      c.buildPrompts({ size: 29, isPendant: true, dialect: "affirmative" })
-        .prompt,
-  );
-  assert.equal(new Set(prompts).size, 3);
-});
-
-test("restyle cards pin the grid, the flat view and the white background", () => {
-  // Same four load-bearing clauses as the repair prompt, for the same reasons:
-  // without the grid the result cannot be sampled, without the flat view the
-  // sampler walks off the lattice, and a tinted background becomes a phantom
-  // silhouette.
-  for (const card of RESTYLE_CARDS) {
-    const { prompt } = card.buildPrompts({
-      size: 24,
-      isPendant: true,
-      dialect: "affirmative",
-    });
-    assert.match(
-      prompt,
-      /24 列 × 24 行/,
-      `${card.id} must state the grid size`,
-    );
-    assert.match(prompt, /正视角/, `${card.id} must demand a front view`);
-    assert.match(
-      prompt,
-      /纯白色背景/,
-      `${card.id} must demand a white background`,
-    );
-    assert.match(prompt, /不要.*文字/, `${card.id} must exclude text`);
-    assert.ok(prompt.length <= LIMITS.prompt);
-  }
-});
-
-test("line-clean stays close to the source while pet-chibi may redraw", () => {
-  // This is the one number that differs meaningfully between cards. `line-clean`
-  // is a repair -- a high strength destroys the composition it is supposed to
-  // preserve -- while `pet-chibi` is asked to change the subject's proportions.
-  const byId = Object.fromEntries(RESTYLE_CARDS.map((c) => [c.id, c]));
-  const lineClean = byId["line-clean"].buildPrompts({
-    size: 29,
-    isPendant: true,
-    dialect: "affirmative",
-  }).strength;
-  const pet = byId["pet-chibi"].buildPrompts({
-    size: 29,
-    isPendant: true,
-    dialect: "affirmative",
-  }).strength;
-  assert.ok(
-    lineClean < pet,
-    `line-clean ${lineClean} should be below pet ${pet}`,
-  );
-  for (const card of RESTYLE_CARDS) {
-    const s = card.buildPrompts({
-      size: 29,
-      isPendant: true,
-      dialect: "affirmative",
-    }).strength;
-    assert.ok(
-      s >= LIMITS.strengthMin && s <= LIMITS.strengthMax,
-      `${card.id} strength ${s} out of the gateway band`,
-    );
-    // And the card's declared value must be the one actually used, or the UI
-    // shows a strength that is not what gets sent.
-    assert.equal(s, card.strength);
-  }
-});
-
-test("restyle cards switch dialect: split negatives vs folded", () => {
-  const card = restyleCard("pet-chibi");
-  const split = card.buildPrompts({
-    size: 24,
-    isPendant: true,
-    dialect: "split_negative",
-  });
-  const folded = card.buildPrompts({
-    size: 24,
-    isPendant: true,
-    dialect: "affirmative",
-  });
-
-  // Split: a real negative field, no "avoid" text inline.
-  assert.ok(
-    split.negativePrompt,
-    "split dialect must produce a negativePrompt",
-  );
-  assert.ok(split.prompt.length <= LIMITS.prompt);
-  assert.ok(split.negativePrompt.length <= LIMITS.negative);
-  assert.ok(
-    !/避免出现/.test(split.prompt),
-    "split prompt must not fold negatives in",
-  );
-
-  // Folded: nothing in the negative field, everything inline.
-  assert.equal(folded.negativePrompt, undefined);
-  assert.match(folded.prompt, /避免出现/);
-  // The folds still have to carry the real faults.
-  for (const fault of ["水印", "投影", "写实"])
-    assert.match(folded.prompt, new RegExp(fault));
-});
-
-test("the keep-note slot survives and cannot blow the budget", () => {
-  const card = restyleCard("pet-chibi");
-  const withNote = card.buildPrompts({
-    size: 24,
-    isPendant: true,
-    keepNote: "保留红项圈和左耳白斑",
-    dialect: "affirmative",
-  });
-  assert.match(withNote.prompt, /保留红项圈和左耳白斑/);
-
-  // Blank/whitespace notes must not leave an empty "必须保留这些特征：。" clause.
-  for (const keepNote of ["", "   "]) {
-    const p = card.buildPrompts({
-      size: 24,
-      isPendant: true,
-      keepNote,
-      dialect: "affirmative",
-    });
-    assert.ok(
-      !/必须保留这些特征：。/.test(p.prompt),
-      "empty note must be dropped",
-    );
-  }
-
-  // An absurd note has to be truncated, not forwarded to a 400.
-  const huge = card.buildPrompts({
-    size: 24,
-    isPendant: true,
-    keepNote: "很长的备注".repeat(200),
-    dialect: "affirmative",
-  });
-  assert.ok(huge.prompt.length <= LIMITS.prompt);
-});
-
-test("every restyle card stays inside the budgets across grid sizes", () => {
-  for (const card of RESTYLE_CARDS) {
-    for (const size of [16, 24, 29, 36, 64, 128]) {
-      for (const isPendant of [true, false]) {
-        for (const dialect of ["affirmative", "split_negative"]) {
-          const p = card.buildPrompts({ size, isPendant, dialect });
-          assert.ok(p.prompt.length > 0 && p.prompt.length <= LIMITS.prompt);
-          if (p.negativePrompt)
-            assert.ok(p.negativePrompt.length <= LIMITS.negative);
-        }
-      }
     }
   }
 });
