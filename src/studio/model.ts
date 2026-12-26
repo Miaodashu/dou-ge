@@ -3,6 +3,7 @@ import {
   packWorkLibrary,
   unpackWorkDocument,
 } from "./work-contract";
+import { decodeImage, readFileAsDataUrl, validateImageFile } from "./image-io";
 import { codes, colors, stats, full } from "../render/render";
 import type { Config } from "../algorithm/runner";
 import { nearestSubstitute } from "../algorithm/color";
@@ -445,22 +446,10 @@ export async function readDB() {
 }
 export const commit = (rev: number, value: DB) => access(rev, value);
 export const imageFile = async (file: File) => {
-  if (
-    !["image/png", "image/jpeg", "image/webp"].includes(file.type) ||
-    file.size > 32 * 1024 * 1024
-  )
-    throw Error("请用不超过 32 MB 的 JPG、PNG 或 WebP 图片");
-  const url = await new Promise<string>((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(String(r.result));
-    r.onerror = () => reject(Error("读取失败"));
-    r.readAsDataURL(file);
-  });
-  const img = new Image();
-  img.src = url;
-  await img.decode().catch(() => {
-    throw Error("无法打开图片，请换一张重试");
-  });
+  // Keep empty files on the decoder's existing error path.
+  validateImageFile(file, { requireNonEmpty: false });
+  const url = await readFileAsDataUrl(file);
+  await decodeImage(url);
   return url;
 };
 export async function digest(s: string) {

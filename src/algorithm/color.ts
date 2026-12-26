@@ -8,13 +8,6 @@ export const srgbLinear = Float64Array.from({ length: 256 }, (_, v) =>
   v <= 10.314 ? v / 3294.6 : ((v / 255 + 0.055) / 1.055) ** 2.4,
 );
 
-export function linearToSrgbByte(c: number): number {
-  if (c <= 0) return 0;
-  if (c >= 1) return 255;
-  const s = c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055;
-  return Math.max(0, Math.min(255, Math.round(s * 255)));
-}
-
 export function rgbToOklab(
   r: number,
   g: number,
@@ -46,10 +39,6 @@ export function oklabDistSq(
   b: readonly number[],
 ): number {
   return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
-}
-
-export function hyabDist(a: readonly number[], b: readonly number[]): number {
-  return Math.abs(a[0] - b[0]) + Math.hypot(a[1] - b[1], a[2] - b[2]);
 }
 
 // sRGB (0..255) -> CIE 1976 L*a*b* (D65 2-degree observer)
@@ -134,23 +123,6 @@ export function ciede2000Lab(
     kc = dCp / SC,
     kh = dHp / SH;
   return Math.sqrt(Math.max(0, kl * kl + kc * kc + kh * kh + RT * kc * kh));
-}
-
-export function ciede2000Rgb(
-  a: readonly number[],
-  b: readonly number[],
-): number {
-  const c1 = rgbToCieLab(
-      Math.max(0, Math.min(255, Math.round(a[0]))),
-      Math.max(0, Math.min(255, Math.round(a[1]))),
-      Math.max(0, Math.min(255, Math.round(a[2]))),
-    ),
-    c2 = rgbToCieLab(
-      Math.max(0, Math.min(255, Math.round(b[0]))),
-      Math.max(0, Math.min(255, Math.round(b[1]))),
-      Math.max(0, Math.min(255, Math.round(b[2]))),
-    );
-  return ciede2000Lab(c1, c2);
 }
 
 export function parseHexRgb(hex: string): [number, number, number] {

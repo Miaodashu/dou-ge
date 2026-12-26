@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   computeHomography,
+  defaultQuadCorners,
+  projectGridLines,
   isConvexClockwiseQuad,
   warpBoardImage,
   type Point2D,
   type QuadCorners,
-} from "../algorithm/board-scan";
+} from "../algorithm/homography";
 import { rotateRgba90Clockwise } from "../algorithm/image-rotate";
 import { Popup } from "./common";
+import { loadImage, pixelsToDataUrl, readImagePixels } from "./image-io";
 
 export type WarpQuad = [Point2D, Point2D, Point2D, Point2D];
 
@@ -74,16 +77,7 @@ export function refWarpOutputSize(w: number, h: number) {
   return { width: w * cellPx, height: h * cellPx, cellPx };
 }
 
-export function defaultQuadCorners(width: number, height: number): WarpQuad {
-  const ix = width * 0.04,
-    iy = height * 0.04;
-  return [
-    { x: ix, y: iy },
-    { x: width - ix, y: iy },
-    { x: width - ix, y: height - iy },
-    { x: ix, y: height - iy },
-  ];
-}
+export { defaultQuadCorners };
 
 export function rectifyQuadRgba(
   rgba: Uint8ClampedArray,
@@ -117,15 +111,6 @@ type LoadedImage = {
   width: number;
   height: number;
 };
-
-function decodeImage(src: string) {
-  return new Promise<HTMLImageElement>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(Error("图片读取失败，请重试"));
-    img.src = src;
-  });
-}
 
 export function rotateQuadClockwise(
   corners: WarpQuad,
@@ -179,21 +164,13 @@ export function RefQuadWarp({
     let live = true;
     (async () => {
       try {
-        const img = await decodeImage(baseUrl);
+        const img = await loadImage(baseUrl, "图片读取失败，请重试");
         if (!live) return;
         const nw = img.naturalWidth || img.width || 1,
           nh = img.naturalHeight || img.height || 1;
-        const scale = Math.min(1, 2048 / Math.max(nw, nh));
-        const iw = Math.max(1, Math.round(nw * scale)),
-          ih = Math.max(1, Math.round(nh * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = iw;
-        canvas.height = ih;
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        if (!ctx) throw Error("canvas");
-        ctx.drawImage(img, 0, 0, iw, ih);
-        const data = ctx.getImageData(0, 0, iw, ih).data;
-        if (live) setSource({ rgba: data, width: iw, height: ih });
+        const pixels = readImagePixels(img, nw, nh, { maxEdge: 2048 });
+        if (!pixels) throw Error("canvas");
+        if (live) setSource(pixels);
       } catch {
         if (live) setError("图片读取失败，请重试");
       }
@@ -248,27 +225,13 @@ export function RefQuadWarp({
     if (valid) {
       try {
         const H = computeHomography(w, h, corners as QuadCorners);
-        const project = (u: number, v: number): Point2D => {
-          const denom = H[6] * u + H[7] * v + H[8];
-          return {
-            x: (H[0] * u + H[1] * v + H[2]) / denom,
-            y: (H[3] * u + H[4] * v + H[5]) / denom,
-          };
-        };
         const step = w > 32 || h > 32 ? 5 : 1;
+        const lines = projectGridLines(H, w, h, { stepX: step, stepY: step });
         ctx.save();
         ctx.strokeStyle = "rgba(255,255,255,0.55)";
         ctx.lineWidth = Math.max(1, scale);
         ctx.beginPath();
-        for (let u = 0; u <= w; u += step) {
-          const a = project(u, 0),
-            b = project(u, h);
-          ctx.moveTo(a.x, a.y);
-          ctx.lineTo(b.x, b.y);
-        }
-        for (let v = 0; v <= h; v += step) {
-          const a = project(0, v),
-            b = project(w, v);
+        for (const [a, b] of lines) {
           ctx.moveTo(a.x, a.y);
           ctx.lineTo(b.x, b.y);
         }
@@ -425,21 +388,8 @@ export function RefQuadWarp({
           h,
           corners as QuadCorners,
         );
-        const canvas = document.createElement("canvas");
-        canvas.width = out.width;
-        canvas.height = out.height;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) throw Error("canvas");
-        ctx.putImageData(
-          new ImageData(
-            new Uint8ClampedArray(out.rgba),
-            out.width,
-            out.height,
-          ),
-          0,
-          0,
-        );
-        const url = canvas.toDataURL("image/png");
+        const url = pixelsToDataUrl(out);
+        if (!url) throw Error("canvas");
         if (memoryKey)
           rememberRefWarp(memoryKey, {
             rawUrl: baseUrl,

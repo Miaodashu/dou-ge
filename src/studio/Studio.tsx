@@ -39,7 +39,6 @@ import {
   config,
   createWork,
   revise,
-  specs,
 } from "./model";
 import { pickFile, Popup, Preview } from "./common";
 import { NewWork, type Draft } from "./NewWork";
@@ -136,7 +135,7 @@ export function Studio() {
     failure = useRef(false),
     timer = useRef(0);
   const [draft, A] = useState<Draft>(),
-    [ai, I] = useState<"设置" | "创作">(),
+    [aiSettingsOpen, setAiSettingsOpen] = useState(false),
     [edit, E] = useState<Work>(),
     [deleted, X] = useState<Work>(),
     [output, O] = useState(false),
@@ -164,7 +163,7 @@ export function Studio() {
       P(route());
       E(undefined);
       O(false);
-      I(undefined);
+      setAiSettingsOpen(false);
       A(undefined);
       T(null);
     };
@@ -584,7 +583,10 @@ export function Studio() {
                             可选连接自己的多模态 AI 服务，用于实拍图的视觉分析与原图正交重绘；
                             未配置时仍可使用完全离线的本机自动锁相识别。
                           </p>
-                          <button className="solid5" onClick={() => I("设置")}>
+                          <button
+                            className="solid5"
+                            onClick={() => setAiSettingsOpen(true)}
+                          >
                             配置 AI 服务
                           </button>
                         </>
@@ -815,15 +817,11 @@ export function Studio() {
           draft={draft}
           db={db}
           close={() => A(undefined)}
-          create={(v) => create(draft.fromAI ? { ...v, origin: "AI 创作" } : v)}
+          create={create}
         />
       )}
-      {canConfigureAI && ai && (
-        <AI
-          settings
-          settingsOnly
-          close={() => I(undefined)}
-        />
+      {canConfigureAI && aiSettingsOpen && (
+        <AI close={() => setAiSettingsOpen(false)} />
       )}
       {(message || deleted) && (
         <div role="status" className="toast5">

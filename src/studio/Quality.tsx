@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Download, LockKeyhole, ZoomIn, ZoomOut } from "lucide-react";
 import { codes, colors, paint, stats, modes } from "../render/render";
 import type { Config } from "../algorithm/runner";

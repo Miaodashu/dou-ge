@@ -6,7 +6,6 @@ import {
   Undo2,
   Plus,
   Minus,
-  Download,
 } from "lucide-react";
 import { hashGrid } from "../algorithm/quality";
 import { boards } from "../storage/boards";
@@ -18,7 +17,6 @@ import {
   NumberBox,
   Chip,
   pickFile,
-  Preview,
 } from "./common";
 import {
   uid,

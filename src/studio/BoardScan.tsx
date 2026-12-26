@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Popup } from "./common";
 import {
+  loadImage,
+  pixelsToDataUrl,
+  readFileAsDataUrl,
+  readImagePixels,
+  renderImageCanvas,
+  validateImageFile,
+  withDecodedFile,
+} from "./image-io";
+import {
   alignLatticePhase,
   assertBoardSize,
   buildPreselectedPalette,
@@ -18,6 +27,11 @@ import {
   type CellFeature,
   type QuadCorners,
 } from "../algorithm/board-scan";
+import {
+  defaultQuadCorners,
+  projectGridLines,
+  projectPoint,
+} from "../algorithm/homography";
 import { paletteCodes, paletteHex } from "../algorithm/color";
 import { rotateRgba90Clockwise } from "../algorithm/image-rotate";
 import { AI, callAI, canConfigureAI, currentAIService, onAIServiceChange } from "./AI";
@@ -78,26 +92,15 @@ function specForSize(w: number, h: number): string {
 }
 
 // Downscale a data URL so the request body stays under the gateway's image
-// limit. Returns the original URL when it already fits or cannot be decoded.
+// limit. Returns the original URL when it already fits or Canvas is unavailable.
 async function limitImageDataUrl(
   url: string,
   maxEdge = 1024,
 ): Promise<string> {
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error("图片解码失败"));
-    el.src = url;
-  });
+  const img = await loadImage(url);
   if (Math.max(img.width, img.height) <= maxEdge) return url;
-  const scale = maxEdge / Math.max(img.width, img.height);
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(img.width * scale));
-  canvas.height = Math.max(1, Math.round(img.height * scale));
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return url;
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL("image/png");
+  const canvas = renderImageCanvas(img, img.width, img.height, { maxEdge });
+  return canvas?.toDataURL("image/png") ?? url;
 }
 
 type Step = 1 | 2 | 3;
@@ -174,95 +177,21 @@ function resampleRectRgba(
   return out;
 }
 
-function pixelsToDataUrl(px: {
-  rgba: Uint8ClampedArray;
-  width: number;
-  height: number;
-}): string {
-  const canvas = document.createElement("canvas");
-  canvas.width = px.width;
-  canvas.height = px.height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return "";
-  const img = ctx.createImageData(px.width, px.height);
-  img.data.set(px.rgba);
-  ctx.putImageData(img, 0, 0);
-  return canvas.toDataURL("image/png");
-}
-
-function readFileAsDataUrl(file: File, signal: AbortSignal): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    const abort = () => reader.abort();
-    signal.addEventListener("abort", abort, { once: true });
-    reader.onloadend = () => signal.removeEventListener("abort", abort);
-    reader.onabort = () => reject(signal.reason);
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("无法读取这张图片"));
-    reader.readAsDataURL(file);
-  });
-}
-
 async function loadImageFile(file: File, signal: AbortSignal) {
-  if (!file.size || file.size > 32 * 1024 * 1024)
-    throw Error("请使用不超过 32 MB 的照片");
-  if (typeof createImageBitmap === "function") {
-    const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
-    try {
-      signal.throwIfAborted();
-      return toPixels(bitmap, bitmap.width, bitmap.height);
-    } finally {
-      bitmap.close?.();
-    }
-  }
-  const url = URL.createObjectURL(file);
-  try {
-    const img = new Image();
-    img.src = url;
-    await img.decode();
-    signal.throwIfAborted();
-    return toPixels(img, img.naturalWidth, img.naturalHeight);
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-// Fit a decoded image into a 2D canvas, downscaling so the longest edge is at most
-// MAX_EDGE. Returns the pixels plus the scale that was applied.
-function toPixels(
-  src: CanvasImageSource,
-  srcW: number,
-  srcH: number,
-): { rgba: Uint8ClampedArray; width: number; height: number; scale: number } {
-  if (!srcW || !srcH) throw Error("图片尺寸无效");
-  const scale = Math.min(1, MAX_EDGE / Math.max(srcW, srcH));
-  const width = Math.max(1, Math.round(srcW * scale));
-  const height = Math.max(1, Math.round(srcH * scale));
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("浏览器不支持 Canvas 2D");
-  ctx.drawImage(src, 0, 0, width, height);
-  return {
-    rgba: new Uint8ClampedArray(ctx.getImageData(0, 0, width, height).data),
-    width,
-    height,
-    scale,
-  };
-}
-
-// Default corner placement: inset 4% from the frame, which is a better starting
-// guess than the exact border for a hand-held phone photo.
-function defaultCorners(w: number, h: number): QuadCorners {
-  const ix = w * 0.04;
-  const iy = h * 0.04;
-  return [
-    { x: ix, y: iy },
-    { x: w - ix, y: iy },
-    { x: w - ix, y: h - iy },
-    { x: ix, y: h - iy },
-  ];
+  // Phone photos may have any browser-decodable format.
+  validateImageFile(file, {
+    checkType: false,
+    sizeError: "请使用不超过 32 MB 的照片",
+  });
+  return withDecodedFile(
+    file,
+    (source, width, height) => {
+      const pixels = readImagePixels(source, width, height, { maxEdge: MAX_EDGE });
+      if (!pixels) throw Error("浏览器不支持 Canvas 2D");
+      return pixels;
+    },
+    { signal },
+  );
 }
 
 const CORNER_LABELS = ["左上", "右上", "右下", "左下"];
@@ -497,7 +426,7 @@ export function BoardScan({
       if (!task.live()) return;
       orthoCacheRef.current = null;
       setPixels({ rgba: px.rgba, width: px.width, height: px.height });
-      setCorners(defaultCorners(px.width, px.height));
+      setCorners(defaultQuadCorners(px.width, px.height));
       setStep2View("quad");
       setCalibration(ZERO_CALIBRATION);
       setResult(null);
@@ -556,17 +485,11 @@ export function BoardScan({
     ctx.save();
     try {
       const H = computeHomography(cols, rows, corners);
-      const project = (u: number, v: number) => {
-        const den = H[6] * u + H[7] * v + H[8];
-        const x = (H[0] * u + H[1] * v + H[2]) / den;
-        const y = (H[3] * u + H[4] * v + H[5]) / den;
-        if (!Number.isFinite(x) || !Number.isFinite(y)) throw Error("投影无效");
-        return { x, y };
-      };
       const u0 = (calibration.left / 100) * cols;
       const u1 = ((100 - calibration.right) / 100) * cols;
       const v0 = (calibration.top / 100) * rows;
       const v1 = ((100 - calibration.bottom) / 100) * rows;
+      const bounds = { u0, u1, v0, v1 };
       const spanU = Math.max(0.01, u1 - u0);
       const spanV = Math.max(0.01, v1 - v0);
 
@@ -583,45 +506,26 @@ export function BoardScan({
       const stepX = cellPxX >= 4 ? 1 : Math.max(1, Math.ceil(cols / 64));
       const stepY = cellPxY >= 4 ? 1 : Math.max(1, Math.ceil(rows / 64));
 
+      const strokeGrid = (dx: number, dy: number, skipEvery?: number) => {
+        ctx.beginPath();
+        for (const [a, b] of projectGridLines(H, cols, rows, {
+          bounds,
+          stepX: dx,
+          stepY: dy,
+          skipEvery,
+        })) {
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+        }
+        ctx.stroke();
+      };
       ctx.strokeStyle = "rgba(0, 255, 214, 0.24)";
       ctx.lineWidth = Math.max(1, Math.round(width / 1500));
-      ctx.beginPath();
-      for (let i = 0; i <= cols; i += stepX) {
-        if (i % 5 === 0) continue;
-        const u = u0 + (spanU * i) / cols;
-        const a = project(u, v0);
-        const b = project(u, v1);
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-      }
-      for (let j = 0; j <= rows; j += stepY) {
-        if (j % 5 === 0) continue;
-        const v = v0 + (spanV * j) / rows;
-        const a = project(u0, v);
-        const b = project(u1, v);
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-      }
-      ctx.stroke();
+      strokeGrid(stepX, stepY, 5);
 
       ctx.strokeStyle = "rgba(0, 255, 214, 0.56)";
       ctx.lineWidth = Math.max(1.2, Math.round(width / 1000));
-      ctx.beginPath();
-      for (let i = 0; i <= cols; i += 5) {
-        const u = u0 + (spanU * i) / cols;
-        const a = project(u, v0);
-        const b = project(u, v1);
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-      }
-      for (let j = 0; j <= rows; j += 5) {
-        const v = v0 + (spanV * j) / rows;
-        const a = project(u0, v);
-        const b = project(u1, v);
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-      }
-      ctx.stroke();
+      strokeGrid(5, 5);
 
       if (cols * rows <= 16384 && Math.min(cellPxX, cellPxY) >= 4.2) {
         ctx.fillStyle = "rgba(0, 255, 214, 0.78)";
@@ -632,7 +536,7 @@ export function BoardScan({
           const v = v0 + (spanV * (j + 0.5)) / rows;
           for (let i = 0; i < cols; i++) {
             const u = u0 + (spanU * (i + 0.5)) / cols;
-            const c = project(u, v);
+            const c = projectPoint(H, u, v);
             ctx.rect(c.x - dotR, c.y - dotR, dotD, dotD);
           }
         }
@@ -797,7 +701,7 @@ export function BoardScan({
       pixels.height,
     );
     setPixels(next);
-    setCorners(defaultCorners(next.width, next.height));
+    setCorners(defaultQuadCorners(next.width, next.height));
     setStep2View("quad");
     setCalibration(ZERO_CALIBRATION);
     setResult(null);
@@ -1072,18 +976,7 @@ export function BoardScan({
       preselectedIds: preselectedOverride,
     });
     const res = resolveBoardGrid(features, targetCols, targetRows, baseOpts);
-    const canvas = document.createElement("canvas");
-    canvas.width = render.width;
-    canvas.height = render.height;
-    const ctx = canvas.getContext("2d");
-    let url = "";
-    if (ctx) {
-      const img = ctx.createImageData(render.width, render.height);
-      img.data.set(render.rgba);
-      ctx.putImageData(img, 0, 0);
-      url = canvas.toDataURL("image/png");
-    }
-    return { render, features, result: res, warpedUrl: url };
+    return { render, features, result: res, warpedUrl: pixelsToDataUrl(render) };
   }
 
   function applyScan(
@@ -1732,23 +1625,21 @@ export function BoardScan({
   // chose this chart.
   async function importExternalChart(file: File | undefined) {
     if (!file || !result) return;
-    if (file.size <= 0 || file.size > 20 * 1024 * 1024) {
+    try {
+      validateImageFile(file, {
+        maxBytes: 20 * 1024 * 1024,
+        sizeError: "图片体积需在 20 MB 以内",
+        typeError: "仅支持 PNG、JPEG 或 WebP 图片，不接受 SVG 或其他格式",
+      });
+    } catch (error) {
       invalidate();
-      setRepairError("图片体积需在 20 MB 以内");
-      return;
-    }
-    const okTypes = ["image/png", "image/jpeg", "image/webp"];
-    if (!okTypes.includes(file.type)) {
-      invalidate();
-      setRepairError(
-        "仅支持 PNG、JPEG 或 WebP 图片，不接受 SVG 或其他格式",
-      );
+      setRepairError((error as Error).message);
       return;
     }
     const task = beginTask();
     setExternalBusy(true);
     try {
-      const rawUrl = await readFileAsDataUrl(file, task.signal);
+      const rawUrl = await readFileAsDataUrl(file, "无法读取这张图片", task.signal);
       if (!task.live()) return;
       const url = await limitImageDataUrl(rawUrl, 2048);
       if (!task.live()) return;
@@ -2873,11 +2764,7 @@ export function BoardScan({
       </>
     </Popup>
     {configOpen && canConfigureAI && (
-      <AI
-        settings
-        settingsOnly
-        close={closeConfig}
-      />
+      <AI close={closeConfig} />
     )}
     </>
   );

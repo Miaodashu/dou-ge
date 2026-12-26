@@ -31,6 +31,7 @@
 
 import { paletteOklab, rgbToOklab } from "../algorithm/color";
 import { craftScore, repairScannedGrid } from "../algorithm/draft-repair";
+import { loadImage, readImagePixels } from "./image-io";
 import type { CraftPrompt, RepairFacts } from "./prompt-registry";
 
 export type RepairInput = {
@@ -98,15 +99,6 @@ export function repairFactsFrom(input: {
 }
 
 const SIDE = 12; // output cell size for sampling the model's image
-
-function loadImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(Error("图片解码失败"));
-    img.src = src;
-  });
-}
 
 export type AutoTrimResult = {
   rgba: Uint8ClampedArray;
@@ -328,21 +320,12 @@ export function sampleModelImageWithAutoLattice(
   // before the top/bottom margins could be detected and trimmed.
   const rawW = img.naturalWidth || img.width || cols * SIDE;
   const rawH = img.naturalHeight || img.height || rows * SIDE;
-  const scale = Math.min(
-    1,
-    2048 / Math.max(1, Math.max(rawW, rawH)),
-  );
-  const w = Math.max(1, Math.round(rawW * scale));
-  const h = Math.max(1, Math.round(rawH * scale));
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return new Array(cols * rows).fill(-1);
-  ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(img, 0, 0, w, h);
-  const data = ctx.getImageData(0, 0, w, h).data;
-  return sampleImageData(data, w, h, cols, rows, allowed);
+  const pixels = readImagePixels(img, rawW, rawH, {
+    maxEdge: 2048,
+    imageSmoothingEnabled: true,
+  });
+  if (!pixels) return new Array(cols * rows).fill(-1);
+  return sampleImageData(pixels.rgba, pixels.width, pixels.height, cols, rows, allowed);
 }
 
 // Rejection rules for a model candidate, applied before scoring.
@@ -685,14 +668,6 @@ export async function gridFromRepairedImages(
     candidates,
     fellBack: false,
   };
-}
-
-// Single-image entry point, for call sites that only ever have one image.
-export async function gridFromRepairedImage(
-  image: string,
-  input: GridFromImagesOptions,
-): Promise<RepairOutcome> {
-  return gridFromRepairedImages([image], input);
 }
 
 // Build the request body for the gateway.

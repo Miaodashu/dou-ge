@@ -20,6 +20,13 @@ import {
   evaluateCraftScore,
   type CraftScoreBreakdown,
 } from "../algorithm/craft-harness";
+import {
+  decodeImage,
+  readImagePixels,
+  renderImageCanvas,
+  validateImageFile,
+  withDecodedFile,
+} from "./image-io";
 import type { PromptDialect } from "./prompt-registry";
 
 export const RESTYLE_MAX_EDGE = 1024;
@@ -65,18 +72,7 @@ export type WashPipelineOptions = {
   signal?: AbortSignal;
 };
 
-export function limitEdge(
-  width: number,
-  height: number,
-  maxEdge: number,
-): { width: number; height: number } {
-  if (!(width > 0) || !(height > 0)) throw Error("图片尺寸无效");
-  const scale = Math.min(1, maxEdge / Math.max(width, height));
-  return {
-    width: Math.max(1, Math.round(width * scale)),
-    height: Math.max(1, Math.round(height * scale)),
-  };
-}
+export { fitWithinMaxSize as limitEdge } from "./image-io";
 
 export function chooseRestyleDialect(
   negativePrompt: boolean | undefined,
@@ -111,58 +107,14 @@ export function restylePipelineKey(
   return `${size}-${maxColors}-${isPendant ? "pendant" : "board"}`;
 }
 
-async function decodeFile(file: File) {
-  if (typeof createImageBitmap === "function") {
-    try {
-      const bitmap = await createImageBitmap(file, {
-        imageOrientation: "from-image",
-      });
-      if (bitmap.width && bitmap.height)
-        return {
-          source: bitmap as CanvasImageSource,
-          width: bitmap.width,
-          height: bitmap.height,
-          cleanup: () => bitmap.close?.(),
-        };
-      bitmap.close?.();
-    } catch {
-      // Fall through to the <img> decoder below.
-    }
-  }
-  const url = URL.createObjectURL(file);
-  try {
-    const img = new Image();
-    img.src = url;
-    await img
-      .decode()
-      .catch(() => Promise.reject(Error("无法打开图片，请换一张重试")));
-    if (!img.naturalWidth || !img.naturalHeight)
-      throw Error("无法打开图片，请换一张重试");
-    return {
-      source: img as CanvasImageSource,
-      width: img.naturalWidth,
-      height: img.naturalHeight,
-      cleanup: () => URL.revokeObjectURL(url),
-    };
-  } catch (e) {
-    URL.revokeObjectURL(url);
-    throw e;
-  }
-}
-
 function renderPng(
   source: CanvasImageSource,
   width: number,
   height: number,
   maxEdge: number,
 ): string {
-  const next = limitEdge(width, height, maxEdge);
-  const canvas = document.createElement("canvas");
-  canvas.width = next.width;
-  canvas.height = next.height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw Error("浏览器无法处理图片");
-  ctx.drawImage(source, 0, 0, next.width, next.height);
+  const canvas = renderImageCanvas(source, width, height, { maxEdge });
+  if (!canvas) throw Error("浏览器无法处理图片");
   return canvas.toDataURL("image/png");
 }
 
@@ -170,23 +122,13 @@ function renderPng(
 // and re-encode to PNG. Re-encoding drops all camera metadata (GPS, device
 // serials) and keeps the upload below the gateway's pixel-bomb limit.
 export async function prepareRestyleImage(file: File): Promise<string> {
-  if (
-    !file ||
-    !["image/png", "image/jpeg", "image/webp"].includes(file.type) ||
-    file.size > 32 * 1024 * 1024
-  )
-    throw Error("请用不超过 32 MB 的 JPG、PNG 或 WebP 图片");
-  const decoded = await decodeFile(file);
-  try {
-    return renderPng(
-      decoded.source,
-      decoded.width,
-      decoded.height,
-      RESTYLE_MAX_EDGE,
-    );
-  } finally {
-    decoded.cleanup();
-  }
+  // Keep empty files on the decoder's existing error path.
+  validateImageFile(file, { requireNonEmpty: false });
+  return withDecodedFile(
+    file,
+    (source, width, height) => renderPng(source, width, height, RESTYLE_MAX_EDGE),
+    { retryWithImage: true },
+  );
 }
 
 // Normalise an already-encoded image (a data URL handed over from the free wash
@@ -199,11 +141,7 @@ export async function prepareRestyleDataUrl(url: string): Promise<string> {
     !/^data:image\/(?:png|jpeg|webp);base64,/.test(url)
   )
     throw Error("照片格式不受支持");
-  const im = new Image();
-  im.src = url;
-  await im
-    .decode()
-    .catch(() => Promise.reject(Error("无法打开图片，请换一张重试")));
+  const im = await decodeImage(url);
   if (!im.naturalWidth || !im.naturalHeight)
     throw Error("无法打开图片，请换一张重试");
   return renderPng(im, im.naturalWidth, im.naturalHeight, RESTYLE_MAX_EDGE);
@@ -218,9 +156,7 @@ export async function normalizeModelImage(url: unknown): Promise<string> {
     url.length > 22_000_000
   )
     throw Error("服务未返回可用的图片");
-  const im = new Image();
-  im.src = url;
-  await im.decode().catch(() => Promise.reject(Error("无法打开生成的图片")));
+  const im = await decodeImage(url, "无法打开生成的图片");
   if (!im.naturalWidth || !im.naturalHeight)
     throw Error("无法打开生成的图片");
   return renderPng(im, im.naturalWidth, im.naturalHeight, MODEL_IMAGE_MAX_EDGE);
@@ -270,24 +206,9 @@ export async function runWashPipeline({
     check();
     const sourceW = decoded.naturalWidth || decoded.width;
     const sourceH = decoded.naturalHeight || decoded.height;
-    const probeScale = Math.min(
-      1,
-      512 / Math.max(1, sourceW, sourceH),
-    );
-    const pw = Math.max(1, Math.round(sourceW * probeScale));
-    const ph = Math.max(1, Math.round(sourceH * probeScale));
-    const probeCanvas = document.createElement("canvas");
-    probeCanvas.width = pw;
-    probeCanvas.height = ph;
-    const probeCtx = probeCanvas.getContext("2d", {
-      willReadFrequently: true,
-    });
-    const trim = probeCtx
-      ? (() => {
-          probeCtx.drawImage(decoded, 0, 0, pw, ph);
-          const rgba = probeCtx.getImageData(0, 0, pw, ph).data;
-          return autoTrimSubjectFrame(rgba, pw, ph, base.w, base.h);
-        })()
+    const probe = readImagePixels(decoded, sourceW, sourceH, { maxEdge: 512 });
+    const trim = probe
+      ? autoTrimSubjectFrame(probe.rgba, probe.width, probe.height, base.w, base.h)
       : {
           trimmed: false,
           occupancyBefore: 1,

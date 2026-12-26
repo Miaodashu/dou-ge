@@ -177,19 +177,7 @@ function normalizeProviders(doc: {
 // session (30-minute TTL, key never persisted); the photo-recovery wizard opens
 // it without unmounting its own state, so uploading a photo then connecting a
 // key does not lose the image or the corner alignment.
-export function AI({
-  close,
-  settings = true,
-  settingsOnly = false,
-  reference: _reference,
-  apply: _apply,
-}: {
-  close: () => void;
-  settings?: boolean;
-  settingsOnly?: boolean;
-  reference?: string;
-  apply?: (url: string, trace: boolean) => void;
-}) {
+export function AI({ close }: { close: () => void }) {
   const [providers, P] = useState<ProviderOption[]>([]),
     [service, V] = useState(session.service),
     [model, M] = useState(session.model),
@@ -325,8 +313,6 @@ export function AI({
     }
   }
 
-  void settings;
-  void settingsOnly;
   return (
     <Popup title="AI 服务设置" close={close}>
       <div className="stack5">

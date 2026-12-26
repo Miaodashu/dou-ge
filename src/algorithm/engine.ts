@@ -523,7 +523,6 @@ function preserve(
   mask: Uint8Array,
   w: number,
   h: number,
-  ink: number,
 ) {
   const W = w * 16,
     H = h * 16,
@@ -867,7 +866,6 @@ function cartoon(
   rawDetail: Uint8ClampedArray,
   w: number,
   h: number,
-  ink: number,
   remove: boolean,
   bgTolerance = 0,
   snap = false,
@@ -1122,7 +1120,7 @@ function cartoon(
       (i) => cells[i],
     );
   evidence = cells;
-  const resolve = preserve(data, mask, w, h, ink);
+  const resolve = preserve(data, mask, w, h);
   return (ink: number) => {
     const threshold = 52 - ink * 0.44;
     const paper = match(255, 255, 255),
@@ -1599,7 +1597,7 @@ function sampleGrids(
     prevBgTolerance = bgTolerance;
     prevSnap = snap;
     previousInk = ink;
-    resolveInk = cartoon(detail, w, h, ink, remove, bgTolerance, snap);
+    resolveInk = cartoon(detail, w, h, remove, bgTolerance, snap);
     grids.splice(3, 1, ...resolveInk(ink));
   }
   return grids;

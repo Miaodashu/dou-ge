@@ -7,7 +7,10 @@ import { fileURLToPath } from "node:url";
 const { outputFiles } = buildSync({
   stdin: {
     contents:
-      "export * from './board-scan';export * from './color';export * from './image-rotate';export * from '../studio/scan-repair-ai';export * from '../studio/GridSizeBar';export * from '../studio/OrthoGridCalibrator'",
+      "export * from './board-scan';export * from './color';export * from './image-rotate';" +
+      "export { defaultQuadCorners, projectPoint, inverseProjectPoint, projectGridLines } from './homography';" +
+      "export * from '../studio/image-io';export * from '../studio/scan-repair-ai';" +
+      "export * from '../studio/GridSizeBar';export * from '../studio/OrthoGridCalibrator'",
     resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
   },
   bundle: true,
@@ -16,6 +19,12 @@ const { outputFiles } = buildSync({
   jsx: "automatic",
 });
 const {
+  fitWithinMaxSize,
+  validateImageFile,
+  defaultQuadCorners,
+  projectPoint,
+  inverseProjectPoint,
+  projectGridLines,
   isConvexClockwiseQuad,
   computeHomography,
   warpBoardImage,
@@ -308,6 +317,69 @@ test("rejects degenerate and self-intersecting quads", () => {
     ]),
     false,
   );
+});
+
+test("image size limits preserve aspect, round once and never enlarge", () => {
+  assert.deepEqual(fitWithinMaxSize(4000, 3000, 1024), { width: 1024, height: 768 });
+  assert.deepEqual(fitWithinMaxSize(333, 1000, 128), { width: 43, height: 128 });
+  assert.deepEqual(fitWithinMaxSize(1, 6000, 512), { width: 1, height: 512 });
+  assert.deepEqual(fitWithinMaxSize(40, 50, 1024), { width: 40, height: 50 });
+  assert.throws(() => fitWithinMaxSize(0, 5, 128), /图片尺寸无效/);
+});
+
+test("image validation honours MIME, inclusive byte limits and photo policy", () => {
+  const max = 32 * 1024 * 1024;
+  for (const type of ["image/png", "image/jpeg", "image/webp"]) {
+    assert.doesNotThrow(() => validateImageFile({ type, size: max }));
+    assert.throws(() => validateImageFile({ type, size: max + 1 }), /32 MB/);
+  }
+  const svg = { type: "image/svg+xml", size: 42 };
+  assert.throws(() => validateImageFile(svg), /JPG、PNG 或 WebP/);
+  assert.throws(() => validateImageFile(svg, { maxBytes: 41, sizeError: "过大" }), /过大/);
+  const photo = { checkType: false };
+  assert.doesNotThrow(() => validateImageFile({ type: "", size: 1 }, photo));
+  assert.throws(() => validateImageFile({ type: "", size: 0 }, photo), /32 MB/);
+});
+
+test("quad defaults and calibrated grid lines preserve screen ordering", () => {
+  assert.deepEqual(defaultQuadCorners(100, 50), [
+    { x: 4, y: 2 }, { x: 96, y: 2 }, { x: 96, y: 48 }, { x: 4, y: 48 },
+  ]);
+  assert.deepEqual(defaultQuadCorners(100, 50, 0.1)[2], { x: 90, y: 45 });
+  const H = computeHomography(16, 16, defaultQuadCorners(16, 16, 0));
+  assert.deepEqual(projectGridLines(H, 4, 2, {
+    bounds: { u0: 1, u1: 9, v0: 2, v1: 6 }, stepX: 2, skipEvery: 4,
+  }), [
+    [{ x: 5, y: 2 }, { x: 5, y: 6 }],
+    [{ x: 1, y: 4 }, { x: 9, y: 4 }],
+    [{ x: 1, y: 6 }, { x: 9, y: 6 }],
+  ]);
+});
+
+test("point projection round-trips perspective and rejects singular points", () => {
+  const H = new Float64Array([2, 0, 1, 0, 3, 4, -0.5, 0, 1]);
+  const { x, y } = projectPoint(H, 1, 2);
+  assert.deepEqual({ x, y }, { x: 6, y: 20 });
+  assert.deepEqual(inverseProjectPoint(H, x, y), { x: 1, y: 2 });
+  assert.throws(() => projectPoint(H, 2, 1), /投影无效/);
+  assert.throws(() => inverseProjectPoint(H, -4, 1), /投影无效/);
+  assert.throws(() => projectPoint(H, NaN, 1), /投影无效/);
+});
+
+test("16x16 identity warp preserves every RGBA byte including the last row and column", () => {
+  const src = new Uint8ClampedArray(16 * 16 * 4);
+  for (let i = 0; i < 256; i++) src.set([i, 255 - i, i % 17, 255], 4 * i);
+  const H = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  const { rgba } = warpBoardImage(src, 16, 16, 16, 16, H, 1);
+  assert.deepEqual(rgba, src);
+  for (let i = 3; i < rgba.length; i += 4) assert.equal(rgba[i], 255);
+
+  // A true overshoot is transparent, even if less than one pixel.
+  H[2] = H[5] = 0.25;
+  const shifted = warpBoardImage(src, 16, 16, 16, 16, H, 1).rgba;
+  assert.equal(shifted[3], 255);
+  assert.equal(shifted[15 * 4 + 3], 0);
+  assert.equal(shifted[15 * 16 * 4 + 3], 0);
 });
 
 test("homography maps the four prescribed corners exactly", () => {

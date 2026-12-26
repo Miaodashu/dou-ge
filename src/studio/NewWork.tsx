@@ -122,7 +122,6 @@ function FramePreview({
   );
 }
 export type Draft = {
-  fromAI?: boolean;
   kind: string;
   url?: string;
   name?: string;

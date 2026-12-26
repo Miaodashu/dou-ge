@@ -112,7 +112,7 @@ function wrap(base: number[], grid: number[], kind: Category): Candidate {
 export function candidate(
   base: number[],
   w: number,
-  h: number,
+  _h: number,
   kind: Category | string,
   mark?: number[],
   keep?: Iterable<number>,

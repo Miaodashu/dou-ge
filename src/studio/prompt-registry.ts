@@ -64,13 +64,6 @@ export const LIMITS = {
   strengthMax: 0.9,
 } as const;
 
-// Cheap, deterministic length estimate used by the builders below. The budget is
-// measured in JS string length, exactly as the server measures it, so counting
-// code points would be wrong for the emoji/CJK mix these prompts use.
-export function promptLength(s: string): number {
-  return s.length;
-}
-
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
