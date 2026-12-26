@@ -533,3 +533,115 @@ test("reject partial cells and isolate damaged drafts in backups and local stora
   assert.deepEqual(local.works.map(w => w.id), [good.id]);
   assert.deepEqual(local.quarantined.map(w => [w.id, w.grid]), [[bad.id, grid]]);
 });
+
+test("board slices clip both axes and mirror the whole source before paging", async () => {
+  const { boardLayout, boardSource, sliceTile } = await bundleStudio(
+    "src/studio/make-tiles.ts",
+  );
+  const w = 78,
+    h = 99;
+  const work = {
+    cfg: { w, h },
+    grid: Array.from({ length: w * h }, (_, i) => i),
+    original: Array.from({ length: w * h }, (_, i) => 10000 + i),
+  };
+  for (const [size, cols, rows, lastW, lastH] of [
+    [52, 2, 2, 26, 47],
+    [29, 3, 4, 20, 12],
+  ]) {
+    const layout = boardLayout(w, h, size, size);
+    assert.equal(layout.tiles.length, cols * rows);
+    const last = layout.tiles.at(-1);
+    assert.deepEqual(
+      [last.col, last.row, last.x0, last.y0, last.tileW, last.tileH],
+      [cols - 1, rows - 1, w - lastW, h - lastH, lastW, lastH],
+    );
+    for (const original of [false, true]) {
+      for (const mirror of [false, true]) {
+        const { grid } = boardSource(work, original, mirror);
+        const pixel = (x, y) =>
+          (original ? 10000 : 0) + y * w + (mirror ? w - 1 - x : x);
+        for (let i = 0; i < cols * rows; i++) {
+          const tile = sliceTile(layout, i, grid, true);
+          const x = (i % cols) * size,
+            y = Math.floor(i / cols) * size;
+          const tw = Math.min(w - x, size),
+            th = Math.min(h - y, size);
+          assert.equal(layout.indexAt(x + tw - 1, y + th - 1), i);
+          assert.deepEqual(
+            [tile.x0, tile.y0, tile.tileW, tile.tileH],
+            [x, y, tw, th],
+          );
+          assert.deepEqual(tile.position(0), { x, y });
+          assert.deepEqual(tile.position(tw * th - 1), {
+            x: x + tw - 1,
+            y: y + th - 1,
+          });
+          assert.deepEqual(
+            tile.data,
+            Array.from({ length: tw * th }, (_, k) =>
+              pixel(x + (k % tw), y + Math.floor(k / tw)),
+            ),
+          );
+          const row = (r) =>
+            Array.from({ length: tw }, (_, k) => pixel(x + k, r));
+          const column = (c) =>
+            Array.from({ length: th }, (_, k) => pixel(c, y + k));
+          assert.deepEqual(tile.seam, {
+            top: y ? row(y - 1) : undefined,
+            bottom: y + th < h ? row(y + th) : undefined,
+            left: x ? column(x - 1) : undefined,
+            right: x + tw < w ? column(x + tw) : undefined,
+          });
+        }
+        assert.equal(sliceTile(layout, 0, grid, false).seam, undefined);
+      }
+    }
+  }
+  const single = boardLayout(w, h, w, h);
+  assert.equal(sliceTile(single, 0, work.grid, true).seam, undefined);
+});
+
+test("scan tuning reuses an identical solution and refreshes only affected inputs", async () => {
+  const { solveScan } = await bundleStudio("src/studio/scan/scan-geometry.ts");
+  const { extractBoardFeatures } = await bundleStudio(
+    "src/algorithm/board-scan.ts",
+  );
+  const cols = 4,
+    rows = 4,
+    width = 96,
+    height = 96;
+  const rgba = new Uint8ClampedArray(width * height * 4).fill(255);
+  const geometry = {
+    cols,
+    rows,
+    width,
+    height,
+    rgba,
+    warpedUrl: "",
+    features: extractBoardFeatures(rgba, cols, rows, 24),
+  };
+  const options = {
+    emptySensitivity: 50,
+    watermarkInpaint: true,
+    allowedPaletteIds: [0, 1],
+  };
+  const first = solveScan(geometry, options);
+  const again = solveScan(first, {
+    ...options,
+    allowedPaletteIds: [0, 1],
+    emptySeedCells: undefined,
+    anchors: undefined,
+  });
+  assert.equal(again, first);
+  const tuned = solveScan(first, { ...options, emptySensitivity: 60 });
+  assert.notEqual(tuned.result, first.result);
+  assert.equal(tuned.features, first.features);
+  const masked = solveScan(tuned, {
+    ...options,
+    emptySensitivity: 60,
+    watermarkRegions: [[0, 0, 0.5, 0.5]],
+  });
+  assert.notEqual(masked.features, tuned.features);
+  assert.equal(first.features, geometry.features);
+});

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Pencil,
   Eraser,
@@ -23,7 +23,8 @@ import {
   Settings2,
   Sparkles,
 } from "lucide-react";
-import { colors, codes, stats, nearWhite } from "../render/render";
+import { colors, codes, stats } from "../render/render";
+import { paintBeads, paintGrid } from "./canvas-layers";
 import { structure } from "../algorithm/structure";
 import { pairs } from "../algorithm/smart";
 import {
@@ -197,14 +198,30 @@ export function Canvas({
   );
   const board = useRef<HTMLDivElement>(null),
     viewport = useRef<HTMLDivElement>(null),
+    beadLayer = useRef<HTMLCanvasElement>(null),
+    gridLayer = useRef<HTMLCanvasElement>(null),
     rulerTop = useRef<HTMLCanvasElement>(null),
     rulerLeft = useRef<HTMLCanvasElement>(null),
     drawRulersRef = useRef<() => void>(() => {}),
     points = useRef(new Map<number, Pt>()),
     gesture = useRef<Session>(undefined);
   const g = original ? p.original : draft || p.grid;
-  const usage = stats(g),
-    risk = p.cfg.mini ? structure(g, w) : null;
+  const usage = useMemo(() => stats(g), [g]),
+    risk = useMemo(
+      () => (p.cfg.mini ? structure(g, w) : null),
+      [p.cfg.mini, g, w],
+    ),
+    visibleRisk = marks ? risk : null;
+
+  // The reference image uses CSS transforms. Only the rulers track hover.
+  useEffect(() => {
+    if (beadLayer.current) paintBeads(beadLayer.current, w, h, g, labels);
+  }, [w, h, g, labels]);
+  useEffect(() => {
+    if (gridLayer.current)
+      paintGrid(gridLayer.current, w, h, lines, selection, visibleRisk);
+  }, [w, h, lines, selection, visibleRisk]);
+
   const base = !!p.ref && !l.locked && l.visible;
   function paint(next: number[]) {
     if (next.every((id, i) => id === p.grid[i])) return;
@@ -802,101 +819,11 @@ export function Canvas({
               <canvas
                 aria-label="绘制豆稿"
                 style={{ opacity: peek ? 0 : l.beads / 100 }}
-                ref={(c) => {
-                  if (!c) return;
-                  const s = 24;
-                  c.width = w * s;
-                  c.height = h * s;
-                  const ctx = c.getContext("2d")!;
-                  ctx.textAlign = "center";
-                  ctx.font = "bold 10px sans-serif";
-                  g.forEach((id, i) => {
-                    if (id < 0) return;
-                    const x = (i % w) * s,
-                      y = Math.floor(i / w) * s;
-                    ctx.fillStyle = colors[id];
-                    ctx.fillRect(x, y, s, s);
-                    if (nearWhite[id]) {
-                      ctx.strokeStyle = "#6f858c";
-                      ctx.lineWidth = 2;
-                      ctx.strokeRect(x + 4, y + 4, s - 8, s - 8);
-                    }
-                    if (labels) {
-                      ctx.fillStyle =
-                        parseInt(colors[id].slice(3, 5), 16) > 140
-                          ? "#121b19"
-                          : "white";
-                      ctx.fillText(codes[id], x + 12, y + 15);
-                    }
-                  });
-                }}
+                ref={beadLayer}
               />
               <canvas
                 style={{ opacity: peek ? 0 : 1 }}
-                ref={(c) => {
-                  if (!c) return;
-                  const s = 16;
-                  c.width = w * s;
-                  c.height = h * s;
-                  const ctx = c.getContext("2d")!;
-                  if (lines) {
-                    ctx.strokeStyle = "#43545233";
-                    ctx.lineWidth = 1;
-                    ctx.beginPath();
-                    for (let x = 0; x <= w; x++) {
-                      ctx.moveTo(x * s, 0);
-                      ctx.lineTo(x * s, c.height);
-                    }
-                    for (let y = 0; y <= h; y++) {
-                      ctx.moveTo(0, y * s);
-                      ctx.lineTo(c.width, y * s);
-                    }
-                    ctx.stroke();
-                    ctx.strokeStyle = "#43545266";
-                    ctx.lineWidth = 2;
-                    ctx.beginPath();
-                    for (let x = 0; x <= w; x += 5) {
-                      ctx.moveTo(x * s, 0);
-                      ctx.lineTo(x * s, c.height);
-                    }
-                    for (let y = 0; y <= h; y += 5) {
-                      ctx.moveTo(0, y * s);
-                      ctx.lineTo(c.width, y * s);
-                    }
-                    ctx.stroke();
-                    ctx.lineWidth = 1;
-                  }
-                  if (selection) {
-                    const { x, y, r, d } = selection;
-                    ctx.strokeStyle = "#00ac96";
-                    ctx.lineWidth = 2;
-                    ctx.strokeRect(
-                      x * s,
-                      y * s,
-                      (r - x + 1) * s,
-                      (d - y + 1) * s,
-                    );
-                  }
-                  if (marks && risk) {
-                    ctx.strokeStyle = "#fe3063";
-                    ctx.lineWidth = 2;
-                    for (const i of risk.parts.slice(1).flat())
-                      ctx.strokeRect(
-                        (i % w) * s + 1,
-                        Math.floor(i / w) * s + 1,
-                        s - 2,
-                        s - 2,
-                      );
-                    ctx.fillStyle = "#fdb336";
-                    for (const i of risk.weak)
-                      ctx.fillRect(
-                        (i % w) * s + 5,
-                        Math.floor(i / w) * s + 5,
-                        6,
-                        6,
-                      );
-                  }
-                }}
+                ref={gridLayer}
               />
             </div>
           </div>

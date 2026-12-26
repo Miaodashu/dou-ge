@@ -1,0 +1,99 @@
+import { useMemo } from "react";
+import { paletteHex } from "../../algorithm/color";
+import type { AnchorCalibration } from "../../algorithm/board-scan";
+
+export type PickMode = "none" | "empty" | "color" | "inpaint";
+
+export function ScanReviewGrid({
+  previewCells,
+  cols,
+  rows,
+  lowConfidenceCells,
+  emptySeeds,
+  anchors,
+  spotlightId,
+  pickMode,
+  onPick,
+}: {
+  previewCells: number[];
+  cols: number;
+  rows: number;
+  lowConfidenceCells?: number[];
+  emptySeeds: number[];
+  anchors: AnchorCalibration[];
+  spotlightId: number | null;
+  pickMode: PickMode;
+  onPick: (index: number) => void;
+}) {
+  const lowCells = useMemo(
+    () => new Set(lowConfidenceCells),
+    [lowConfidenceCells],
+  );
+  const seeds = useMemo(() => new Set(emptySeeds), [emptySeeds]);
+  const anchorCells = useMemo(
+    () => new Set(anchors.map((a) => a.cellIndex)),
+    [anchors],
+  );
+  const cellPickActive = pickMode === "empty" || pickMode === "color";
+  return (
+    <div
+      className="scan-grid"
+      data-picking={cellPickActive ? "true" : "false"}
+      data-spotlight={spotlightId !== null ? "true" : undefined}
+      style={{
+        gridTemplateColumns: `repeat(${cols}, 1fr)`,
+        aspectRatio: `${cols} / ${rows}`,
+      }}
+    >
+      {previewCells.map((v, i) => {
+        const low = lowCells.has(i);
+        const seed = seeds.has(i);
+        const anchor = anchorCells.has(i);
+        const pale = v >= 0 && isPaleColor(v);
+        const spotHit = spotlightId !== null && v === spotlightId;
+        const spotDim = spotlightId !== null && v >= 0 && v !== spotlightId;
+        const cls = [
+          low ? "low" : "",
+          seed ? "seed" : "",
+          anchor ? "anchor" : "",
+          pale ? "pale" : "",
+          spotHit ? "spot-hit" : "",
+          spotDim ? "spot-dim" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        return (
+          <span
+            key={i}
+            className={cls || undefined}
+            data-seed={seed ? "true" : undefined}
+            data-anchor={anchor ? "true" : undefined}
+            data-spot={spotHit ? "hit" : spotDim ? "dim" : undefined}
+            style={{
+              ...(v >= 0 ? { background: colorOf(v) } : {}),
+              ...(cellPickActive ? { cursor: "crosshair" } : {}),
+            }}
+            onClick={() => {
+              if (cellPickActive) onPick(i);
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+// Palette hex per palette id, for painting the preview grid.
+function colorOf(id: number): string {
+  return paletteHex[id] ?? "#888";
+}
+
+// High-luminance beads need an inner frame to stay visible against white paper.
+function isPaleColor(id: number): boolean {
+  const hex = paletteHex[id];
+  if (!hex || hex.length < 7) return false;
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 >= 235;
+}

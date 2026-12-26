@@ -1,4 +1,4 @@
-import { Fragment, useId, useState } from "react";
+import { Fragment, useId, useMemo, useState } from "react";
 import {
   Check,
   Lock,
@@ -8,7 +8,7 @@ import {
   Minus,
 } from "lucide-react";
 import { hashGrid } from "../algorithm/quality";
-import { boards } from "../storage/boards";
+import { boardLayout, boardSource, overviewPlan, sliceTile } from "./make-tiles";
 import { codes, colors, stats, paint, nearWhite } from "../render/render";
 import {
   type Shared,
@@ -511,14 +511,17 @@ export function Follow({ p, update }: Desk) {
     [last, A] = useState<number[]>(),
     [zoom, Z] = useState(1);
   const { w, h } = p.cfg,
-    plates = boards(w, h, p.bw, p.bh),
+    layout = useMemo(() => boardLayout(w, h, p.bw, p.bh), [w, h, p.bw, p.bh]),
+    plates = layout.tiles,
     boardIndex = Math.max(0, Math.min(plates.length - 1, p.board)),
-    part = plates[boardIndex],
-    cols = Math.min(p.bw, w - (part[0] % w));
-  const items = stats(part.map((i) => p.grid[i])),
+    { indices: part, data, tileW: cols, x0, y0, position } = useMemo(
+      () => sliceTile(layout, boardIndex, p.grid, false),
+      [layout, boardIndex, p.grid],
+    );
+  const items = stats(data),
     focus = items.some(([id]) => id === p.focus) ? p.focus : items[0]?.[0];
   const done = new Set(p.done),
-    remaining = part.filter((i) => p.grid[i] === focus && !done.has(i));
+    remaining = part.filter((i, k) => data[k] === focus && !done.has(i));
   function mark(next: number[]) {
     A(p.done);
     update({ ...p, focus, done: next });
@@ -570,26 +573,19 @@ export function Follow({ p, update }: Desk) {
             }}
           >
             <b className="axis5 corner5">行/列</b>
-            {part.slice(0, cols).map((i) => (
+            {part.slice(0, cols).map((i, k) => (
               <b className="axis5" key={"c" + i}>
-                {(i % w) + 1}
+                {position(k).x + 1}
               </b>
             ))}
             {part.map((i, k) => {
-              const id = p.grid[i];
+              const id = data[k],
+                { x, y } = position(k);
               return (
                 <Fragment key={i}>
-                  {k % cols === 0 && (
-                    <b className="axis5 rowAxis5">{Math.floor(i / w) + 1}</b>
-                  )}
+                  {x === x0 && <b className="axis5 rowAxis5">{y + 1}</b>}
                   <button
-                    title={
-                      "第 " +
-                      (Math.floor(i / w) + 1) +
-                      " 行 第 " +
-                      ((i % w) + 1) +
-                      " 列"
-                    }
+                    title={"第 " + (y + 1) + " 行 第 " + (x + 1) + " 列"}
                     disabled={locked || id < 0}
                     style={{
                       background: colors[id],
@@ -644,7 +640,7 @@ export function Follow({ p, update }: Desk) {
           ))}
         </select>
         <small>
-          起点 · 第 {Math.floor(part[0] / w) + 1} 行，第 {(part[0] % w) + 1} 列
+          起点 · 第 {y0 + 1} 行，第 {x0 + 1} 列
         </small>
         {focus !== undefined ? (
           <>
@@ -667,11 +663,11 @@ export function Follow({ p, update }: Desk) {
               >
                 <Chip id={id} />
                 {
-                  part.filter((i) => p.grid[i] === id && done.has(i)).length
+                  part.filter((i, k) => data[k] === id && done.has(i)).length
                 } / {n}
               </button>
             ))}
-            {part.every((i) => p.grid[i] < 0 || done.has(i)) && (
+            {part.every((i, k) => data[k] < 0 || done.has(i)) && (
               <b>本板已完成</b>
             )}
           </>
@@ -699,29 +695,7 @@ export function exportBoardPlan(
   canvasW: number,
   canvasH: number,
 ) {
-  const vertical: number[] = [];
-  for (let x = bw; x < w; x += bw) vertical.push(x);
-  const horizontal: number[] = [];
-  for (let y = bh; y < h; y += bh) horizontal.push(y);
-  const total = parts.length;
-  const badges = parts.map((part, index) => {
-    const startX = part[0] % w,
-      startY = Math.floor(part[0] / w),
-      cols = Math.min(bw, w - startX),
-      rows = Math.max(1, Math.round(part.length / cols));
-    const pixelW = (cols / w) * canvasW,
-      pixelH = (rows / h) * canvasH;
-    return {
-      index,
-      label: "P" + (index + 1),
-      x: (startX / w) * canvasW,
-      y: (startY / h) * canvasH,
-      cols,
-      rows,
-      showBadge: total <= 16 && pixelW >= 28 && pixelH >= 28,
-    };
-  });
-  return { vertical, horizontal, badges };
+  return overviewPlan(boardLayout(w, h, bw, bh, parts), canvasW, canvasH);
 }
 export function Output({
   p,
@@ -741,58 +715,20 @@ export function Output({
     [view, V] = useState<"overview" | "single">("overview");
   const hintBase = useId();
   const { w, h } = p.cfg,
-    parts = boards(w, h, p.bw, p.bh),
+    layout = useMemo(() => boardLayout(w, h, p.bw, p.bh), [w, h, p.bw, p.bh]),
+    { tiles: parts, cols: boardCols, rows: boardRows } = layout,
     safeIndex = Math.max(0, Math.min(parts.length - 1, index)),
-    src = original ? p.original : p.grid;
-  const g = mirror ? src.map((_, i) => src[i + w - 1 - 2 * (i % w)]) : src;
+    { src, grid: g } = useMemo(
+      () => boardSource(p, original, mirror),
+      [p.grid, p.original, w, original, mirror],
+    );
   const multi = parts.length > 1;
-  const boardCols = Math.ceil(w / p.bw),
-    boardRows = Math.ceil(h / p.bh);
-  const currentPart = parts[safeIndex],
-    currentCols = Math.min(p.bw, w - (currentPart[0] % w)),
-    currentRows = Math.max(1, Math.round(currentPart.length / currentCols));
+  const currentPart = parts[safeIndex];
   function setBoard(bw: number, bh: number) {
     if (!update) return;
     if (bw === p.bw && bh === p.bh) return;
     update({ ...p, bw, bh, board: 0 });
     I(0);
-  }
-  function seamFor(part: number[] | undefined) {
-    if (!part || !multi || !seamOn) return undefined;
-    const startX = part[0] % w,
-      startY = Math.floor(part[0] / w),
-      cols = Math.min(p.bw, w - startX),
-      rows = Math.round(part.length / cols);
-    return {
-      top:
-        startY > 0
-          ? Array.from(
-              { length: cols },
-              (_, i) => g[(startY - 1) * w + startX + i],
-            )
-          : undefined,
-      bottom:
-        startY + rows < h
-          ? Array.from(
-              { length: cols },
-              (_, i) => g[(startY + rows) * w + startX + i],
-            )
-          : undefined,
-      left:
-        startX > 0
-          ? Array.from(
-              { length: rows },
-              (_, i) => g[(startY + i) * w + startX - 1],
-            )
-          : undefined,
-      right:
-        startX + cols < w
-          ? Array.from(
-              { length: rows },
-              (_, i) => g[(startY + i) * w + startX + cols],
-            )
-          : undefined,
-    };
   }
   const title =
     p.name +
@@ -804,23 +740,31 @@ export function Output({
     w +
     "x" +
     h;
+  function paintSheet(c: HTMLCanvasElement, k: number, print = true) {
+    const part = parts[k] ? sliceTile(layout, k, g, seamOn) : undefined;
+    paint(
+      c,
+      part?.data ?? g,
+      part?.tileW ?? w,
+      part?.tileH ?? h,
+      print,
+      print,
+      print
+        ? {
+            offsetX: part?.x0 ?? 0,
+            offsetY: part?.y0 ?? 0,
+            seam: part?.seam,
+            boardMap:
+              part && multi
+                ? { rows: boardRows, cols: boardCols, current: k }
+                : undefined,
+          }
+        : undefined,
+    );
+  }
   function render(k = -1, print = true) {
-    const c = document.createElement("canvas"),
-      part = parts[k],
-      cols = part ? Math.min(p.bw, w - (part[0] % w)) : w;
-    const data = part ? part.map((i) => g[i]) : g;
-    const layout = print
-      ? {
-          offsetX: part ? part[0] % w : 0,
-          offsetY: part ? Math.floor(part[0] / w) : 0,
-          seam: seamFor(part),
-          boardMap:
-            part && multi
-              ? { rows: boardRows, cols: boardCols, current: k }
-              : undefined,
-        }
-      : undefined;
-    paint(c, data, cols, data.length / cols, print, print, layout);
+    const c = document.createElement("canvas");
+    paintSheet(c, k, print);
     return c;
   }
   const has = g.some((v) => v >= 0);
@@ -835,7 +779,7 @@ export function Output({
     style.textContent =
       "@page{size:A4 portrait;margin:10mm}body{margin:0;font:14px sans-serif}div{break-after:page}div:last-child{break-after:auto}canvas{display:block;max-width:185mm;max-height:253mm;margin:auto}";
     d.head.append(style);
-    parts.forEach((part, k) => {
+    parts.forEach(({ x0, y0 }, k) => {
       const el = d.createElement("div");
       el.textContent =
         title +
@@ -844,9 +788,9 @@ export function Output({
         " / " +
         parts.length +
         " 板 · 起点行 " +
-        (Math.floor(part[0] / w) + 1) +
+        (y0 + 1) +
         " 列 " +
-        ((part[0] % w) + 1);
+        (x0 + 1);
       el.append(render(k));
       d.body.append(el);
     });
@@ -856,15 +800,7 @@ export function Output({
   function drawOverview(c: HTMLCanvasElement) {
     paint(c, g, w, h, true);
     if (!multi) return;
-    const plan = exportBoardPlan(
-      w,
-      h,
-      p.bw,
-      p.bh,
-      parts,
-      c.width,
-      c.height,
-    );
+    const plan = overviewPlan(layout, c.width, c.height);
     const ctx = c.getContext("2d");
     if (!ctx) return;
     ctx.save();
@@ -930,7 +866,7 @@ export function Output({
       h - 1,
       Math.max(0, Math.floor(((e.clientY - r.top) / r.height) * h)),
     );
-    const k = Math.floor(cy / p.bh) * boardCols + Math.floor(cx / p.bw);
+    const k = layout.indexAt(cx, cy);
     if (k >= 0 && k < parts.length) I(k);
   }
   return (
@@ -989,8 +925,8 @@ export function Output({
               <div className="stack5">
                 <p>
                   正在预览：第 {safeIndex + 1} / {parts.length} 板 · 起点行{" "}
-                  {Math.floor(currentPart[0] / w) + 1} 列{" "}
-                  {(currentPart[0] % w) + 1}（{currentCols} × {currentRows} 格）
+                  {currentPart.y0 + 1} 列{" "}
+                  {currentPart.x0 + 1}（{currentPart.tileW} × {currentPart.tileH} 格）
                 </p>
                 {parts.length > 1 && parts.length <= 16 && (
                   <div className="uxBoardPills5">
@@ -1039,27 +975,7 @@ export function Output({
                   aria-label="单板分页预览"
                   ref={(c) => {
                     if (!c) return;
-                    const data = currentPart.map((i) => g[i]);
-                    paint(
-                      c,
-                      data,
-                      currentCols,
-                      data.length / currentCols,
-                      true,
-                      true,
-                      {
-                        offsetX: currentPart[0] % w,
-                        offsetY: Math.floor(currentPart[0] / w),
-                        seam: seamFor(currentPart),
-                        boardMap: multi
-                          ? {
-                              rows: boardRows,
-                              cols: boardCols,
-                              current: safeIndex,
-                            }
-                          : undefined,
-                      },
-                    );
+                    paintSheet(c, safeIndex);
                   }}
                 />
               </div>
