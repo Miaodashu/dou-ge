@@ -128,3 +128,16 @@ test('HTTP session, owner boundary, status recovery, and asset after restart',as
     assert.equal(Buffer.from(await image.arrayBuffer()).subarray(1,4).toString(),'PNG');
   } finally { await new Promise(r=>server.close(r)); }
 });
+
+
+test('private platform storage stays outside the static root and Vite denies legacy files', async () => {
+  const { defaultPrivateDir, privateDirectory } = await import('../server/platform/private-dir.mjs');
+  const { relative, sep } = await import('node:path');
+  assert.ok(relative(process.cwd(), defaultPrivateDir).startsWith('..' + sep));
+  await assert.rejects(privateDirectory(process.cwd()), /outside/);
+  assert.equal(await privateDirectory(directory), await (await import('node:fs/promises')).realpath(directory));
+  for (const config of [await import('../vite.config.mjs'), await import('./vite.acceptance.config.mjs')]) {
+    for (const rule of ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/data/platform-private/**'])
+      assert.ok(config.default.server.fs.deny.includes(rule), rule);
+  }
+});

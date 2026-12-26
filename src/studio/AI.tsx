@@ -74,6 +74,15 @@ let session = {
 // reconnected while the request is being prepared, the stale capture is refused
 // instead of silently sending the photo to a different vendor.
 let sessionEpoch = 0;
+const sessionListeners = new Set<(expired: boolean) => void>();
+export function onAIServiceChange(listener: (expired: boolean) => void) {
+  sessionListeners.add(listener);
+  return () => { sessionListeners.delete(listener); };
+}
+function sessionChanged(expired = false) {
+  sessionEpoch++;
+  for (const listener of sessionListeners) listener(expired);
+}
 
 export const canConfigureAI =
   import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1" &&
@@ -88,16 +97,24 @@ export async function callAI(
   if (!canConfigureAI) throw Error("此预览仅支持本机演示");
   if (expectedEpoch !== undefined && expectedEpoch !== sessionEpoch)
     throw Error("服务连接已变更，请重新确认后再生成");
+  const token = session.token;
+  const epoch = sessionEpoch;
   const res = await fetch("/api/studio/" + action, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Douge": "studio",
-      "X-Studio-Session": session.token,
+      "X-Studio-Session": token,
     },
     body: JSON.stringify(body),
     signal,
   });
+  if (res.status === 401 && (action === "analyze" || action === "generate") &&
+      !signal?.aborted && token && session.token === token && sessionEpoch === epoch) {
+    session.token = "";
+    sessionChanged(true);
+    throw Error("AI 会话已失效，请重新连接");
+  }
   if (!res.headers.get("content-type")?.includes("application/json"))
     throw Error("本机 AI 服务不可用，可使用演示");
   const doc = await res.json();
@@ -291,14 +308,14 @@ export function AI({
           token: v.token,
           capabilities: caps,
         };
-        sessionEpoch++;
+        sessionChanged();
         M(resolvedModel);
         VM(resolvedVision);
         N("已连接，本次会话有效期 30 分钟");
       }
       if (action === "clear") {
         session.token = "";
-        sessionEpoch++;
+        sessionChanged();
         N("连接已清除");
       }
     } catch (e) {

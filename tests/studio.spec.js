@@ -670,7 +670,7 @@ test("auto-trim fills the frame and edits keep the 5 mm physical size", async ({
     const work = {
       ...m.createWork(
         "五毫米稿",
-        m.config(64),
+        { ...m.config(64), allowed: [0, 1] },
         new Array(64 * 64).fill(-1),
         "图片转图",
       ),
@@ -682,6 +682,7 @@ test("auto-trim fills the frame and edits keep the 5 mm physical size", async ({
       ...current,
       rev: current.rev + 1,
       works: [work],
+      stock: { [m.stockKey(work.spec, 0)]: 30 },
     });
   }, dataUrl);
   await p.reload();
@@ -693,7 +694,16 @@ test("auto-trim fills the frame and edits keep the 5 mm physical size", async ({
   await expect(
     retake.getByText(/64 × 64 格.*约 32\.0 × 32\.0 cm/),
   ).toBeVisible({ timeout: 20_000 });
-  await click(retake, "关闭");
+  await expect(retake.getByText(/不足 2 色/)).toBeVisible();
+  await click(retake, "清除旧色表限制");
+  await click(retake, "另存新作品");
+  await saved(p);
+  await p.reload();
+  const works = (await db(p)).works;
+  expect(works).toHaveLength(2);
+  expect(works[0].spec).toBe("MARD · 5 mm");
+  expect(works[0].cfg.allowed).toBeUndefined();
+  expect(works[1].cfg.allowed).toEqual([0, 1]);
 });
 
 test("retouch merges close colours with undo and moves a selection inline", async ({
@@ -1566,3 +1576,59 @@ test("workbench ux: export overview, pagination, plain-language actions and empt
   await click(many, "打印 / 存为 PDF");
   expect(await alertText).toContain("超过 100 页");
 });
+
+for (const [action, change] of [
+  ["自动裁边满框", "目标字段"],
+  ["识别像素画格数", "目标字段"],
+  ["自动裁边满框", "颜色上限"],
+  ["识别像素画格数", "颜色上限"],
+]) {
+  test(action + "等待解码期间保留最新" + change, async ({ page: p }) => {
+    const canvas = createCanvas(256, 256);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 256; i++) {
+      const x = i % 16, y = Math.floor(i / 16);
+      ctx.fillStyle = (x + y) % 2 ? "black" : "red";
+      if (x >= 2 && x < 14 && y >= 2 && y < 14) ctx.fillRect(x * 16, y * 16, 16, 16);
+    }
+    await p.goto("/");
+    await click(p, "图片转图");
+    await choose(p, "选择本机图片", {
+      name: "grid.png", mimeType: "image/png", buffer: canvas.toBuffer("image/png"),
+    });
+    const dialog = p.getByRole("dialog", { name: "图片转图" });
+    await expect(btn(dialog, "进入创作台")).toBeEnabled({ timeout: 20000 });
+    const crop = action === "自动裁边满框";
+    await dialog.locator("summary", { hasText: crop ? "取景与线条" : "像素对齐与细节精控" }).click();
+    await p.evaluate(() => {
+      const decode = HTMLImageElement.prototype.decode;
+      HTMLImageElement.prototype.decode = async function () {
+        HTMLImageElement.prototype.decode = decode;
+        await decode.call(this);
+        await new Promise(resolve => { window.finishDecode = resolve; });
+      };
+    });
+    await click(dialog, action);
+    await p.waitForFunction(() => !!window.finishDecode);
+    await dialog.getByLabel("颜色上限", { exact: true }).fill("13");
+    if (change === "目标字段") {
+      if (crop) await dialog.getByLabel("放大", { exact: true }).fill("180");
+      else await dialog.getByLabel("小挂件 · 16–36 格").check();
+    }
+    await p.evaluate(async () => {
+      window.finishDecode();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await expect(dialog.getByLabel("颜色上限", { exact: true })).toHaveValue("13");
+    if (change === "颜色上限") {
+      if (crop) await expect(dialog.getByLabel("放大", { exact: true })).not.toHaveValue("100");
+      else await expect(dialog.getByLabel("宽", { exact: true })).not.toHaveValue("64");
+    } else if (crop) await expect(dialog.getByLabel("放大", { exact: true })).toHaveValue("180");
+    else {
+      await expect(dialog.getByLabel("小挂件 · 16–36 格")).toBeChecked();
+      await expect(btn(dialog, "24²")).toHaveAttribute("aria-pressed", "true");
+    }
+  });
+}

@@ -1,3 +1,4 @@
+import { createCanvas, Image } from "@napi-rs/canvas";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildSync } from "esbuild";
@@ -6,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const { outputFiles } = buildSync({
   stdin: {
     contents:
-      "export * from './board-scan';export * from './color';export * from './image-rotate'",
+      "export * from './board-scan';export * from './color';export * from './image-rotate';export * from '../studio/scan-repair-ai'",
     resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
   },
   bundle: true,
@@ -20,11 +21,15 @@ const {
   extractBoardFeatures,
   resolveBoardGrid,
   alignLatticePhase,
+  detectBoardLattice,
   paletteCodes,
   paletteRgb,
   paletteOklab,
   rgbToOklab,
   rotateRgba90Clockwise,
+  sampleModelImageWithAutoLattice,
+  gridFromRepairedImages,
+  localRepair,
 } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
@@ -1331,4 +1336,60 @@ test("warm-lit ironed piece auto white balance plus VLM priors reaches high accu
     hit / seen >= 0.9,
     `warm-cast colour accuracy ${((hit / seen) * 100).toFixed(1)}%`,
   );
+});
+
+test("board dimensions and feature counts must describe whole cells", () => {
+  for (const [w, h] of [[8, 4.5], [4.5, 5], [3, 8], [4, 129]]) {
+    assert.throws(() => extractBoardFeatures(new Uint8ClampedArray(), w, h), /整数/);
+    assert.throws(() => resolveBoardGrid([], w, h), /整数/);
+    const hints = { expectedCols: w, expectedRows: h };
+    for (const probe of [alignLatticePhase, detectBoardLattice])
+      assert.throws(() => probe(new Uint8ClampedArray(1024), 16, 16, hints), /整数/);
+  }
+  for (const length of [15, 17])
+    assert.throws(() => resolveBoardGrid(Array(length), 4, 4), /特征/);
+});
+
+test("overlapping and concave alignment handles cannot form a board", () => {
+  const a = { x: 0, y: 0 }, b = { x: 500, y: 0 }, c = { x: 500, y: 500 };
+  for (const d of [a, b, { x: 350, y: 100 }])
+    assert.equal(isConvexClockwiseQuad([a, b, c, d]), false);
+});
+
+test("chart sampling composites alpha on white and preserves opaque black and palette zero", (t) => {
+  const canvas = createCanvas(48, 12);
+  const ctx = canvas.getContext("2d");
+  for (const [i, color] of ["transparent", "rgba(0,0,0,0.5)", "black", "#faf5cd"].entries()) {
+    ctx.fillStyle = color;
+    ctx.fillRect(i * 12, 0, 12, 12);
+  }
+  globalThis.document = { createElement: () => createCanvas(1, 1) };
+  t.after(() => { delete globalThis.document; });
+  const ids = sampleModelImageWithAutoLattice(canvas, 4, 1);
+  assert.equal(ids[0], -1);
+  assert.ok(ids[1] >= 0 && ids[1] !== BLACK);
+  assert.equal(ids[2], BLACK);
+  assert.equal(ids[3], 0);
+});
+
+test("explicit twelve-colour cap applies to local repair and imported/model candidates", async (t) => {
+  const canvas = createCanvas(192, 192);
+  const ctx = canvas.getContext("2d");
+  const ids = Array.from({ length: 16 }, (_, i) => i * 10);
+  const grid = Array.from({ length: 256 }, (_, i) => i < 32 ? -1 : ids[i % 16]);
+  grid.forEach((id, i) => {
+    if (id < 0) return;
+    ctx.fillStyle = "rgb(" + paletteRgb[id].join(",") + ")";
+    ctx.fillRect(i % 16 * 12, Math.floor(i / 16) * 12, 12, 12);
+  });
+  globalThis.Image = Image;
+  globalThis.document = { createElement: () => createCanvas(1, 1) };
+  t.after(() => { delete globalThis.document; delete globalThis.Image; });
+  const input = { grid, cols: 16, rows: 16, maxColors: 12, baselineScore: 0 };
+  const imported = await gridFromRepairedImages([canvas.toDataURL("image/png")], input);
+  assert.equal(imported.fellBack, false);
+  for (const outcome of [localRepair(input), imported]) {
+    const count = new Set(outcome.grid.filter(id => id >= 0)).size;
+    assert.equal(count, 12);
+  }
 });

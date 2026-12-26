@@ -42,6 +42,7 @@ export type RepairInput = {
   grid: readonly number[];
   // Palette ids allowed in the result (stock filter), if any.
   allowedPaletteIds?: number[];
+  maxColors?: number;
 };
 
 export type RepairOutcome = {
@@ -243,6 +244,13 @@ function sampleImageData(
   rows: number,
   allowed: Set<number> | undefined,
 ): number[] {
+  // Canvas returns unpremultiplied RGBA. Composite before both crop and sampling.
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 255) continue;
+    const alpha = data[i + 3] / 255;
+    for (let c = i; c < i + 3; c++) data[c] = 255 + (data[c] - 255) * alpha;
+    data[i + 3] = 255;
+  }
   const cellEstimate = Math.min(
     width / Math.max(1, cols),
     height / Math.max(1, rows),
@@ -515,7 +523,8 @@ function evaluate(
   // The same structural pass the local route uses, so both routes get identical
   // clean-up and the scores are directly comparable.
   const repaired = repairScannedGrid(raw, cols, rows, paletteOklab, {
-    maxColors: 16,
+    maxColors: input.maxColors ?? 16,
+    strictMaxColors: input.maxColors !== undefined,
     fillNeighbours: 5,
   });
   if (
@@ -539,7 +548,11 @@ export function localRepair(input: RepairInput): RepairOutcome {
     input.cols,
     input.rows,
     paletteOklab,
-    { maxColors: 16, fillNeighbours: 5 },
+    {
+      maxColors: input.maxColors ?? 16,
+      strictMaxColors: input.maxColors !== undefined,
+      fillNeighbours: 5,
+    },
   );
   const after = craftScore(repaired.grid, input.cols, input.rows);
   return {

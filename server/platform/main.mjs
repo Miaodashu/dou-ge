@@ -2,20 +2,14 @@ import pg from 'pg';
 import { platform, install } from './core.mjs';
 import { platformServer } from './http.mjs';
 import { setTimeout } from 'node:timers/promises';
-import { resolve, relative, isAbsolute } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { privateDirectory } from './private-dir.mjs';
 const mode=process.argv[2];
 if(!['api','worker'].includes(mode)||process.env.DOUGE_PLATFORM_LOCAL!=='1'||!process.env.DOUGE_PLATFORM_DB_URL)
   throw Error('Opt-in local only: DOUGE_PLATFORM_LOCAL=1 and DOUGE_PLATFORM_DB_URL are required');
 const db=new URL(process.env.DOUGE_PLATFORM_DB_URL);
 if(!['postgres:','postgresql:'].includes(db.protocol)||!['127.0.0.1','localhost'].includes(db.hostname))
   throw Error('Use a disposable local PostgreSQL instance for the mock');
-const workspace=fileURLToPath(new URL('../..',import.meta.url));
-const directory=resolve(process.env.DOUGE_PLATFORM_PRIVATE_DIR??'data/platform-private');
-const underWorkspace=relative(workspace,directory);
-if(!underWorkspace || (!underWorkspace.startsWith('..')&&!isAbsolute(underWorkspace)&&!underWorkspace.startsWith('data/'))) {
-  throw Error('Private files must be outside the project or under the blocked data/ directory');
-}
+const directory=await privateDirectory(process.env.DOUGE_PLATFORM_PRIVATE_DIR);
 const pool=new pg.Pool({connectionString:db.href,max:5,statement_timeout:8000,connectionTimeoutMillis:3000});
 pool.on('error',()=>{if(!closed)console.error('PostgreSQL idle connection was lost; retrying on demand.');});
 let closed=false, api;
@@ -35,7 +29,7 @@ try {
         }
       : null;
   const app=platform(pool,{
-    directory:resolve(process.env.DOUGE_PLATFORM_PRIVATE_DIR??'data/platform-private'),
+    directory,
     providerConfig,
   });
   if(mode==='api') {

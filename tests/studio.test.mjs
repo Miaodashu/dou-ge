@@ -176,12 +176,12 @@ test("old standalone work and library backup import without overwriting identity
   const restored = m.readWorkDocument(backup).works[0];
   assert.deepEqual(restored.grid, old.grid);
   assert.notEqual(restored.id, w.id);
-  assert.throws(() =>
-    m.readWorkDocument({
-      ...backup,
-      works: [old, { ...old, palette: "wrong" }],
-    }),
-  );
+  const mixed = m.readWorkDocument({
+    ...backup,
+    works: [old, { ...old, palette: "wrong" }],
+  });
+  assert.equal(mixed.skipped, 1);
+  assert.deepEqual(mixed.works.map((item) => item.grid), [old.grid]);
 });
 
 test("a synchronous IndexedDB write failure preserves its cause and rolls back", async () => {
@@ -236,7 +236,7 @@ test("stockedPaletteIds, perceptual shortage substitute, and extended config per
   // Vivid red F5 with insufficient stock has no close perceptual substitute in {G1, G18}
   const redWork = m.createWork(
     "红色测试",
-    m.config(5, 4),
+    m.config(25, 10),
     Array(250).fill(f5Idx),
     "图片转图",
   );
@@ -513,4 +513,23 @@ test("workbench-ux: export board cuts and badge visibility handle normal and ext
   ];
   const smallCanvas = exportBoardPlan(96, 96, 48, 48, parts4Small, 40, 40);
   assert.ok(smallCanvas.badges.every((b) => !b.showBadge));
+});
+
+test("reject partial cells and isolate damaged drafts in backups and local storage", async () => {
+  const grid = Array(36).fill(0);
+  const good = m.createWork("完整", m.config(6), grid, "图片");
+  const bad = { ...good, id: "broken", cfg: m.config(8, 4.5) };
+  for (const cfg of [bad.cfg, m.config(4.5, 5), m.config(129, 1), m.config(7)]) {
+    assert.throws(() => m.createWork("损坏", cfg, grid, "图片"));
+    assert.throws(() => m.readWork({ ...m.fileOf(good), cfg }));
+  }
+  assert.throws(() => m.createWork("过小", m.config(3), Array(9).fill(0), "实拍还原"));
+  const recovered = m.readWorkDocument(m.workLibraryOf([bad, good]));
+  assert.equal(recovered.skipped, 1);
+  assert.deepEqual(recovered.works.map(w => w.grid), [grid]);
+  const d = await m.readDB();
+  await m.commit(d.rev, { ...d, rev: d.rev + 1, works: [bad, good] });
+  const local = await m.readDB();
+  assert.deepEqual(local.works.map(w => w.id), [good.id]);
+  assert.deepEqual(local.quarantined.map(w => [w.id, w.grid]), [[bad.id, grid]]);
 });

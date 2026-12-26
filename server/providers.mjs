@@ -2,9 +2,16 @@ import { readFileSync } from "node:fs";
 import {
   assertSafeHttpsUrl,
   inspectImageBytes,
+  redactSecrets,
   safeFetchImageBytes,
+  publicHttpsRequest,
+  readLimitedJson,
+  readLimitedText,
 } from "./security.mjs";
 
+const IMAGE_JSON_LIMIT = 26 * 1024 * 1024; // 24 MiB of base64 plus envelope
+const PROBE_LIMIT = 4 * 1024 * 1024;
+const ERROR_BODY_LIMIT = 64 * 1024;
 const MODEL_ID_RE = /^[A-Za-z0-9._:/-]{1,96}$/;
 
 // Real MARD palette codes, used to reject invented colour ids from a vision
@@ -229,11 +236,37 @@ async function extractOpenAIStyleImage(
   throw new Error("未收到可用的图片");
 }
 
-function statusFailure(status) {
-  if (status === 401 || status === 403) return "认证失败或无权使用该模型";
-  if (status === 404) return "未找到该模型或接口路径";
-  if (status === 429) return "请求过于频繁或额度不足";
-  return "上游图像服务暂不可用";
+const QUOTA_EXHAUSTED_MSG =
+  "该模型当前无可用额度（配额为 0、余额不足或未开通计费），并非点击过快；可改用「AI 视觉精校」或切换其他已开通服务商";
+const RATE_LIMIT_MSG = "请求过于频繁触发限流，请稍后再试";
+const ZERO_QUOTA_RE =
+  /\b(?:quota_)?limit(?:_value)?"?\s*[:=]\s*"?0\b|insufficient_(?:quota|balance)|billing(?:_not_active|_hard_limit|\s+details)?|check your plan and billing|arrearage|余额不足|欠费|未开通计费|配额为\s*0/i;
+const RATE_WINDOW_RE =
+  /requests?\s*per\s*(?:minute|second|day)|requestsper(?:minute|second|day)|rate[_\s-]*limit|\brpm\b|\brps\b|\btpm\b/i;
+
+async function upstreamFailure(res, { fallbackStatus = 502, apiKey } = {}) {
+  const raw = await readLimitedText(res, ERROR_BODY_LIMIT).catch(() => "");
+  const detail = redactSecrets(raw, apiKey ? [apiKey] : []);
+  const status = res.status;
+  let message;
+  if (status === 401 || status === 403) {
+    message = "认证失败或无权使用该模型";
+  } else if (status === 404) {
+    message = "未找到该模型或接口路径";
+  } else if (status === 402) {
+    message = QUOTA_EXHAUSTED_MSG;
+  } else if (status === 429) {
+    const isZeroQuota =
+      ZERO_QUOTA_RE.test(detail) ||
+      (/resource_exhausted|freetier/i.test(detail) &&
+        !RATE_WINDOW_RE.test(detail));
+    message = isZeroQuota ? QUOTA_EXHAUSTED_MSG : RATE_LIMIT_MSG;
+  } else {
+    message = "上游图像服务暂不可用";
+  }
+  const err = new Error(message);
+  err.status = status === 429 || status === 402 ? status : fallbackStatus;
+  return err;
 }
 
 function visionOnlyCapabilities() {
@@ -257,6 +290,7 @@ function createOpenAICompatibleAdapter({
   visionModels = [],
   defaultVisionModel,
   allowedImageHosts,
+  sendRequest,
   visionOnly = false,
   probeMode = "model_endpoint",
   // How a reference image is transmitted for this vendor.
@@ -334,7 +368,7 @@ function createOpenAICompatibleAdapter({
       const useThinkingControl =
         id === "DeepSeek" || /deepseek/i.test(String(model || ""));
       const send = ({ withJsonFormat, withThinking }) =>
-        request(cleanBase + "/chat/completions", {
+        sendRequest(request, cleanBase + "/chat/completions", {
           method: "POST",
           headers: {
             Authorization: "Bearer " + apiKey,
@@ -360,14 +394,14 @@ function createOpenAICompatibleAdapter({
       // Some OpenAI-compatible endpoints reject `response_format` or `thinking`
       // outright with HTTP 400. Retry once without either instead of failing
       // the analysis.
-      if (res.status === 400)
+      if (res.status === 400) {
+        await res.body?.cancel();
         res = await send({ withJsonFormat: false, withThinking: false });
-      if (!res.ok) {
-        const err = new Error(statusFailure(res.status));
-        err.status = res.status === 429 ? 429 : 502;
-        throw err;
       }
-      const doc = await res.json();
+      if (!res.ok) {
+        throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
+      }
+      const doc = await readLimitedJson(res);
       const content = doc?.choices?.[0]?.message?.content;
       if (typeof content === "string" && content.trim()) return content;
       if (Array.isArray(content)) {
@@ -389,17 +423,16 @@ function createOpenAICompatibleAdapter({
         probeMode === "models_list"
           ? "/models"
           : "/models/" + encodeURIComponent(probeModel);
-      const res = await request(cleanBase + probePath, {
+      const res = await sendRequest(request, cleanBase + probePath, {
         method: "GET",
         headers: { Authorization: "Bearer " + apiKey },
         redirect: "error",
         signal,
       });
       if (!res.ok) {
-        const err = new Error(statusFailure(res.status));
-        err.status = res.status === 429 ? 429 : 400;
-        throw err;
+        throw await upstreamFailure(res, { fallbackStatus: 400, apiKey });
       }
+      await readLimitedText(res, PROBE_LIMIT);
     },
     async generate({
       apiKey,
@@ -452,7 +485,7 @@ function createOpenAICompatibleAdapter({
         if (negative) payload.negative_prompt = negative;
         if (hasStrength) payload.strength = strength;
         if (transparent) payload.background = "transparent";
-        res = await request(cleanBase + "/images/generations", {
+        res = await sendRequest(request, cleanBase + "/images/generations", {
           method: "POST",
           headers: {
             Authorization: "Bearer " + apiKey,
@@ -482,7 +515,7 @@ function createOpenAICompatibleAdapter({
           new Blob([reference.bytes], { type: reference.mime }),
           "reference." + reference.ext,
         );
-        res = await request(cleanBase + "/images/edits", {
+        res = await sendRequest(request, cleanBase + "/images/edits", {
           method: "POST",
           headers: { Authorization: "Bearer " + apiKey },
           body: form,
@@ -512,7 +545,7 @@ function createOpenAICompatibleAdapter({
           payload.response_format = "b64_json";
           payload.size = "1024x1024";
         }
-        res = await request(cleanBase + "/images/generations", {
+        res = await sendRequest(request, cleanBase + "/images/generations", {
           method: "POST",
           headers: {
             Authorization: "Bearer " + apiKey,
@@ -524,13 +557,11 @@ function createOpenAICompatibleAdapter({
         });
       }
       if (!res.ok) {
-        const err = new Error(statusFailure(res.status));
-        err.status = res.status === 429 ? 429 : 502;
-        throw err;
+        throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
       }
-      const doc = await res.json();
+      const doc = await readLimitedJson(res, IMAGE_JSON_LIMIT);
       return extractOpenAIStyleImage(doc, {
-        request,
+        request: (url, init) => sendRequest(request, url, init),
         signal,
         allowedHostSuffixes: allowedImageHosts,
         allowTinyTestStub,
@@ -539,7 +570,7 @@ function createOpenAICompatibleAdapter({
   };
 }
 
-function createGeminiAdapter() {
+function createGeminiAdapter(sendRequest) {
   const baseUrl = "https://generativelanguage.googleapis.com/v1beta";
   const visionModels = [
     { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash（视觉分析）" },
@@ -596,7 +627,7 @@ function createGeminiAdapter() {
     visionModels,
     capabilities: resolveCapabilities,
     async analyze({ apiKey, model, prompt, image, request, signal }) {
-      const res = await request(
+      const res = await sendRequest(request,
         `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`,
         {
           method: "POST",
@@ -629,11 +660,9 @@ function createGeminiAdapter() {
         },
       );
       if (!res.ok) {
-        const err = new Error(statusFailure(res.status));
-        err.status = res.status === 429 ? 429 : 502;
-        throw err;
+        throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
       }
-      const doc = await res.json();
+      const doc = await readLimitedJson(res);
       const outParts = doc?.candidates?.[0]?.content?.parts;
       const text = Array.isArray(outParts)
         ? outParts.map((p) => p?.text ?? "").join("")
@@ -648,7 +677,7 @@ function createGeminiAdapter() {
         err.status = 400;
         throw err;
       }
-      const res = await request(
+      const res = await sendRequest(request,
         `${baseUrl}/models/${encodeURIComponent(probeModel)}`,
         {
           method: "GET",
@@ -659,10 +688,9 @@ function createGeminiAdapter() {
         },
       );
       if (!res.ok) {
-        const err = new Error(statusFailure(res.status));
-        err.status = res.status === 429 ? 429 : 400;
-        throw err;
+        throw await upstreamFailure(res, { fallbackStatus: 400, apiKey });
       }
+      await readLimitedText(res, PROBE_LIMIT);
     },
     async generate({
       apiKey,
@@ -697,7 +725,7 @@ function createGeminiAdapter() {
           ? `${prompt}\n避免出现：${negativePrompt.trim()}`
           : prompt;
       if (model.toLowerCase().startsWith("imagen-")) {
-        const res = await request(
+        const res = await sendRequest(request,
           `${baseUrl}/models/${encodeURIComponent(model)}:predict`,
           {
             method: "POST",
@@ -714,11 +742,9 @@ function createGeminiAdapter() {
           },
         );
         if (!res.ok) {
-          const err = new Error(statusFailure(res.status));
-          err.status = res.status === 429 ? 429 : 502;
-          throw err;
+          throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
         }
-        const doc = await res.json();
+        const doc = await readLimitedJson(res, IMAGE_JSON_LIMIT);
         const b64 = doc?.predictions?.[0]?.bytesBase64Encoded;
         return parseBase64Field(b64, { allowTinyTestStub });
       }
@@ -732,7 +758,7 @@ function createGeminiAdapter() {
           },
         });
       }
-      const res = await request(
+      const res = await sendRequest(request,
         `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`,
         {
           method: "POST",
@@ -749,11 +775,9 @@ function createGeminiAdapter() {
         },
       );
       if (!res.ok) {
-        const err = new Error(statusFailure(res.status));
-        err.status = res.status === 429 ? 429 : 502;
-        throw err;
+        throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
       }
-      const doc = await res.json();
+      const doc = await readLimitedJson(res, IMAGE_JSON_LIMIT);
       const outParts = doc?.candidates?.[0]?.content?.parts;
       const imgPart = Array.isArray(outParts)
         ? outParts.find((p) => p?.inlineData?.data)
@@ -764,7 +788,7 @@ function createGeminiAdapter() {
   };
 }
 
-function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
+function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls = 35 } = {}) {
   const apiBase = "https://dashscope.aliyuncs.com/api/v1";
   const compatBase = "https://dashscope.aliyuncs.com/compatible-mode/v1";
   const compatModelsUrl = `${compatBase}/models`;
@@ -828,17 +852,16 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
             mode: "async_poll",
           },
     async probe({ apiKey, request, signal }) {
-      const res = await request(compatModelsUrl, {
+      const res = await sendRequest(request, compatModelsUrl, {
         method: "GET",
         headers: { Authorization: "Bearer " + apiKey },
         redirect: "error",
         signal,
       });
       if (!res.ok) {
-        const err = new Error(statusFailure(res.status));
-        err.status = res.status === 429 ? 429 : 400;
-        throw err;
+        throw await upstreamFailure(res, { fallbackStatus: 400, apiKey });
       }
+      await readLimitedText(res, PROBE_LIMIT);
     },
     async analyze({ apiKey, model, prompt, image, request, signal }) {
       const dataUrl = `data:${image.mime};base64,${image.bytes.toString("base64")}`;
@@ -856,7 +879,7 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
       ];
       const useThinkingControl = /deepseek/i.test(String(model || ""));
       const send = ({ withJsonFormat, withThinking }) =>
-        request(`${compatBase}/chat/completions`, {
+        sendRequest(request, `${compatBase}/chat/completions`, {
           method: "POST",
           headers: {
             Authorization: "Bearer " + apiKey,
@@ -879,14 +902,14 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
         withJsonFormat: true,
         withThinking: useThinkingControl,
       });
-      if (res.status === 400)
+      if (res.status === 400) {
+        await res.body?.cancel();
         res = await send({ withJsonFormat: false, withThinking: false });
-      if (!res.ok) {
-        const err = new Error(statusFailure(res.status));
-        err.status = res.status === 429 ? 429 : 502;
-        throw err;
       }
-      const doc = await res.json();
+      if (!res.ok) {
+        throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
+      }
+      const doc = await readLimitedJson(res);
       const content = doc?.choices?.[0]?.message?.content;
       if (typeof content === "string" && content.trim()) return content;
       if (Array.isArray(content)) {
@@ -905,7 +928,7 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
       request,
       signal,
     }) {
-      const submitRes = await request(
+      const submitRes = await sendRequest(request,
         `${apiBase}/services/aigc/text2image/image-synthesis`,
         {
           method: "POST",
@@ -930,18 +953,16 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
         },
       );
       if (!submitRes.ok) {
-        const err = new Error(statusFailure(submitRes.status));
-        err.status = submitRes.status === 429 ? 429 : 502;
-        throw err;
+        throw await upstreamFailure(submitRes, { fallbackStatus: 502, apiKey });
       }
-      const submitDoc = await submitRes.json();
+      const submitDoc = await readLimitedJson(submitRes);
       const taskId = submitDoc?.output?.task_id;
       if (typeof taskId !== "string" || !/^[A-Za-z0-9_-]{4,128}$/.test(taskId))
         throw new Error("未收到有效的异步任务号");
       return taskId;
     },
     async pollTask({ apiKey, taskId, request, signal }) {
-      const pollRes = await request(
+      const pollRes = await sendRequest(request,
         `${apiBase}/tasks/${encodeURIComponent(taskId)}`,
         {
           method: "GET",
@@ -951,18 +972,16 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
         },
       );
       if (!pollRes.ok) {
-        const err = new Error(statusFailure(pollRes.status));
-        err.status = pollRes.status === 429 ? 429 : 502;
-        throw err;
+        throw await upstreamFailure(pollRes, { fallbackStatus: 502, apiKey });
       }
-      const doc = await pollRes.json();
+      const doc = await readLimitedJson(pollRes);
       const status = doc?.output?.task_status;
       if (status === "SUCCEEDED") {
         const url = doc?.output?.results?.[0]?.url;
         if (typeof url !== "string" || !url)
           throw new Error("未收到可用的图片地址");
         const bytes = await safeFetchImageBytes(url, {
-          request,
+          request: (url, init) => sendRequest(request, url, init),
           signal,
           allowedHostSuffixes: allowedImageHosts,
         });
@@ -1023,9 +1042,21 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
 export function createProviderRegistry({
   customBaseUrl = process.env.DOUGE_IMAGE_BASE,
   dashscopeOptions,
+  lookup,
+  transport,
+  proxyUrl,
+  noProxy,
+  connectTls,
 } = {}) {
+  const network = { lookup, transport, proxyUrl, noProxy, connectTls };
+  // Share the controlled transport across dev middleware and platform workers.
+  // Protocol tests can substitute fetch, except for operator-defined gateways.
+  const controlled = (url, init) => publicHttpsRequest(url, init, network);
+  const sendRequest = (request, url, init) =>
+    request && request !== fetch ? request(url, init) : controlled(url, init);
   const providers = [
     createOpenAICompatibleAdapter({
+      sendRequest,
       id: "OpenAI",
       label: "OpenAI",
       baseUrl: "https://api.openai.com/v1",
@@ -1053,8 +1084,9 @@ export function createProviderRegistry({
         },
       ],
     }),
-    createGeminiAdapter(),
+    createGeminiAdapter(sendRequest),
     createOpenAICompatibleAdapter({
+      sendRequest,
       id: "DeepSeek",
       label: "DeepSeek 官方（V4.1-Flash 视觉分析）",
       baseUrl: "https://api.deepseek.com/v1",
@@ -1079,6 +1111,7 @@ export function createProviderRegistry({
       models: [],
     }),
     createOpenAICompatibleAdapter({
+      sendRequest,
       id: "Volcengine",
       label: "火山方舟（豆包 Seedream / SeedEdit）",
       baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
@@ -1123,8 +1156,9 @@ export function createProviderRegistry({
         },
       ],
     }),
-    createDashScopeAdapter(dashscopeOptions),
+    createDashScopeAdapter(sendRequest, dashscopeOptions),
     createOpenAICompatibleAdapter({
+      sendRequest,
       id: "SiliconFlow",
       label: "SiliconFlow（Kolors / FLUX）",
       baseUrl: "https://api.siliconflow.cn/v1",
@@ -1167,6 +1201,7 @@ export function createProviderRegistry({
           createOpenAICompatibleAdapter({
             id: "本机指定服务",
             label: "本机指定服务",
+            sendRequest: (_request, url, init) => controlled(url, init),
             baseUrl: validCustom.href.replace(/\/$/, ""),
             defaultModel: "gpt-image-1",
             defaultVisionModel: "gpt-4o-mini",

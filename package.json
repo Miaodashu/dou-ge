@@ -4,7 +4,7 @@
   "main": "index.js",
   "scripts": {
     "test": "npm run build && node --test tests/engine.test.mjs tests/size-advice.test.mjs tests/structure.test.mjs tests/board-scan.test.mjs tests/board-scan-real.test.mjs tests/draft-repair.test.mjs tests/prompt-registry.test.mjs tests/craft-harness.test.mjs tests/wash.test.mjs tests/retouch.test.mjs tests/frame.test.mjs tests/quality.test.mjs tests/quality-ui.test.mjs tests/eval.test.mjs tests/boards.test.mjs tests/studio.test.mjs tests/ai-providers-security.test.mjs",
-    "dev": "vite",
+    "dev": "node scripts/dev.mjs",
     "build": "tsc --noEmit && vite build",
     "test:studio": "playwright test tests/studio.spec.js",
     "test:acceptance": "node scripts/acceptance.mjs",

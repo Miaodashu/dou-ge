@@ -82,6 +82,10 @@ export function createWork(
   grid: number[],
   origin: string,
 ): Work {
+  const min = origin === "实拍还原" ? 4 : 1;
+  if (!int(cfg.w, 128, min) || !int(cfg.h, 128, min) ||
+      !Array.isArray(grid) || grid.length !== cfg.w * cfg.h)
+    throw Error("作品尺寸必须是 " + min + " 到 128 的整数，格数须与尺寸一致");
   return {
     id: uid(),
     name,
@@ -150,6 +154,7 @@ export type Sample = {
 export type DB = {
   rev: number;
   works: Work[];
+  quarantined?: unknown[];
   stock: Record<string, number>;
   logs: Ledger[];
   limit: number;
@@ -250,7 +255,8 @@ export const fileOf = (p: Work) => ({
 });
 const int = (v: number, max = 128, min = 1) =>
   Number.isInteger(v) && v >= min && v <= max;
-export function readWork(o: ReturnType<typeof fileOf>) {
+function validateWork(o: ReturnType<typeof fileOf>) {
+  const min = o?.origin === "实拍还原" ? 4 : 1;
   const c = o?.cfg,
     valid = (g: number[]) =>
       Array.isArray(g) &&
@@ -259,8 +265,8 @@ export function readWork(o: ReturnType<typeof fileOf>) {
   if (
     o?.format !== WORK_FORMAT ||
     o.palette !== palette ||
-    !int(c?.w) ||
-    !int(c.h) ||
+    !int(c?.w, 128, min) ||
+    !int(c.h, 128, min) ||
     !int(c.max, 64, 2) ||
     !int(c.ink, 100, 0) ||
     !valid(o.grid) ||
@@ -287,6 +293,10 @@ export function readWork(o: ReturnType<typeof fileOf>) {
     f.zoom > 10
   )
     throw Error("取景参数无效");
+  return { c, f, valid };
+}
+export function readWork(o: ReturnType<typeof fileOf>) {
+  const { c, f, valid } = validateWork(o);
   const allowed =
     Array.isArray(c.allowed) &&
     c.allowed.length > 0 &&
@@ -419,7 +429,20 @@ function access(expected?: number, value?: DB) {
     };
   });
 }
-export const readDB = () => access();
+export async function readDB() {
+  const db = await access();
+  // Keep the original records (including local ids and batches) on disk.
+  db.works = db.works.filter((work) => {
+    try {
+      validateWork(fileOf(work));
+      return true;
+    } catch {
+      (db.quarantined ??= []).push(work);
+      return false;
+    }
+  });
+  return db;
+}
 export const commit = (rev: number, value: DB) => access(rev, value);
 export const imageFile = async (file: File) => {
   if (
@@ -489,14 +512,19 @@ export function parseStock(csv: string, spec: string) {
   return result;
 }
 
-// Parse the entire backup before Studio writes anything: one invalid item
-// rejects the document instead of partially importing it.
 export function readWorkDocument(value: unknown) {
   const doc = unpackWorkDocument(value);
   const read = (item: unknown) => readWork(item as ReturnType<typeof fileOf>);
-  return doc.kind === "library"
-    ? { kind: doc.kind, works: doc.items.map(read) }
-    : { kind: doc.kind, work: read(doc.item) };
+  if (doc.kind === "work") return { kind: "work" as const, work: read(doc.item) };
+  const works: Work[] = [];
+  for (const item of doc.items) {
+    try {
+      works.push(read(item));
+    } catch {
+      // Skip only this record. The confirmation reports the skipped count.
+    }
+  }
+  return { kind: "library" as const, works, skipped: doc.items.length - works.length };
 }
 
 export const workLibraryOf = (works: Work[]) =>

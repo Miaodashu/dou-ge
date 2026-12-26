@@ -1,3 +1,9 @@
+import { request as httpsRequest } from "node:https";
+import { request as httpRequest } from "node:http";
+import { connect as tlsConnect } from "node:tls";
+import { proxyForHttps } from "./proxy.mjs";
+import { Readable, pipeline } from "node:stream";
+import { createGunzip, createInflate, createBrotliDecompress } from "node:zlib";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { timingSafeEqual } from "node:crypto";
@@ -25,7 +31,7 @@ function ipv4Octets(ip) {
 // Alibaba Cloud 100.100.100.200 in 100.64.0.0/10), multicast, and IPv6 equivalents.
 export function isBlockedIp(rawIp) {
   if (typeof rawIp !== "string" || !rawIp) return true;
-  const ip = rawIp.trim().toLowerCase();
+  let ip = rawIp.trim().toLowerCase();
   const ver = isIP(ip);
   if (ver === 4) {
     const o = ipv4Octets(ip);
@@ -41,6 +47,9 @@ export function isBlockedIp(rawIp) {
     return false;
   }
   if (ver === 6) {
+    if (ip.includes("%")) return true;
+    // Canonicalise expanded IPv6 and IPv4-mapped forms before range checks.
+    ip = new URL("https://[" + ip + "]").hostname.slice(1, -1);
     if (
       ip === "::" ||
       ip === "::1" ||
@@ -77,7 +86,7 @@ export function assertSafeHttpsUrl(rawUrl, { allowedHostSuffixes } = {}) {
   }
   if (u.protocol !== "https:" || u.username || u.password || u.hash)
     throw new Error("上游地址必须为无凭据的 HTTPS 链接");
-  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const host = u.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (!host) throw new Error("上游主机名无效");
   if (
     BLOCKED_HOST_SUFFIXES.some((s) =>
@@ -103,7 +112,7 @@ export async function verifyHostPublicDns(hostname, resolveFn = lookup) {
   const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (isIP(clean) !== 0) {
     if (isBlockedIp(clean)) throw new Error("禁止访问私有或元数据 IP");
-    return;
+    return { address: clean, family: isIP(clean) };
   }
   const records = await resolveFn(clean, { all: true });
   if (!Array.isArray(records) || records.length === 0)
@@ -113,49 +122,180 @@ export async function verifyHostPublicDns(hostname, resolveFn = lookup) {
       throw new Error("检测到 DNS 解析指向内网或保留地址，已拦截");
     }
   }
+  return { address: records[0].address, family: isIP(records[0].address) };
 }
 
-export async function safeFetchImageBytes(
-  rawUrl,
-  {
-    request = fetch,
-    allowedHostSuffixes = [],
-    signal,
-    maxBytes = 16 * 1024 * 1024,
-    checkDns = request === fetch,
-    resolveFn = lookup,
-  } = {},
-) {
-  const u = assertSafeHttpsUrl(rawUrl, { allowedHostSuffixes });
-  if (checkDns) await verifyHostPublicDns(u.hostname, resolveFn);
-  const res = await request(u.href, {
-    method: "GET",
-    redirect: "error",
-    headers: { Accept: "image/png,image/jpeg,image/webp" },
-    signal,
-  });
-  if (!res.ok) throw new Error("拉取生成图片失败");
-  const lenHeader = Number(res.headers.get("content-length") || 0);
-  if (lenHeader > maxBytes) throw new Error("生成图片体积超出安全上限");
-  if (!res.body) {
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > maxBytes) throw new Error("生成图片体积超出安全上限");
-    return buf;
+// Only the proxy resolves the target in tunnel mode. Never send provider
+// credentials or the target path in the CONNECT request.
+function tunnelConnection(proxyUrl, url, signal, connectTls = tlsConnect) {
+  let proxy;
+  try {
+    proxy = new URL(proxyUrl);
+    if (!["http:", "https:"].includes(proxy.protocol)) throw Error();
+  } catch {
+    throw Error("代理地址无效，请检查 HTTP 代理配置");
   }
+  const authority = url.hostname + ":" + (url.port || "443");
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const headers = { Host: authority };
+  if (proxy.username || proxy.password) {
+    const auth = decodeURIComponent(proxy.username) + ":" + decodeURIComponent(proxy.password);
+    headers["Proxy-Authorization"] = "Basic " + Buffer.from(auth).toString("base64");
+  }
+  return (_options, done) => {
+    const send = proxy.protocol === "https:" ? httpsRequest : httpRequest;
+    const tunnel = send({
+      hostname: proxy.hostname.replace(/^\[|\]$/g, ""),
+      port: proxy.port || undefined,
+      method: "CONNECT", path: authority, headers, agent: false, signal,
+    });
+    tunnel.once("error", done);
+    tunnel.once("connect", (res, socket, head) => {
+      tunnel.removeListener("error", done);
+      if (res.statusCode !== 200 || signal?.aborted) {
+        socket.destroy();
+        return done(Error("无法建立 HTTPS 代理隧道"));
+      }
+      if (head?.length) socket.unshift(head);
+      try {
+        const secure = connectTls({
+          socket, host, servername: isIP(host) ? undefined : host,
+          rejectUnauthorized: true, signal,
+        });
+        done(null, secure);
+      } catch (err) {
+        socket.destroy();
+        done(err);
+      }
+    });
+    tunnel.end();
+  };
+}
+
+export async function publicHttpsRequest(rawUrl, init = {}, options = {}) {
+  const url = assertSafeHttpsUrl(rawUrl, options);
+  const { transport = httpsRequest } = options;
+  const proxy = proxyForHttps(url, options);
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  let connection;
+  if (proxy) {
+    // Omitting agent lets ClientRequest use this one-off socket factory.
+    connection = { createConnection: tunnelConnection(proxy, url, init.signal, options.connectTls) };
+  } else {
+    const pinned = await verifyHostPublicDns(url.hostname, options.lookup);
+    connection = {
+      agent: false,
+      lookup(_name, options, callback) {
+        if (options.all) callback(null, [pinned]);
+        else callback(null, pinned.address, pinned.family);
+      },
+    };
+  }
+  const request = new Request(url, init);
+  const body = request.body ? Buffer.from(await request.arrayBuffer()) : undefined;
+  const headers = Object.fromEntries(request.headers);
+  if (body) headers["content-length"] = String(body.length);
+  init.signal?.throwIfAborted();
+  return new Promise((resolveResponse, reject) => {
+    const req = transport(url, {
+      method: request.method,
+      headers,
+      signal: init.signal,
+      ...connection,
+      servername: isIP(host) ? undefined : host,
+    }, (res) => {
+      const status = res.statusCode;
+      if (status < 200 || (status >= 300 && status < 400) || status > 599 || status === 204 || status === 205) {
+        res.destroy();
+        if (status >= 300 && status < 400) return reject(Error("禁止上游重定向"));
+        if (status < 200 || status > 599) return reject(Error("上游状态异常"));
+        return resolveResponse(new Response(null, { status }));
+      }
+      const encoding = res.headers["content-encoding"]?.toLowerCase();
+      let stream = res;
+      if (encoding && encoding !== "identity") {
+        const decoder = encoding === "gzip" ? createGunzip()
+          : encoding === "deflate" ? createInflate()
+          : encoding === "br" ? createBrotliDecompress() : null;
+        if (!decoder) {
+          res.destroy();
+          return reject(Error("不支持的上游压缩格式"));
+        }
+        pipeline(res, decoder, () => {});
+        stream = decoder;
+      }
+      const responseHeaders = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) responseHeaders.append(k, item);
+        } else {
+          responseHeaders.set(k, String(v));
+        }
+      }
+      const body = Readable.toWeb(stream, { strategy: { highWaterMark: 1 } });
+      try {
+        resolveResponse(new Response(body, { status, headers: responseHeaders }));
+      } catch (err) {
+        stream.destroy();
+        reject(err);
+      }
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+async function readLimitedBytes(res, maxBytes, label) {
+  const error = () => Error(label + "体积超出安全上限");
+  if (!res.body) return Buffer.alloc(0);
   const reader = res.body.getReader();
   const chunks = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error("生成图片体积超出安全上限");
+  try {
+    if (Number(res.headers.get("content-length")) > maxBytes) throw error();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, total);
+      total += value.byteLength;
+      if (total > maxBytes) throw error();
+      chunks.push(Buffer.from(value));
     }
-    chunks.push(Buffer.from(value));
+  } catch (err) {
+    void reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
-  return Buffer.concat(chunks, total);
+}
+
+export async function readLimitedText(res, maxBytes = 1024 * 1024) {
+  return (await readLimitedBytes(res, maxBytes, "上游响应")).toString("utf8");
+}
+
+export async function readLimitedJson(res, maxBytes) {
+  return JSON.parse(await readLimitedText(res, maxBytes));
+}
+
+export async function safeFetchImageBytes(rawUrl, {
+  request = fetch, allowedHostSuffixes = [], signal,
+  maxBytes = 16 * 1024 * 1024, resolveFn,
+  lookup: resolve = resolveFn, transport, proxyUrl, noProxy, connectTls,
+} = {}) {
+  const u = assertSafeHttpsUrl(rawUrl, { allowedHostSuffixes });
+  const init = {
+    method: "GET", redirect: "error",
+    headers: { Accept: "image/png,image/jpeg,image/webp" }, signal,
+  };
+  // Injected fetch stubs are used only by offline protocol tests.
+  const res = request === fetch || transport || proxyUrl
+    ? await publicHttpsRequest(u, init, { lookup: resolve, transport, proxyUrl, noProxy, connectTls })
+    : await request(u.href, init);
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw Error("拉取生成图片失败");
+  }
+  return readLimitedBytes(res, maxBytes, "生成图片");
 }
 
 // Inspect PNG / JPEG / WebP binary headers without full pixel decompression.

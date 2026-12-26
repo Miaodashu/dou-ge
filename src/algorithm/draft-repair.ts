@@ -19,6 +19,8 @@ export type RepairOptions = {
   // colours; recovering 60 means the classifier split one physical plastic into
   // several neighbouring palette entries.
   maxColors?: number;
+  // Explicit UI limits also fold distinct accent colours beyond the budget.
+  strictMaxColors?: boolean;
   // Fill an empty cell when at least this many of its 8 neighbours are beads.
   // 5 means "mostly surrounded", which is the signature of a missed bead inside
   // the figure rather than a real gap at the silhouette.
@@ -144,7 +146,7 @@ export function repairScannedGrid(
           best = kid;
         }
       }
-      if (best >= 0 && bestD < mergeThreshold) {
+      if (best >= 0 && (options.strictMaxColors || bestD < mergeThreshold)) {
         remap.set(id, best);
         continue;
       }

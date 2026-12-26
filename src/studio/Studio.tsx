@@ -140,9 +140,6 @@ export function Studio() {
     [edit, E] = useState<Work>(),
     [deleted, X] = useState<Work>(),
     [output, O] = useState(false),
-    // The photo-recovery wizard. `old` is set when re-running the scan for an
-    // existing work (Canvas "重拍"), which keeps the work's id, history and
-    // progress instead of creating a duplicate.
     [scan, T] = useState<{ old?: Work } | null>(null);
   const [q, Q] = useState(""),
     [filter, H] = useState("全部"),
@@ -153,6 +150,8 @@ export function Studio() {
       .then((d) => {
         ref.current = d;
         D(d);
+        if (d.quarantined?.length)
+          notify("已隔离 " + d.quarantined.length + " 件损坏作品，原始数据仍保留在本机");
         S("已保存");
       })
       .catch(() => {
@@ -252,7 +251,9 @@ export function Studio() {
         const doc = readWorkDocument(JSON.parse(await f.text()));
         if (doc.kind === "library") {
           const incoming = doc.works;
-          if (confirm("另存 " + incoming.length + " 件作品到本机？"))
+          const warning = doc.skipped ? "已跳过 " + doc.skipped + " 件损坏作品。" : "";
+          if (!incoming.length) return notify(warning + "没有可导入的作品");
+          if (confirm(warning + "另存 " + incoming.length + " 件作品到本机？"))
             write({
               ...ref.current,
               works: [...incoming, ...ref.current.works],
@@ -264,6 +265,9 @@ export function Studio() {
     );
   }
   const missing = (v: Work) => materials(v, db).some((r) => !!r.missing);
+  const specLocked = !!scan?.old && db.logs.some(
+    (log) => log.batch === scan.old?.batch && !db.logs.some((a) => a.reversal === log.id),
+  );
   const home = page === "首页";
   const shortages = works.filter(missing),
     recent = home ? [...works].sort((a, b) => b.time - a.time) : [],
@@ -780,51 +784,17 @@ export function Studio() {
         <BoardScan
           close={() => T(null)}
           spec={scan.old?.spec}
+          initialSize={scan.old?.cfg}
+          specLocked={specLocked}
           stock={db.stock}
           create={(grid, w, h, warped, spec) => {
             const old = scan.old;
-            // Re-scanning an existing photo work keeps its identity: same id,
-            // same history, same done/ready progress. Creating a fresh work
-            // here would silently fork the user's board into two entries.
-            if (old) {
-              const sameSize = old.cfg.w === w && old.cfg.h === h;
-              const next = sameSize
-                ? revise(old, grid)
-                : {
-                    ...createWork(old.name, config(w, h), grid, "实拍还原"),
-                    id: old.id,
-                    star: old.star,
-                    tags: old.tags,
-                    keep: old.keep,
-                  };
-              create({
-                ...next,
-                cfg: config(w, h),
-                origin: "实拍还原",
-                ref: warped ?? old.ref,
-                layer: {
-                  ...layer(),
-                  alpha: 65,
-                  beads: 75,
-                  visible: true,
-                  locked: true,
-                },
-                spec,
-                bw: w,
-                bh: h,
-                board: 0,
-                stage: "创作",
-              });
-              T(null);
-              return;
-            }
-            const work = createWork(
-              "实拍还原 " + w + "×" + h,
-              config(w, h),
-              grid,
-              "实拍还原",
-            );
-            work.ref = warped;
+            const work = old && old.cfg.w === w && old.cfg.h === h &&
+              (!specLocked || old.spec === spec)
+              ? { ...revise(old, grid), cfg: config(w, h), stage: "创作" as const, board: 0 }
+              : createWork(old?.name ?? "实拍还原 " + w + "×" + h, config(w, h), grid, "实拍还原");
+            if (spec !== work.spec) work.ready = [];
+            work.ref = warped ?? work.ref;
             work.layer = {
               ...layer(),
               alpha: 65,

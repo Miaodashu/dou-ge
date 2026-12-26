@@ -1669,3 +1669,231 @@ test("AC-10: pure-vision config and board dialogs fit 390px with no persisted se
   ]);
   expect(dump).not.toMatch(/mock-secret|data:image\//);
 });
+
+const boardFile = { name: "board.png", mimeType: "image/png", buffer: photo() };
+
+for (const change of ["改尺寸", "扣库后改规格", "未扣库改规格"]) {
+  test("重扫继承尺寸并保护旧稿 · " + change, async ({ page: p }) => {
+    await p.goto("/");
+    const first = await scanBoard(p);
+    await btn(first, "进入像素编辑").click();
+    await saved(p);
+    await p.evaluate(async (spent) => {
+      const m = await import("/src/studio/model.ts");
+      const d = await m.readDB();
+      const w = d.works[0];
+      const i = w.grid.findIndex(v => v >= 0);
+      const id = w.grid[i];
+      w.done = [i];
+      w.ready = [id];
+      w.history = [{ time: 1, grid: Array(64).fill(-1) }];
+      if (spent) {
+        const key = m.stockKey(w.spec, id);
+        d.stock[key] = 2;
+        await m.commit(d.rev, { ...m.ledger(d, "扣库", { [key]: -1 }, w.batch), rev: d.rev + 1 });
+      } else await m.commit(d.rev, { ...d, rev: d.rev + 1 });
+    }, change !== "未扣库改规格");
+    await p.reload();
+    const before = await db(p);
+    const old = before.works[0];
+    await btn(p, "显示").click();
+    await btn(p, "重新框选实拍照片").click();
+    const dialog = p.getByRole("dialog", { name: "实拍还原" });
+    await expect(dialog.getByLabel("宽（格）")).toHaveValue("8");
+    await expect(dialog.getByLabel("高（格）")).toHaveValue("8");
+    await expect(btn(dialog, "2.6 mm")).toHaveAttribute("aria-pressed", "true");
+    if (change === "改尺寸") await dialog.getByLabel("宽（格）").fill("9");
+    else await btn(dialog, "5 mm").click();
+    await dialog.locator('input[type=file]').setInputFiles(boardFile);
+    await btn(dialog, "开始识别").click();
+    await btn(dialog, "进入像素编辑").click();
+    await saved(p);
+    await p.reload();
+    const after = await db(p);
+    expect(after.logs).toEqual(before.logs);
+    if (change === "未扣库改规格") {
+      expect(after.works).toHaveLength(1);
+      expect(after.works[0]).toMatchObject({ id: old.id, spec: "MARD · 5 mm", ready: [] });
+    } else {
+      expect(after.works).toHaveLength(2);
+      expect(after.works.find(w => w.id === old.id)).toEqual(old);
+      expect(after.works[0].batch).not.toBe(old.batch);
+      expect(after.works[0].id).not.toBe(old.id);
+      expect(after.works[0].cfg.w).toBe(change === "改尺寸" ? 9 : 8);
+      if (change !== "改尺寸") expect(after.works[0].spec).toBe("MARD · 5 mm");
+    }
+  });
+}
+
+test("对齐重绘、拒绝小数格数和退化四角", async ({ page: p }) => {
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+  const canvas = dialog.locator(".scan-photo");
+  const painted = () => canvas.evaluate(c => c.getContext("2d").getImageData(10, 10, 1, 1).data[3]);
+  await btn(dialog, "重放四角").click();
+  await expect.poll(painted).toBe(255);
+  await btn(dialog, "上一步").click();
+  await dialog.getByLabel("高（格）").fill("4.5");
+  await expect(dialog.getByRole("alert")).toContainText("整数");
+  await expect(btn(dialog, "继续对齐已上传照片")).toBeDisabled();
+  await dialog.getByLabel("高（格）").fill("8");
+  await btn(dialog, "继续对齐已上传照片").click();
+  await expect.poll(painted).toBe(255);
+  await canvas.scrollIntoViewIfNeeded();
+  const box = await canvas.boundingBox();
+  await p.mouse.move(box.x + box.width * .04, box.y + box.height * .04);
+  await p.mouse.down();
+  await p.mouse.move(box.x + box.width * .97, box.y + box.height * .05, { steps: 5 });
+  await p.mouse.up();
+  await expect(dialog.getByRole("alert")).toContainText("四角");
+  await expect(btn(dialog, "开始识别")).toBeDisabled();
+  await expect.poll(painted).toBe(255);
+});
+
+for (const [status, message] of [[0, "尚未连接"], [401, "重新连接"], [429, "限流"], [422, "模型拒绝"]]) {
+  test("对齐页就地显示 AI 错误 " + status, async ({ page: p }) => {
+    await mockAI(p, flatChart(REPAIR_CHART));
+    await p.goto("/");
+    if (status) await connectAI(p);
+    acceptDialogs(p);
+    await p.route("**/api/studio/analyze", r => r.fulfill({ status: status || 500, json: { error: message } }));
+    const dialog = await scanBoard(p);
+    await btn(dialog, "重放四角").click();
+    await btn(dialog, "AI 智能识别").click();
+    const warning = dialog.locator(".scan-step").getByRole("alert");
+    await expect(warning).toContainText(message);
+    await expect(warning).toHaveCSS("color", "rgb(138, 31, 31)");
+    await expect(warning).toHaveCSS("font-size", "13px");
+    await expect(warning).toHaveCSS("margin-top", "0px");
+    await expect(dialog.getByRole("status")).toContainText(status && status !== 401 ? "已连接" : "未连接");
+  });
+}
+
+test("迟到的 401 不能清除重连后的会话，即使模拟 token 相同", async ({ page: p }) => {
+  await mockAI(p, flatChart(REPAIR_CHART));
+  await p.goto("/");
+  await connectAI(p);
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  await p.route("**/api/studio/analyze", async r => {
+    await wait;
+    await r.fulfill({ status: 401, json: { error: "旧请求" } });
+  });
+  const sent = p.waitForRequest("**/api/studio/analyze");
+  const pending = p.evaluate(async () => {
+    const { callAI } = await import("/src/studio/AI.tsx");
+    return callAI("analyze", {}).then(() => false, () => true);
+  });
+  await sent;
+  await connectAI(p);
+  release();
+  expect(await pending).toBe(true);
+  await btn(p, "实拍还原").click();
+  await expect(p.locator(".scan-ai-bar")).toContainText("已连接");
+});
+
+test("纯文生图模型不能进行参考图改绘", async ({ page: p }) => {
+  await mockAI(p, flatChart(REPAIR_CHART), [], { caps: { imageGenerate: true, referenceImage: false } });
+  await p.goto("/");
+  await connectAI(p);
+  const dialog = await scanBoard(p);
+  await expect(btn(dialog, "AI 修图")).toBeDisabled();
+  await expect(btn(dialog, "AI 修图")).toHaveAttribute("title", /不支持参考图/);
+  await expect(dialog.getByText(/不支持参考图/)).toBeVisible();
+});
+
+for (const change of ["角点", "格数", "灵敏度", "限色", "本机修补"]) {
+  test("修改" + change + "后慢速 AI 响应不落地", async ({ page: p }) => {
+    await mockAI(p, flatChart(REPAIR_CHART));
+    await p.goto("/");
+    await connectAI(p);
+    acceptDialogs(p);
+    const dialog = await scanBoard(p);
+    const analyze = change === "角点" || change === "格数";
+    if (analyze) await btn(dialog, "重放四角").click();
+    await p.evaluate(({ action, image }) => {
+      const send = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (!String(url).endsWith("/" + action)) return send(url, opts);
+        window.signal = opts.signal;
+        await new Promise(resolve => { window.deliver = resolve; });
+        return Response.json({ analysis: { estimatedCols: 20, estimatedRows: 21 }, image });
+      };
+    }, { action: analyze ? "analyze" : "generate", image: "data:image/png;base64," + flatChart(REPAIR_CHART).toString("base64") });
+    await btn(dialog, analyze ? "AI 智能识别" : "AI 修图").click();
+    await p.waitForFunction(() => !!window.deliver);
+    if (change === "格数") await btn(dialog, "列 +1").click();
+    if (change === "角点") {
+      const canvas = dialog.locator(".scan-photo");
+      await canvas.scrollIntoViewIfNeeded();
+      const box = await canvas.boundingBox();
+      await p.mouse.move(box.x + .04 * box.width, box.y + .04 * box.height);
+      await p.mouse.down();
+      await p.mouse.move(box.x + .1 * box.width, box.y + .1 * box.height, { steps: 4 });
+      await p.mouse.up();
+    }
+    if (change === "灵敏度") await dialog.locator("#scan-sens").fill("78");
+    if (change === "限色") await dialog.getByLabel("限色归并到 12 色").check();
+    if (change === "本机修补") await btn(dialog, "本机结构修补").click();
+    expect(await p.evaluate(() => {
+      window.deliver();
+      return window.signal.aborted;
+    })).toBe(true);
+    if (analyze) await btn(dialog, "开始识别").click();
+    await expect(dialog.locator(".scan-stats")).toContainText(change === "格数" ? "9 × 8" : "8 × 8");
+    await expect(dialog.locator(".scan-stats")).not.toContainText("AI 修图后");
+    if (change === "本机修补") await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
+  });
+}
+
+test("选图乱序仅采用最后的图片并关闭两个位图", async ({ page: p }) => {
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await p.evaluate(() => {
+    window.closedImages = [];
+    window.decodes = {};
+    window.createImageBitmap = file => new Promise(resolve => {
+      window.decodes[file.name] = () => {
+        const image = document.createElement("canvas");
+        image.width = image.height = file.name === "old.png" ? 300 : 500;
+        image.close = () => window.closedImages.push(file.name);
+        resolve(image);
+      };
+    });
+  });
+  for (const name of ["old.png", "new.png"])
+    await dialog.locator("input[type=file]").setInputFiles({ ...boardFile, name });
+  await p.evaluate(() => window.decodes["new.png"]());
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  await p.evaluate(() => window.decodes["old.png"]());
+  await expect.poll(() => p.evaluate(() => window.closedImages)).toEqual(["new.png", "old.png"]);
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+});
+
+test("外部导图等待期间调参不会覆盖新的本机修补", async ({ page: p }) => {
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+  await dialog.locator(".scan-spell summary").click();
+  await p.evaluate(() => {
+    const read = FileReader.prototype.readAsDataURL;
+    FileReader.prototype.readAsDataURL = function (file) {
+      window.finishImport = () => new Promise(resolve => {
+        this.addEventListener("loadend", resolve, { once: true });
+        read.call(this, file);
+      });
+    };
+  });
+  await dialog.getByLabel("导入外部白底平涂图").setInputFiles({
+    ...boardFile, buffer: flatChart(REPAIR_CHART),
+  });
+  await expect(dialog.getByText("正在落格…")).toBeVisible();
+  await dialog.getByLabel("限色归并到 12 色").check();
+  await btn(dialog, "本机结构修补").click();
+  await p.evaluate(async () => {
+    await window.finishImport();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
+  await expect(dialog.getByText("正在落格…")).toHaveCount(0);
+});

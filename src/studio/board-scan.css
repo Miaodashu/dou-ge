@@ -34,7 +34,9 @@
   color: color-mix(in srgb, var(--ink) 68%, transparent);
 }
 
-.scan-error {
+.scan5 .scan-error,
+.studio5 .scan5 .scan-error,
+.studio5[data-palette="reference-neo"] .scan5 p.scan-error {
   margin: 0;
   padding: 8px 10px;
   border-radius: 8px;

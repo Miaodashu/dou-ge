@@ -216,6 +216,9 @@ export function warpBoardImage(
   H: HomographyMatrix,
   cellPx = DEFAULT_CELL_PX,
 ): WarpResult {
+  // A one-pixel warp also serves arbitrary-size image probes and reference crops.
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1)
+    throw Error("透视尺寸必须是正整数");
   const outW = w * cellPx,
     outH = h * cellPx;
   const out = new Uint8ClampedArray(outW * outH * 4);
@@ -890,6 +893,7 @@ export function alignLatticePhase(
   height: number,
   options: PhaseAlignmentOptions = {},
 ): AlignedLattice {
+  assertBoardSize(options.expectedCols ?? 4, options.expectedRows ?? 4);
   if (
     !Number.isInteger(width) ||
     !Number.isInteger(height) ||
@@ -1162,6 +1166,14 @@ export function alignLatticePhase(
   };
 }
 
+export function validBoardSize(cols: number, rows: number) {
+  return [cols, rows].every((n) => Number.isInteger(n) && n >= 4 && n <= 128);
+}
+
+export function assertBoardSize(cols: number, rows: number) {
+  if (!validBoardSize(cols, rows)) throw Error("宽高必须是 4 到 128 的整数");
+}
+
 export function extractBoardFeatures(
   warpedRgba: Uint8ClampedArray,
   w: number,
@@ -1171,6 +1183,7 @@ export function extractBoardFeatures(
   bufferWidth?: number,
   bufferHeight?: number,
 ): CellFeature[] {
+  assertBoardSize(w, h);
   const width = bufferWidth ?? w * cellPx,
     height = bufferHeight ?? h * cellPx;
   const features: CellFeature[] = new Array(w * h);
@@ -1558,7 +1571,9 @@ export function resolveBoardGrid(
   h: number,
   options: BoardScanOptions = {},
 ): BoardScanResult {
+  assertBoardSize(w, h);
   const n = w * h;
+  if (features.length !== n) throw Error("格子特征数量与宽高不一致");
   const sensitivity = Math.min(
     100,
     Math.max(0, options.emptySensitivity ?? 50),
@@ -2378,6 +2393,7 @@ export function detectBoardLattice(
   srcHeight: number,
   options: LatticeOptions = {},
 ): BoardLattice {
+  assertBoardSize(options.expectedCols ?? 4, options.expectedRows ?? 4);
   const empty: BoardLattice = {
     quad: null,
     pitchX: 0,

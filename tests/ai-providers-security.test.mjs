@@ -4,14 +4,20 @@ import { test } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
 import { buildSync } from "esbuild";
 import { aiService } from "../server/ai.mjs";
-import { sanitizeVisionAnalysis } from "../server/providers.mjs";
+import { deriveProxyEnv, matchesNoProxy } from "../server/proxy.mjs";
+import { gzipSync } from "node:zlib";
+import { Readable } from "node:stream";
+import { EventEmitter } from "node:events";
+import { createProviderRegistry, sanitizeVisionAnalysis } from "../server/providers.mjs";
 import {
   SlidingRateGuard,
   assertSafeHttpsUrl,
   inspectImageBytes,
   isBlockedIp,
+  publicHttpsRequest,
   redactSecrets,
   safeFetchImageBytes,
+  readLimitedJson,
   verifyHostPublicDns,
 } from "../server/security.mjs";
 
@@ -44,6 +50,7 @@ test("SSRF IP, hostname, DNS rebinding, and allowlist guards block internal targ
     "::1",
     "fe80::1",
     "fd00::1234",
+    "0:0:0:0:0:ffff:7f00:1",
     "::ffff:127.0.0.1",
     "::ffff:169.254.169.254",
   ]) {
@@ -1450,4 +1457,216 @@ test("invalid model IDs and unknown services are rejected and DeepSeek/Ark secre
     );
     assert.match(res.doc.error, /REDACTED/);
   }
+});
+
+test("macOS proxy discovery merges bypass rules and respects explicit environment settings", () => {
+  const mac = { platform: "darwin", execFileSync(cmd, args, opts) {
+    assert.equal(cmd, "scutil");
+    assert.deepEqual(args, ["--proxy"]);
+    assert.equal(opts.timeout, 1500);
+    return `<dictionary> {
+      HTTPEnable : 1
+      HTTPProxy : localhost
+      HTTPPort : 7890
+      HTTPSEnable : 1
+      HTTPSProxy : 127.0.0.1
+      HTTPSPort : 7897
+    }`;
+  } };
+  const env = deriveProxyEnv({ NO_PROXY: "localhost,.example.org", no_proxy: "EXAMPLE.net,localhost" }, mac);
+  assert.equal(env.NODE_USE_ENV_PROXY, "1");
+  assert.equal(env.HTTPS_PROXY, "http://127.0.0.1:7897");
+  assert.equal(env.HTTP_PROXY, "http://localhost:7890");
+  assert.equal(env.NO_PROXY, env.no_proxy);
+  assert.equal(env.NO_PROXY.split(",").filter(x => x === "localhost").length, 1);
+  for (const host of ["127.0.0.1", "localhost", "volces.com", "ark.cn-beijing.volces.com",
+    "api.deepseek.com", "dashscope.aliyuncs.com", "api.siliconflow.cn", "abc.example.org", "api.example.net"])
+    assert.equal(matchesNoProxy(host, env.NO_PROXY), true, host);
+  for (const host of ["generativelanguage.googleapis.com", "api.openai.com", "oaiusercontent.com", "notvolces.com"])
+    assert.equal(matchesNoProxy(host, env.NO_PROXY), false, host);
+  let calls = 0;
+  const disabled = { platform: "darwin", execFileSync() { calls++; throw Error("unavailable"); } };
+  const proxy = "http://localhost:8080";
+  assert.equal(deriveProxyEnv({ http_proxy: proxy }, disabled).HTTPS_PROXY, proxy);
+  assert.equal(deriveProxyEnv({ DOUGE_DISABLE_SYSTEM_PROXY: "1" }, disabled).HTTPS_PROXY, undefined);
+  assert.equal(deriveProxyEnv({}, { ...disabled, platform: "linux" }).HTTPS_PROXY, undefined);
+  assert.equal(calls, 0);
+  assert.equal(deriveProxyEnv({}, disabled).HTTPS_PROXY, undefined);
+  assert.equal(calls, 1);
+});
+
+test("image HTTPS uses a single verified DNS answer, original SNI and no redirects", async () => {
+  let calls = 0, status = 200;
+  const lookup = async () => [{ address: ++calls === 1 ? "8.8.8.8" : "10.0.0.1", family: 4 }];
+  const transport = (url, options, receive) => {
+    assert.equal(url.hostname, "cdn.example.com");
+    assert.equal(options.servername, "cdn.example.com");
+    assert.equal(options.agent, false);
+    options.lookup(url.hostname, {}, (err, address, family) => {
+      assert.ifError(err);
+      assert.equal(address, "8.8.8.8");
+      assert.equal(family, 4);
+    });
+    const req = new EventEmitter();
+    req.end = () => receive(Object.assign(Readable.from([Buffer.from("png")]), {
+      statusCode: status, headers: {},
+    }));
+    return req;
+  };
+  const download = () => safeFetchImageBytes("https://cdn.example.com/image", { lookup, transport });
+  assert.equal((await download()).toString(), "png");
+  assert.equal(calls, 1);
+  calls = 0;
+  status = 302;
+  await assert.rejects(download(), /重定向|拉取/);
+  assert.equal(calls, 1);
+});
+
+test("custom gateway blocks a private DNS answer before sending a probe", async () => {
+  const provider = createProviderRegistry({
+    customBaseUrl: "https://gateway.example.com/v1",
+    lookup: async () => [{ address: "192.168.1.5", family: 4 }],
+    transport: () => assert.fail("must not connect"),
+  }).get("本机指定服务");
+  await assert.rejects(provider.probe({ model: "demo", request: fetch }), /内网/);
+});
+
+test("CONNECT keeps the original target and TLS checks, skips Fake-IP DNS and enforces HTTPS guards", async (t) => {
+  const tunnels = [], tls = [];
+  let dns = 0;
+  const proxy = createServer();
+  proxy.on("connect", (req, socket) => {
+    tunnels.push([req.url, req.headers.host, req.headers.authorization]);
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    // The test TLS double leaves this loopback socket in plain text.
+    socket.once("data", data => {
+      const status = data.toString().includes("GET /redirect ") ? "302 Found" : "200 OK";
+      socket.end(`HTTP/1.1 ${status}\r\nContent-Length: 3\r\nConnection: close\r\n\r\npng`);
+    });
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => proxy.close());
+  const network = {
+    proxyUrl: `http://127.0.0.1:${proxy.address().port}`,
+    noProxy: "",
+    lookup: async () => { dns++; return [{ address: "198.18.0.2", family: 4 }]; },
+    connectTls({ socket, servername, rejectUnauthorized }) {
+      tls.push([servername, rejectUnauthorized]);
+      return socket;
+    },
+  };
+  const image = { ...network, allowedHostSuffixes: ["oaiusercontent.com"] };
+  for (const url of ["https://127.0.0.1/x", "https://localhost./x", "https://offlist.test/x",
+    "http://oaiusercontent.com/x", "https://user@oaiusercontent.com/x"])
+    await assert.rejects(safeFetchImageBytes(url, image), /禁止|白名单|HTTPS/);
+  assert.deepEqual(tunnels, []);
+  const url = "https://cdn.oaiusercontent.com/x";
+  assert.equal((await safeFetchImageBytes(url, image)).toString(), "png");
+  const gateway = createProviderRegistry({ ...network, customBaseUrl: "https://gateway.example.com:8443/v1" });
+  await gateway.get("本机指定服务").probe({ model: "demo", request: fetch, apiKey: "test-value" });
+  assert.deepEqual(tunnels, [
+    ["cdn.oaiusercontent.com:443", "cdn.oaiusercontent.com:443", undefined],
+    ["gateway.example.com:8443", "gateway.example.com:8443", undefined],
+  ]);
+  assert.deepEqual(tls, [["cdn.oaiusercontent.com", true], ["gateway.example.com", true]]);
+  for (const vendor of ["Gemini", "OpenAI"]) {
+    const provider = gateway.get(vendor);
+    await provider.probe({ model: provider.defaultModel, request: fetch, apiKey: "test-value" });
+  }
+  assert.deepEqual(tls.slice(2), [["generativelanguage.googleapis.com", true], ["api.openai.com", true]]);
+  await assert.rejects(publicHttpsRequest("https://api.openai.com/redirect", {}, network), /重定向/);
+  await assert.rejects(safeFetchImageBytes(url, { ...image, maxBytes: 2 }), /超出安全上限/);
+  assert.equal(dns, 0);
+  await assert.rejects(publicHttpsRequest("https://api.deepseek.com/x", {}, network), /内网或保留地址/);
+  assert.equal(dns, 1);
+  assert.equal(tunnels.length, 6);
+});
+
+test("provider errors distinguish empty quotas from rate limits without echoing upstream details", async () => {
+  const registry = createProviderRegistry({ customBaseUrl: "" });
+  const apiKey = "test-placeholder-credential";
+  const quota = /无可用额度.*配额为 0.*AI 视觉精校/;
+  const rate = /请求过于频繁.*限流/;
+  for (const [vendor, operation, status, detail, expected] of [
+    ["Gemini", "generate", 429, "RESOURCE_EXHAUSTED FreeTier requests per minute, limit: 0", quota],
+    ["OpenAI", "generate", 429, "insufficient_quota", quota],
+    ["DashScope", "submitTask", 402, "insufficient_balance", quota],
+    ["DashScope", "pollTask", 429, '{"quota_limit_value":"0"}', quota],
+    ["Gemini", "probe", 429, "RESOURCE_EXHAUSTED FreeTier quota", quota],
+    ["Gemini", "probe", 429, "RESOURCE_EXHAUSTED quota RequestsPerMinute limit: 10", rate],
+    ["OpenAI", "analyze", 429, "rate_limit_exceeded", rate],
+    ["DashScope", "probe", 429, "", rate],
+  ]) {
+    const provider = registry.get(vendor);
+    await assert.rejects(provider[operation]({
+      apiKey, model: provider.defaultModel, prompt: "demo", taskId: "demo",
+      image: { mime: "image/png", bytes: makeRealPng() },
+      request: async () => new Response(detail && `${detail} upstream-only ${apiKey}`, { status }),
+    }), err => {
+      assert.equal(err.status, status);
+      assert.match(err.message, expected);
+      assert.ok(!err.message.includes(apiKey) && !err.message.includes("upstream-only"));
+      return true;
+    });
+  }
+});
+
+test("gateway reads compressed quota errors and stops oversized error bodies at 64 KiB", async () => {
+  let reads = 0, cancelled = false;
+  const provider = createProviderRegistry({
+    customBaseUrl: "https://gateway.example.com/v1",
+    lookup: async () => [{ address: "8.8.8.8", family: 4 }],
+    transport(url, options, receive) {
+      const req = new EventEmitter();
+      req.end = () => receive(Object.assign(Readable.from([gzipSync('{"limit":0}')]), {
+        statusCode: 429, headers: { "content-encoding": "gzip" },
+      }));
+      return req;
+    },
+  }).get("本机指定服务");
+  await assert.rejects(provider.probe({ model: "demo", request: fetch }), /无可用额度/);
+  const body = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(32 * 1024));
+      if (++reads === 10) controller.close();
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  await assert.rejects(createProviderRegistry().get("Gemini").probe({
+    model: "demo", request: async () => new Response(body, { status: 429 }),
+  }), /请求过于频繁/);
+  assert.equal(reads, 3);
+  assert.equal(cancelled, true);
+});
+
+test("upstream JSON limit cancels the decoded stream at the first excess chunk", async () => {
+  let reads = 0, cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(32));
+      if (++reads === 100) controller.close();
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  await assert.rejects(readLimitedJson(new Response(body), 64), /超出安全上限/);
+  assert.equal(reads, 3);
+  assert.equal(cancelled, true);
+});
+
+test("gateway probe limits the expanded body even with a short compressed length", async () => {
+  const data = gzipSync(Buffer.alloc(4 * 1024 * 1024 + 1, 32));
+  const provider = createProviderRegistry({
+    customBaseUrl: "https://gateway.example.com/v1",
+    lookup: async () => [{ address: "8.8.8.8", family: 4 }],
+    transport(url, options, receive) {
+      assert.equal(options.servername, "gateway.example.com");
+      const req = new EventEmitter();
+      req.end = () => receive(Object.assign(Readable.from([data]), {
+        statusCode: 200,
+        headers: { "content-encoding": "gzip", "content-length": String(data.length) },
+      }));
+      return req;
+    },
+  }).get("本机指定服务");
+  await assert.rejects(provider.probe({ model: "demo", request: fetch }), /超出安全上限/);
 });

@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import {
   Runner,
   reference,
@@ -145,7 +145,7 @@ export function NewWork({
     convert = !blank && !trace;
   const [src, setSrc] = useState(draft.url || ""),
     [name, N] = useState(draft.name || kind),
-    [cfg, C] = useState<Config>(
+    [settings, C] = useState<Config>(
       old?.cfg ??
         (kind === "小挂件"
           ? { ...config(24), mini: true }
@@ -179,17 +179,30 @@ export function NewWork({
     hash: string;
     aspect: number;
   }>();
+  const spec = old?.spec ?? specs[0];
+  const stocked = useMemo(() => stockedPaletteIds(db?.stock ?? {}, spec), [db?.stock, spec]);
+  const [stockOnly, setStockOnly] = useState(false);
+  const snapshot = settings.allowed;
+  const enough = stocked.length >= 2;
+  const cfg = useMemo<Config>(() => ({
+    ...settings,
+    allowed: enough ? (stockOnly ? stocked : snapshot) : undefined,
+  }), [settings, enough, stockOnly, stocked, snapshot]);
   const { w, h, frame, mini } = cfg;
   const valid = !mini || (Math.min(w, h) >= 16 && Math.max(w, h) <= 36);
-  const pitchMm = (old?.spec ?? specs[0]) === specs[1] ? 5 : 2.6;
+  const pitchMm = spec === specs[1] ? 5 : 2.6;
   const current = src === result?.src ? result : undefined;
   const dirty = convert && !!current && !cfgEquals(current.cfg, cfg);
   const frameDirty =
     dirty && !!current && !frameEquals(current.cfg.frame, cfg.frame);
   const showLive =
     frameDirty && frameView === "live" && !!decoded;
+  const trimVersion = useRef(0);
+  const gridVersion = useRef(0);
   function set(change: Partial<Config>) {
-    C({ ...cfg, ...change });
+    if (change.frame) trimVersion.current++;
+    if ("w" in change || "h" in change) gridVersion.current++;
+    C((prev) => ({ ...prev, ...change }));
   }
   const request = useRef(0);
   const runnerRef = useRef<Runner | null>(null);
@@ -200,6 +213,7 @@ export function NewWork({
       if (id !== request.current) return;
       forgetRefWarp(warpKey.current);
       initialStartedSrc.current = "";
+      request.current++;
       setSrc(url);
       N(file.name.replace(/\.[^.]+$/, ""));
       E("");
@@ -211,6 +225,7 @@ export function NewWork({
   }
   useEffect(
     () => () => {
+      request.current++;
       runnerRef.current?.dispose();
       runnerRef.current = null;
       forgetRefWarp(warpKey.current);
@@ -305,8 +320,12 @@ export function NewWork({
     valid && (blank || !!current) && !!g && !busy && !dirty && !running;
   async function autoTrim() {
     if (!src || !valid) return;
+    const source = request.current;
+    const version = ++trimVersion.current;
+    const live = () => source === request.current && version === trimVersion.current;
     try {
       const img = await load(src);
+      if (!live()) return;
       const scale = Math.min(
         1,
         512 / Math.max(img.naturalWidth || 1, img.naturalHeight || 1),
@@ -322,9 +341,10 @@ export function NewWork({
       const rgba = ctx.getImageData(0, 0, pw, ph).data;
       const trim = autoTrimSubjectFrame(rgba, pw, ph, w, h);
       E("");
-      set({ frame: trim.frame });
+      C((prev) => live() && frameEquals(prev.frame, frame)
+        ? { ...prev, frame: trim.frame } : prev);
     } catch {
-      E("自动裁边失败，请手动调整取景");
+      if (live()) E("自动裁边失败，请手动调整取景");
     }
   }
   function apply(replace = false) {
@@ -333,6 +353,7 @@ export function NewWork({
     const useCfg = current?.cfg ?? cfg;
     const n = createWork(name.trim() || "未命名作品", useCfg, g, kind);
     Object.assign(n, {
+      spec,
       join,
       layer: { ...layer(), visible: trace },
       source: src || undefined,
@@ -579,23 +600,31 @@ export function NewWork({
               <small className="uxFieldHint5">
                 自动抠除外圈纯白或透明背景（空格不放豆），保留角色眼白与内部浅色区域。
               </small>
-              {(() => {
-                const stocked = db
-                  ? stockedPaletteIds(db.stock, old?.spec ?? specs[0])
-                  : [];
-                return stocked.length >= 2 ? (
+              {(enough || stockOnly || snapshot?.length) ? (
+                <>
                   <label>
                     <input
                       type="checkbox"
-                      checked={!!cfg.allowed?.length}
-                      onChange={(e) =>
-                        set({ allowed: e.target.checked ? stocked : undefined })
-                      }
+                      checked={stockOnly}
+                      disabled={!enough && !stockOnly}
+                      onChange={(e) => {
+                        setStockOnly(e.target.checked);
+                        set({ allowed: undefined });
+                      }}
                     />{" "}
                     仅用豆仓有货色号（已盘点 {stocked.length} 色）
                   </label>
-                ) : null;
-              })()}
+                  {!enough && <small role="status">当前规格有货不足 2 色，已暂停色表限制。</small>}
+                  {snapshot?.length ? (
+                    <div>
+                      {enough && <small>沿用旧稿的 {snapshot.length} 色快照</small>}
+                      <button type="button" onClick={() => set({ allowed: undefined })}>
+                        清除旧色表限制
+                      </button>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
               <details>
                 <summary>像素对齐与细节精控</summary>
                 <div className="stack5">
@@ -615,12 +644,16 @@ export function NewWork({
                       <button
                         type="button"
                         onClick={async () => {
+                          const source = request.current;
+                          const version = ++gridVersion.current;
+                          const live = () => source === request.current && version === gridVersion.current;
                           try {
                             const est = await inspectPixelGrid(
                               src,
                               frame,
                               current.aspect,
                             );
+                            if (!live()) return;
                             if (!est.detected) {
                               E("未识别到明显的规则像素网格，已保留当前格数");
                               return;
@@ -632,9 +665,10 @@ export function NewWork({
                               ? Math.max(16, Math.min(36, est.rows))
                               : Math.max(8, Math.min(128, est.rows));
                             E("");
-                            set({ w: nw, h: nh, snap: true });
+                            C((prev) => live() && prev.w === w && prev.h === h
+                              ? { ...prev, w: nw, h: nh, snap: true } : prev);
                           } catch {
-                            E("像素网格检测失败，请手动设置宽高");
+                            if (live()) E("像素网格检测失败，请手动设置宽高");
                           }
                         }}
                       >
@@ -812,6 +846,7 @@ export function NewWork({
           memoryKey={warpKey.current}
           close={() => setWarpOpen(false)}
           onApply={(url) => {
+            request.current++;
             setSrc(url);
             setWarpOpen(false);
           }}
