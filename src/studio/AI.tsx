@@ -96,9 +96,11 @@ function sessionChanged(expired = false) {
   for (const listener of sessionListeners) listener(expired);
 }
 
+// Production builds serve /api/studio through server/serve.mjs and enforce the
+// origin allowlist server-side, so the UI stays available on the public HTTPS
+// domain. Static-preview builds still hide the configuration entry.
 export const canConfigureAI =
-  import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1" &&
-  ["127.0.0.1", "localhost"].includes(window.location.hostname);
+  import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1";
 
 export async function callAI(
   action: string,

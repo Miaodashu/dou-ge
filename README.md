@@ -64,6 +64,15 @@ VITE_DOUGE_STATIC_PREVIEW=1 VITE_DOUGE_PLATFORM=0 npm run build
 
 只交付 `dist/`，不要上传服务端目录、数据库、原图或真实凭证。
 
+### 公网 HTTPS 部署（启用 AI 代理）
+
+面向 Aliyun ECS（Ubuntu 24.04）+ Nginx + systemd + certbot 的完整步骤见 [docs/deploy.md](docs/deploy.md)。要点：
+
+- 本地执行 `npm run build`（**不要**设置 `VITE_DOUGE_STATIC_PREVIEW=1`，否则会隐藏 AI 配置入口），2C/2G 服务器上不要跑构建；上传 `dist/`、`server/`、`src/assets/palette.json` 等运行时文件。
+- 生产入口 `npm start` → `node server/serve.mjs`：托管 `dist/`（SPA 回退 + 哈希资源长缓存）并挂载 `/api/studio/*`，仅监听 `127.0.0.1:${PORT}`（默认 `8788`）。
+- 设置 `DOUGE_PUBLIC_ORIGIN=https://douge.pengonline.com` 允许同域名 Nginx 反代后的同源调用；未设置时公网 HTTPS Origin 仍返回 403，本机回环开发行为不变。可选 `DOUGE_IMAGE_BASE` 指定受信任的厂商兼容 HTTPS 根地址。
+- 示例配置：`deploy/douge.service`、`deploy/nginx-douge.conf`。
+
 ---
 
 ## 数据实验室与离线评测
@@ -127,7 +136,8 @@ DOUGE_PLATFORM_DB_URL=postgres://localhost:5432/douge_dev npm run dev:platform
 - `src/render/`：色板映射、画布渲染与取景变换
 - `src/storage/`：分板与库存纯函数（`boards.ts`）、评测汇总（`eval.ts`）、画笔插值（`records.ts`）
 - `src/assets/`：MARD 221 色卡（`palette.json`）与内置示例素材
-- `server/`：本机多厂商生图代理（`ai.mjs`）、统一厂商适配器（`providers.mjs`）、安全守卫（`security.mjs`）与平台点数服务（`platform/`）
+- `server/`：本机/生产多厂商生图代理（`ai.mjs`）、生产静态与 API 入口（`serve.mjs`）、统一厂商适配器（`providers.mjs`）、安全守卫（`security.mjs`）与平台点数服务（`platform/`）
+- `deploy/`：公网 HTTPS 部署示例（`douge.service`、`nginx-douge.conf`）
 - `scripts/`：自动化验收启动器、合成样本生成与离线质量对比脚本
 - `tests/`：Node 单元测试与 Playwright 端到端测试套件
 - `docs/`：专项架构与质量文档
@@ -135,6 +145,7 @@ DOUGE_PLATFORM_DB_URL=postgres://localhost:5432/douge_dev npm run dev:platform
 ## 延伸阅读
 
 - [Agent 施工交接清单（原子化工作包与避坑红线）](docs/agent-handoff-checklist.md)
+- [公网 HTTPS 部署指南（ECS + systemd + Nginx + certbot）](docs/deploy.md)
 - [阶段总结、「AI 洗图与萌化台」转型方案与产品路线图](docs/ai-harness-and-roadmap.md)
 - [实拍拼豆板（半成品 / 成品）逆向还原图纸设计规范](docs/board-scan-spec.md)
 - [转图算法复核与演进记录](docs/algorithm-audit.md)
