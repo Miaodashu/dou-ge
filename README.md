@@ -48,10 +48,10 @@ Node 20.20 或更新版本（纯 Node.js + 浏览器本地架构，无 Python �
   - **Google Gemini**（`gemini-2.5-flash-image`、视觉 `gemini-2.5-flash`）
   - **DeepSeek 官方**（纯视觉 `deepseek-flash` / `deepseek-v4-flash`，不提供图像生成接口）
   - **火山方舟 · 豆包**（首推视觉 `deepseek-v4-1-flash-261214`，保留 `doubao-seed-1-6-vision-250815` / `doubao-1-5-vision-pro-32k-250115` 与 `ep-...` 接入点；重绘默认 `doubao-seededit-3-0-i2i-250628`，也可选择仅视觉分析）
-  - **阿里百炼 · 通义**（图像重构与 `qwen-vl-max` / `qwen-vl-plus` / `deepseek-v4.1-flash` / `deepseek-v4.1-flash-1214` 视觉分析，支持仅视觉分析模式）
+  - **阿里百炼 · 千问图像 / 万相 / Qwen**（重绘默认 `qwen-image-3.0`，含 `qwen-image-3.0-pro` / `qwen-image-2.1-turbo` / `wan2.7-image` / `wan2.7-image-pro` 参考图改绘与 `z-image-turbo` 文生图；视觉默认 `qwen3.7-plus`，含 `qwen4-max` / `qwen3.8-flash` / `qwen3-vl-plus`，支持仅视觉分析模式）
   - **SiliconFlow · 硅基流动**（`Kwai-Kolors/Kolors`、视觉 `Qwen/Qwen2.5-VL-72B-Instruct`）
   - 也可在启动前通过环境变量 `DOUGE_IMAGE_BASE` 注入受信任的 HTTPS 兼容接口根地址。
-  - 纯视觉会话下 Stage A「AI 智能识别 / 视觉精校」与本机结构修补、外部白底图导入照常可用，Stage B「AI 修图」按钮自动禁用并提示切换支持重绘的模型；模型名含 `deepseek` 的视觉调用默认关闭深度思考（`thinking: { type: "disabled" }`）并在上游 400 时自动降级重试。
+  - 纯视觉会话下 Stage A「AI 智能识别 / 视觉精校」与本机结构修补、外部白底图导入照常可用，Stage B「AI 修图」按钮自动禁用并提示切换支持重绘的模型；模型名含 `deepseek` 的视觉调用默认关闭深度思考（`thinking: { type: "disabled" }`），百炼 `qwen` 视觉模型默认附加 `enable_thinking: false`，并在上游 400 时自动降级重试。
 - **密钥与安全边界**：
   - API Key **零落盘**：提交测试连接后输入框立即清空，密钥仅存于本机 Node 进程内存中（有效期 30 分钟，重启服务或点「清除配置」立即销毁，绝不写入浏览器存储、数据库或日志）；
   - 服务端内置 `server/security.mjs`：拦截私网/云元数据 IP 与 DNS 重绑定（防 SSRF）、强制厂商图片下载域名白名单、校验 PNG/JPEG/WebP 二进制帧头并拦截 `> 4096×4096` 像素解压炸弹与 SVG 脚本注入、全量报错密钥脱敏及单会话并发限流；`/api/studio/analyze` 返回的模型 JSON 经 `sanitizeVisionAnalysis` 逐字段白名单清洗与范围夹紧。

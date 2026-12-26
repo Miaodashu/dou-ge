@@ -7,7 +7,7 @@ import { aiService, buildVisionPrompt } from "../server/ai.mjs";
 import { deriveProxyEnv, matchesNoProxy } from "../server/proxy.mjs";
 import { gzipSync } from "node:zlib";
 import { Readable } from "node:stream";
-import { EventEmitter } from "node:events";
+import { EventEmitter, getEventListeners } from "node:events";
 import { createProviderRegistry, sanitizeVisionAnalysis } from "../server/providers.mjs";
 import {
   SlidingRateGuard,
@@ -216,6 +216,7 @@ test("Multi-vendor ImageProviderAdapter routes OpenAI, Gemini, DashScope async, 
       }
       if (url.endsWith("/services/aigc/text2image/image-synthesis")) {
         assert.equal(init.headers["X-DashScope-Async"], "enable");
+        assert.equal(JSON.parse(init.body).model, "wan2.1-t2i-turbo");
         dashPolls = 0;
         return Response.json({ output: { task_id: "task_abc_123" } });
       }
@@ -367,10 +368,12 @@ test("Multi-vendor ImageProviderAdapter routes OpenAI, Gemini, DashScope async, 
   const ds = (
     await call("test", {
       service: "DashScope",
-      model: "wanx2.1-t2i-turbo",
+      model: "wan2.1-t2i-turbo",
       key: "sk-dashsecret777",
     })
   ).doc;
+  assert.equal(ds.capabilities.mode, "async_poll");
+  assert.equal(ds.capabilities.referenceImage, false);
   const dsOk = await call(
     "generate",
     { prompt: "小狗", confirm: true },
@@ -638,11 +641,11 @@ test("POST /api/studio/analyze routes five vendors' vision models and sanitizes 
     },
     {
       service: "DashScope",
-      model: "wanx2.1-t2i-turbo",
+      model: "qwen-image-3.0",
       key: "sk-dash-vision-secret",
       expectUrl:
         "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-      expectModel: "qwen-vl-max",
+      expectModel: "qwen3.7-plus",
     },
     {
       service: "SiliconFlow",
@@ -1036,14 +1039,27 @@ test("options exposes DeepSeek vision-only provider and updated Volcengine/DashS
     "doubao-seededit-3-0-i2i-250628",
   );
 
-  assert.ok(
-    byId.DashScope.visionModels.some((m) => m.id === "deepseek-v4.1-flash"),
+  const dash = byId.DashScope;
+  assert.equal(dash.label, "阿里百炼（千问图像 / 万相 / Qwen）");
+  assert.equal(dash.defaultModel, "qwen-image-3.0");
+  assert.equal(dash.defaultVisionModel, "qwen3.7-plus");
+  assert.deepEqual(
+    dash.visionModels.map((m) => m.id),
+    ["qwen3.7-plus", "qwen4-max", "qwen3.8-flash", "qwen3-vl-plus"],
   );
-  assert.ok(
-    byId.DashScope.visionModels.some(
-      (m) => m.id === "deepseek-v4.1-flash-1214",
-    ),
+  assert.ok(!dash.visionModels.some((m) => m.id === "deepseek-v4.1-flash"));
+  assert.deepEqual(
+    dash.models.map((m) => [m.id, m.referenceImage, m.transparentBg]),
+    [
+      ["qwen-image-3.0", true, false],
+      ["qwen-image-3.0-pro", true, false],
+      ["qwen-image-2.1-turbo", true, false],
+      ["wan2.7-image", true, false],
+      ["wan2.7-image-pro", true, false],
+      ["z-image-turbo", false, false],
+    ],
   );
+  assert.ok(!dash.models.some((m) => m.id.startsWith("wanx2.1-t2i")));
 });
 
 test("DeepSeek official pure-vision connect/analyze disables thinking and blocks generate with zero upstream image calls", async (t) => {
@@ -1302,7 +1318,187 @@ test("Volcengine supports pure-vision deepseek preset, dual endpoints, and model
   assert.equal(gmEmpty.doc.capabilities.imageGenerate, false);
 });
 
-test("DashScope supports deepseek vision presets with pure-vision guard", async (t) => {
+test("DashScope selects image capabilities by model, including custom IDs", () => {
+  const dash = createProviderRegistry().get("DashScope");
+  assert.deepEqual(dash.capabilities("  "), VISION_ONLY_CAPS);
+  for (const [model, referenceImage, negativePrompt, mode = "sync"] of [
+    ["qwen-image-3.0", true, true],
+    ["QWEN-IMAGE-3.0-PRO", true, true],
+    ["qwen-image-2.1-turbo", true, false],
+    ["wan2.7-image", true, false],
+    ["wan2.6-image", true, false],
+    ["wanx2.1-imageedit", true, true],
+    ["custom-i2i", true, false],
+    ["custom-model", true, false],
+    ["z-image-turbo", false, false],
+    ["wan2.0-t2i", false, false, "async_poll"],
+    ["wan2.1-t2i-turbo", false, true, "async_poll"],
+    ["wan2.2-t2i-plus", false, true, "async_poll"],
+    ["wanx2.1-t2i-plus", false, true, "async_poll"],
+  ]) {
+    assert.deepEqual(dash.capabilities(model), {
+      visionAnalyze: true, imageGenerate: true, transparentBg: false,
+      referenceImage, negativePrompt, mode,
+    }, model);
+  }
+});
+
+test("DashScope connects with reference support and sends a synchronous Qwen edit", async (t) => {
+  const image = "data:image/png;base64," + makeRealPng().toString("base64");
+  const output = makeRealJpeg();
+  const key = "sk-dash-edit-123456";
+  const url = "https://img.alicdn.com/generated.jpg?signature=example";
+  const prompt = "保留轮廓";
+  const negativePrompt = "水印";
+  const seen = [];
+  const args = await startStudio(async (target, init) => {
+    if (target.endsWith("/compatible-mode/v1/models")) return Response.json({});
+    seen.push({ target, init });
+    if (target === url) return new Response(output);
+    const content = [{ text: "done" }, { image: "" }, { image: url }];
+    return Response.json({ output: { choices: [{ message: { content } }] } });
+  });
+  t.after(() => args.server.close());
+  const tested = await args.call("test", {
+    service: "DashScope", model: "qwen-image-3.0", key,
+  });
+  assert.equal(tested.status, 200, tested.doc.error);
+  assert.equal(tested.doc.capabilities.referenceImage, true);
+  const generated = await args.call(
+    "generate", { image, prompt, negativePrompt, confirm: true }, tested.doc.token,
+  );
+  assert.equal(generated.status, 200, generated.doc.error);
+  assert.equal(generated.doc.image, "data:image/jpeg;base64," + output.toString("base64"));
+  assert.equal(seen.length, 2);
+  const [post, download] = seen;
+  assert.equal(post.target, "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation");
+  assert.equal(post.init.method, "POST");
+  assert.deepEqual(post.init.headers, {
+    Authorization: "Bearer " + key, "Content-Type": "application/json",
+  });
+  assert.deepEqual(JSON.parse(post.init.body), {
+    model: "qwen-image-3.0",
+    input: { messages: [{ role: "user", content: [{ image }, { text: prompt }] }] },
+    parameters: { n: 1, watermark: false, prompt_extend: false, negative_prompt: negativePrompt },
+  });
+  assert.equal(download.target, url);
+  assert.equal(download.init.method, "GET");
+  assert.equal(download.init.headers.Authorization, undefined);
+});
+
+test("DashScope sends model-specific sync parameters and validates fallback image URLs", async () => {
+  const dash = createProviderRegistry().get("DashScope");
+  const png = makeRealPng();
+  const url = "https://result.oss-cn-beijing.aliyuncs.com/out.png";
+  const prompt = "拼豆";
+  for (const [model, parameters] of [
+    ["qwen-image-2.1-turbo", { n: 1, watermark: false, prompt_extend: false }],
+    ["wan2.7-image-pro", { n: 1, watermark: false, size: "2K" }],
+    ["z-image-turbo", { prompt_extend: false, size: "1024*1024" }],
+    ["custom-model", { n: 1, watermark: false }],
+  ]) {
+    const out = await dash.generate({
+      apiKey: "test", model, prompt, negativePrompt: "水印",
+      request: async (target, init) => {
+        if (target === url) return new Response(png);
+        assert.ok(target.endsWith("/services/aigc/multimodal-generation/generation"));
+        assert.equal(init.headers["X-DashScope-Async"], undefined);
+        assert.deepEqual(JSON.parse(init.body), {
+          model, input: { messages: [{ role: "user", content: [{ text: prompt }] }] },
+          parameters,
+        });
+        return Response.json({ output: { results: [{ url }] } });
+      },
+    });
+    assert.equal(out.base64, png.toString("base64"));
+  }
+  await assert.rejects(dash.generate({
+    model: dash.defaultModel, prompt,
+    request: async () => Response.json({
+      output: { results: [{ url: "https://alicdn.com.example.org/out.png" }] },
+    }),
+  }), /白名单/);
+  for (const model of ["z-image-turbo", "wan2.1-t2i-turbo"]) {
+    await assert.rejects(dash.generate({
+      model, prompt, reference: { mime: "image/png", bytes: png },
+      request: () => assert.fail("must reject the reference before sending"),
+    }), { status: 400, message: /仅支持文字生图/ });
+  }
+});
+
+test("DashScope legacy polling removes abort listeners after waits and cancellation", async () => {
+  const dash = createProviderRegistry({
+    dashscopeOptions: { pollIntervalMs: 1, maxPolls: 3 },
+  }).get("DashScope");
+  const options = { apiKey: "test", model: "wan2.1-t2i-turbo", prompt: "拼豆", negativePrompt: "水印" };
+  const submitted = () => Response.json({ output: { task_id: "task_demo" } });
+  const { signal } = new AbortController();
+  let polls = 0;
+  await assert.rejects(dash.generate({
+    ...options, signal,
+    request: async (url, init) => {
+      if (init.method === "POST") {
+        assert.equal(JSON.parse(init.body).parameters.negative_prompt, "水印");
+        return submitted();
+      }
+      assert.ok(url.endsWith("/tasks/task_demo"));
+      assert.equal(getEventListeners(signal, "abort").length, 0);
+      polls++;
+      return Response.json({ output: { task_status: "RUNNING" } });
+    },
+  }), { status: 504 });
+  assert.equal(polls, 3);
+
+  for (const beforeSleep of [true, false]) {
+    const ctrl = new AbortController();
+    const pending = createProviderRegistry({
+      dashscopeOptions: { pollIntervalMs: 1000, maxPolls: 1 },
+    }).get("DashScope").generate({
+      ...options, signal: ctrl.signal,
+      request: async (_url, init) => {
+        assert.equal(init.method, "POST", "no poll after cancellation");
+        if (beforeSleep) ctrl.abort();
+        return submitted();
+      },
+    });
+    if (!beforeSleep) {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(getEventListeners(ctrl.signal, "abort").length, 1);
+      ctrl.abort();
+    }
+    await assert.rejects(pending, /aborted/);
+    assert.equal(getEventListeners(ctrl.signal, "abort").length, 0);
+  }
+});
+
+test("DashScope retries a 400 once without JSON or thinking options", async () => {
+  const dash = createProviderRegistry().get("DashScope");
+  for (const model of ["qwen4-max", "deepseek-custom"]) {
+    const bodies = [];
+    const result = await dash.analyze({
+      apiKey: "test", model, prompt: "分析", image: { mime: "image/png", bytes: makeRealPng() },
+      request: async (_url, init) => {
+        bodies.push(JSON.parse(init.body));
+        if (bodies.length === 1) return new Response("unsupported", { status: 400 });
+        return Response.json({ choices: [{ message: { content: "{}" } }] });
+      },
+    });
+    assert.equal(result, "{}");
+    assert.equal(bodies.length, 2);
+    const { response_format, enable_thinking, thinking, ...plain } = bodies[0];
+    assert.deepEqual(response_format, { type: "json_object" });
+    if (model.startsWith("qwen")) {
+      assert.equal(enable_thinking, false);
+      assert.equal(thinking, undefined);
+    } else {
+      assert.deepEqual(thinking, { type: "disabled" });
+      assert.equal(enable_thinking, undefined);
+    }
+    assert.deepEqual(bodies[1], plain);
+  }
+});
+
+test("DashScope disables thinking for Qwen and custom DeepSeek in vision-only mode", async (t) => {
   const pngBytes = makeRealPng(16, 16);
   const dataUrl = "data:image/png;base64," + pngBytes.toString("base64");
   const analysisJson = JSON.stringify({
@@ -1330,15 +1526,15 @@ test("DashScope supports deepseek vision presets with pure-vision guard", async 
   t.after(() => args.server.close());
 
   for (const visionModel of [
-    "deepseek-v4.1-flash",
-    "deepseek-v4.1-flash-1214",
+    "qwen3.7-plus",
+    "deepseek-custom",
   ]) {
     seen.length = 0;
     const tested = await args.call("test", {
       service: "DashScope",
       model: "",
       visionModel,
-      key: "sk-dash-deepseek-123456",
+      key: "sk-dash-vision-123456",
     });
     assert.equal(tested.status, 200, tested.doc.error);
     assert.equal(tested.doc.visionModel, visionModel);
@@ -1355,7 +1551,14 @@ test("DashScope supports deepseek vision presets with pure-vision guard", async 
     assert.ok(chatReq);
     const chatBody = JSON.parse(chatReq.init.body);
     assert.equal(chatBody.model, visionModel);
-    assert.deepEqual(chatBody.thinking, { type: "disabled" });
+    assert.deepEqual(chatBody.response_format, { type: "json_object" });
+    if (visionModel.startsWith("qwen")) {
+      assert.equal(chatBody.enable_thinking, false);
+      assert.equal(chatBody.thinking, undefined);
+    } else {
+      assert.deepEqual(chatBody.thinking, { type: "disabled" });
+      assert.equal(chatBody.enable_thinking, undefined);
+    }
     assert.equal(chatBody.max_tokens, 4096);
     assert.equal(chatBody.messages[0].content[1].image_url.detail, "high");
 
@@ -1591,6 +1794,7 @@ test("provider errors distinguish empty quotas from rate limits without echoing 
   for (const [vendor, operation, status, detail, expected] of [
     ["Gemini", "generate", 429, "RESOURCE_EXHAUSTED FreeTier requests per minute, limit: 0", quota],
     ["OpenAI", "generate", 429, "insufficient_quota", quota],
+    ["DashScope", "generate", 429, "Arrearage", quota],
     ["DashScope", "submitTask", 402, "insufficient_balance", quota],
     ["DashScope", "pollTask", 429, '{"quota_limit_value":"0"}', quota],
     ["Gemini", "probe", 429, "RESOURCE_EXHAUSTED FreeTier quota", quota],

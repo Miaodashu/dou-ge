@@ -44,16 +44,27 @@ const visionOnlyCapabilities = (): AICapabilities => ({
   mode: "vision_only",
 });
 
-const defaultCapabilities = (model: string): AICapabilities => {
+const defaultCapabilities = (model: string, service?: string): AICapabilities => {
   if (!model || !model.trim()) return visionOnlyCapabilities();
-  const lower = model.toLowerCase();
+  const lower = model.trim().toLowerCase();
+  // Keep custom IDs in sync with createDashScopeAdapter until the probe returns.
+  if (service === "DashScope") {
+    return {
+      visionAnalyze: true,
+      imageGenerate: true,
+      referenceImage: !/^(?:z-image|wanx?\d*(?:\.\d+)?-t2i)/.test(lower),
+      transparentBg: false,
+      negativePrompt: /^(?:qwen-image-3\.|wan2\.[12]-t2i|wanx)/.test(lower),
+      mode: /^wanx?2\.[012]-t2i/.test(lower) ? "async_poll" : "sync",
+    };
+  }
   return {
     visionAnalyze: true,
     imageGenerate: true,
     referenceImage:
       !lower.startsWith("dall-e-3") &&
       !lower.startsWith("imagen-") &&
-      !lower.startsWith("wanx") &&
+      !lower.startsWith("z-image") &&
       !lower.includes("t2i") &&
       !lower.includes("schnell"),
     transparentBg: lower.startsWith("gpt-image-"),
@@ -190,18 +201,18 @@ export function AI({ close }: { close: () => void }) {
 
   const activeProvider =
     providers.find((p) => p.id === service) ?? providers[0];
+  const providerId = activeProvider?.id ?? service;
   const selectedPreset = activeProvider?.models.find((m) => m.id === model);
   const currentCaps: AICapabilities =
     activeProvider?.visionOnly || !model.trim()
       ? visionOnlyCapabilities()
       : selectedPreset
         ? {
-            visionAnalyze: true,
-            imageGenerate: true,
+            ...defaultCapabilities(model, providerId),
             referenceImage: selectedPreset.referenceImage,
             transparentBg: selectedPreset.transparentBg,
           }
-        : defaultCapabilities(model);
+        : defaultCapabilities(model, providerId);
 
   function stop() {
     task.current?.abort();

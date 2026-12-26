@@ -800,65 +800,119 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
   const apiBase = "https://dashscope.aliyuncs.com/api/v1";
   const compatBase = "https://dashscope.aliyuncs.com/compatible-mode/v1";
   const compatModelsUrl = `${compatBase}/models`;
-  const allowedImageHosts = ["aliyuncs.com"];
+  const allowedImageHosts = ["aliyuncs.com", "alicdn.com"];
   const visionModels = [
-    { id: "qwen-vl-max", label: "Qwen-VL Max（视觉分析）" },
-    { id: "qwen-vl-plus", label: "Qwen-VL Plus（视觉分析）" },
-    { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash（视觉分析）" },
-    {
-      id: "deepseek-v4.1-flash-1214",
-      label: "DeepSeek V4.1 Flash 1214（视觉分析）",
-    },
+    { id: "qwen3.7-plus", label: "Qwen3.7 Plus（均衡推荐 · 视觉分析）" },
+    { id: "qwen4-max", label: "Qwen4 Max（旗舰高清 · 视觉分析）" },
+    { id: "qwen3.8-flash", label: "Qwen3.8 Flash（极速低成本 · 视觉分析）" },
+    { id: "qwen3-vl-plus", label: "Qwen3-VL Plus（视觉专精）" },
   ];
   const models = [
     {
-      id: "wanx2.1-t2i-turbo",
-      label: "通义万相 2.1 Turbo（快速草稿）",
-      referenceImage: false,
+      id: "qwen-image-3.0",
+      label: "千问图像 3.0（支持参考图精修）",
+      referenceImage: true,
       transparentBg: false,
     },
     {
-      id: "wanx2.1-t2i-plus",
-      label: "通义万相 2.1 Plus（精细色块）",
+      id: "qwen-image-3.0-pro",
+      label: "千问图像 3.0 Pro（旗舰高保真改绘）",
+      referenceImage: true,
+      transparentBg: false,
+    },
+    {
+      id: "qwen-image-2.1-turbo",
+      label: "千问图像 2.1 Turbo（高性价比改绘）",
+      referenceImage: true,
+      transparentBg: false,
+    },
+    {
+      id: "wan2.7-image",
+      label: "万相 2.7（支持参考图改绘）",
+      referenceImage: true,
+      transparentBg: false,
+    },
+    {
+      id: "wan2.7-image-pro",
+      label: "万相 2.7 Pro（专业版改绘）",
+      referenceImage: true,
+      transparentBg: false,
+    },
+    {
+      id: "z-image-turbo",
+      label: "Z-Image Turbo（极速纯文生图）",
       referenceImage: false,
       transparentBg: false,
     },
   ];
 
+  function resolveCapabilities(model) {
+    const m = String(model || "").trim();
+    if (!m) return visionOnlyCapabilities();
+    const lower = m.toLowerCase();
+    const preset = models.find((item) => item.id.toLowerCase() === lower);
+    return {
+      visionAnalyze: true,
+      imageGenerate: true,
+      referenceImage:
+        preset?.referenceImage !== false &&
+        !/^(?:z-image|(?:wanx?|wan)\d*(?:\.\d+)?-t2i)/i.test(m),
+      transparentBg: false,
+      negativePrompt: /^(?:qwen-image-3\.|wan2\.[12]-t2i|wanx)/i.test(m),
+      mode: /^(?:wanx?|wan)2\.[012]-t2i/i.test(m) ? "async_poll" : "sync",
+    };
+  }
+
+  function syncParameters(model, negativePrompt) {
+    if (/^z-image/i.test(model)) {
+      return { prompt_extend: false, size: "1024*1024" };
+    }
+    const parameters = { n: 1, watermark: false };
+    if (/^qwen-image-/i.test(model)) {
+      parameters.prompt_extend = false;
+      if (/^qwen-image-3\./i.test(model) && negativePrompt) {
+        parameters.negative_prompt = negativePrompt;
+      }
+    } else if (/^wan2\.7-image/i.test(model)) {
+      parameters.size = "2K";
+    }
+    return parameters;
+  }
+
+  async function downloadImage(url, { request, signal, allowTinyTestStub }) {
+    if (typeof url !== "string" || !url)
+      throw new Error("未收到可用的图片地址");
+    const bytes = await safeFetchImageBytes(url, {
+      request: (u, init) => sendRequest(request, u, init),
+      signal,
+      allowedHostSuffixes: allowedImageHosts,
+    });
+    return normalizeImageOutput(bytes, { allowTinyTestStub });
+  }
+
   const sleep = (ms, signal) =>
     new Promise((resolve, reject) => {
-      const t = setTimeout(resolve, ms);
-      signal?.addEventListener(
-        "abort",
-        () => {
-          clearTimeout(t);
-          reject(new Error("aborted"));
-        },
-        { once: true },
-      );
+      if (signal?.aborted) return reject(new Error("aborted"));
+      function finish() {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        if (signal?.aborted) reject(new Error("aborted"));
+        else resolve();
+      }
+      const timer = setTimeout(finish, ms);
+      signal?.addEventListener("abort", finish, { once: true });
     });
 
   return {
     id: "DashScope",
-    label: "阿里百炼（通义万相 / Qwen-VL）",
+    label: "阿里百炼（千问图像 / 万相 / Qwen）",
     defaultModel: models[0].id,
     defaultVisionModel: visionModels[0].id,
     allowCustomModel: true,
     visionOnly: false,
     models,
     visionModels,
-    capabilities: (model) =>
-      !String(model || "").trim()
-        ? visionOnlyCapabilities()
-        : {
-            visionAnalyze: true,
-            imageGenerate: true,
-            referenceImage: false,
-            transparentBg: false,
-            // 万相 accepts native negatives on the async synthesis endpoint.
-            negativePrompt: true,
-            mode: "async_poll",
-          },
+    capabilities: resolveCapabilities,
     async probe({ apiKey, request, signal }) {
       const res = await sendRequest(request, compatModelsUrl, {
         method: "GET",
@@ -885,8 +939,13 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
           ],
         },
       ];
-      const useThinkingControl = /deepseek/i.test(String(model || ""));
-      const send = ({ withJsonFormat, withThinking }) =>
+      const modelId = String(model || "");
+      const thinkingControl = /deepseek/i.test(modelId)
+        ? { thinking: { type: "disabled" } }
+        : /qwen/i.test(modelId)
+          ? { enable_thinking: false }
+          : {};
+      const send = (options = {}) =>
         sendRequest(request, `${compatBase}/chat/completions`, {
           method: "POST",
           headers: {
@@ -896,10 +955,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
           body: JSON.stringify({
             model,
             messages,
-            ...(withJsonFormat
-              ? { response_format: { type: "json_object" } }
-              : {}),
-            ...(withThinking ? { thinking: { type: "disabled" } } : {}),
+            ...options,
             temperature: 0.1,
             max_tokens: 4096,
           }),
@@ -907,12 +963,12 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
           signal,
         });
       let res = await send({
-        withJsonFormat: true,
-        withThinking: useThinkingControl,
+        response_format: { type: "json_object" },
+        ...thinkingControl,
       });
       if (res.status === 400) {
         await res.body?.cancel();
-        res = await send({ withJsonFormat: false, withThinking: false });
+        res = await send();
       }
       if (!res.ok) {
         throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
@@ -936,6 +992,10 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
       request,
       signal,
     }) {
+      const cleanNeg =
+        typeof negativePrompt === "string" && negativePrompt.trim()
+          ? negativePrompt.trim()
+          : "";
       const submitRes = await sendRequest(request,
         `${apiBase}/services/aigc/text2image/image-synthesis`,
         {
@@ -953,7 +1013,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
               n: 1,
               // 万相 accepts native negatives; forwarding them keeps the
               // anti-beautify rules from being silently dropped on this vendor.
-              ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
+              ...(cleanNeg ? { negative_prompt: cleanNeg } : {}),
             },
           }),
           redirect: "error",
@@ -969,7 +1029,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
         throw new Error("未收到有效的异步任务号");
       return taskId;
     },
-    async pollTask({ apiKey, taskId, request, signal }) {
+    async pollTask({ apiKey, taskId, request, signal, allowTinyTestStub = false }) {
       const pollRes = await sendRequest(request,
         `${apiBase}/tasks/${encodeURIComponent(taskId)}`,
         {
@@ -986,14 +1046,10 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
       const status = doc?.output?.task_status;
       if (status === "SUCCEEDED") {
         const url = doc?.output?.results?.[0]?.url;
-        if (typeof url !== "string" || !url)
-          throw new Error("未收到可用的图片地址");
-        const bytes = await safeFetchImageBytes(url, {
-          request: (url, init) => sendRequest(request, url, init),
-          signal,
-          allowedHostSuffixes: allowedImageHosts,
-        });
-        return { done: true, image: normalizeImageOutput(bytes) };
+        return {
+          done: true,
+          image: await downloadImage(url, { request, signal, allowTinyTestStub }),
+        };
       }
       if (
         status === "FAILED" ||
@@ -1012,32 +1068,83 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
       reference,
       request,
       signal,
+      allowTinyTestStub = false,
     }) {
-      if (!String(model || "").trim()) {
+      const caps = resolveCapabilities(model);
+      if (!caps.imageGenerate) {
         const err = new Error(
           "当前服务仅支持视觉分析，未启用图像重绘模型；如需 AI 修图请切换支持生图的模型",
         );
         err.status = 400;
         throw err;
       }
-      if (reference) {
+      if (reference && !caps.referenceImage) {
         const err = new Error(
-          "通义万相当前预设仅支持文字生图，请移除参考图或切换模型",
+          "当前所选百炼模型仅支持文字生图，请切换千问图像 3.0 或万相 2.7 等支持参考图修图的模型",
         );
         err.status = 400;
         throw err;
       }
+      const m = model.trim();
+      const cleanNeg =
+        typeof negativePrompt === "string" && negativePrompt.trim()
+          ? negativePrompt.trim()
+          : "";
+      const negative = caps.negativePrompt && cleanNeg ? cleanNeg : undefined;
+      if (caps.mode === "sync") {
+        const content = [];
+        if (reference) {
+          content.push({
+            image: `data:${reference.mime};base64,${reference.bytes.toString("base64")}`,
+          });
+        }
+        content.push({ text: prompt });
+        const res = await sendRequest(
+          request,
+          `${apiBase}/services/aigc/multimodal-generation/generation`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: "Bearer " + apiKey,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model: m,
+              input: { messages: [{ role: "user", content }] },
+              parameters: syncParameters(m, negative),
+            }),
+            redirect: "error",
+            signal,
+          },
+        );
+        if (!res.ok) {
+          throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
+        }
+        const doc = await readLimitedJson(res, IMAGE_JSON_LIMIT);
+        const parts = doc?.output?.choices?.[0]?.message?.content;
+        const image = Array.isArray(parts)
+          ? parts.find((item) => typeof item?.image === "string" && item.image)
+          : null;
+        const url = image?.image ?? doc?.output?.results?.[0]?.url;
+        return downloadImage(url, { request, signal, allowTinyTestStub });
+      }
       const taskId = await this.submitTask({
         apiKey,
-        model,
+        model: m,
         prompt,
-        negativePrompt,
+        negativePrompt: negative,
         request,
         signal,
       });
       for (let i = 0; i < maxPolls; i++) {
         if (pollIntervalMs > 0) await sleep(pollIntervalMs, signal);
-        const step = await this.pollTask({ apiKey, taskId, request, signal });
+        const step = await this.pollTask({
+          apiKey,
+          taskId,
+          request,
+          signal,
+          allowTinyTestStub,
+        });
         if (step.done) return step.image;
       }
       const err = new Error("异步生图等待超时，请稍后重试");
