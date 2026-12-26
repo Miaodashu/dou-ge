@@ -1,0 +1,27 @@
+[Unit]
+Description=Douge studio production server (dist static + /api/studio AI proxy)
+After=network.target
+
+[Service]
+Type=simple
+# Placeholder: create a dedicated non-root user, e.g.
+#   sudo useradd --system --home /opt/douge --shell /usr/sbin/nologin douge
+User=douge
+Group=douge
+WorkingDirectory=/opt/douge
+Environment=NODE_ENV=production
+Environment=PORT=8788
+Environment=DOUGE_PUBLIC_ORIGIN=https://douge.pengonline.com
+# Optional: trusted vendor-compatible HTTPS base URL (never set an arbitrary host).
+# Environment=DOUGE_IMAGE_BASE=https://your-trusted-vendor.example.com/v1
+ExecStart=/usr/bin/node server/serve.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/douge
+
+[Install]
+WantedBy=multi-user.target

@@ -13,6 +13,53 @@ import {
 
 const MAX_SESSIONS = 32;
 const SESSION_TTL_MS = 30 * 60 * 1000;
+const LOOPBACK_ADDRESSES = new Set(["::1", "::ffff:127.0.0.1", "127.0.0.1"]);
+const LOOPBACK_HOST_RE = /^127\.0\.0\.1(:\d+)?$|^localhost(:\d+)?$/;
+
+// Parse explicit public origins from a comma-separated env value. Only clean
+// HTTPS origins are accepted; anything malformed is ignored rather than
+// widening the allowlist.
+export function parsePublicOrigins(value) {
+  if (typeof value !== "string") return [];
+  const origins = [];
+  for (const raw of value.split(",")) {
+    const item = raw.trim();
+    if (!item) continue;
+    try {
+      const url = new URL(item);
+      if (url.protocol !== "https:" || url.username || url.password) continue;
+      if (url.pathname !== "/" || url.search || url.hash) continue;
+      if (!origins.includes(url.origin)) origins.push(url.origin);
+    } catch {
+      // Ignore invalid entries.
+    }
+  }
+  return origins;
+}
+
+// The studio API is only reachable from loopback. Local development uses
+// http://127.0.0.1:<port> / http://localhost:<port>. Behind a same-host Nginx
+// TLS reverse proxy (which connects from 127.0.0.1), an exact allowlisted
+// HTTPS origin is also accepted when the Host header matches that origin.
+// X-Forwarded-* headers are deliberately never consulted.
+function studioRequestAllowed(req, allowedPublicOrigins) {
+  const host = req.headers.host;
+  const origin = req.headers.origin;
+  if (
+    !LOOPBACK_ADDRESSES.has(req.socket?.remoteAddress) ||
+    req.method !== "POST" ||
+    req.headers["x-douge"] !== "studio" ||
+    req.headers["content-type"] !== "application/json" ||
+    typeof host !== "string" ||
+    typeof origin !== "string"
+  )
+    return false;
+  if (LOOPBACK_HOST_RE.test(host) && origin === "http://" + host) return true;
+  for (const allowed of allowedPublicOrigins) {
+    if (origin === allowed && new URL(allowed).host === host) return true;
+  }
+  return false;
+}
 
 export function buildVisionPrompt({ scanKind, hintCols, hintRows } = {}) {
   const kindText =
@@ -60,6 +107,9 @@ export function aiService(request = fetch, options = {}) {
     customBaseUrl: options.customBaseUrl ?? process.env.DOUGE_IMAGE_BASE,
     dashscopeOptions: options.dashscopeOptions,
   });
+  const publicOrigins = parsePublicOrigins(
+    options.publicOrigins ?? process.env.DOUGE_PUBLIC_ORIGIN,
+  );
   const testGuard = new SlidingRateGuard({
     windowMs: 60_000,
     maxRequests: options.maxTestPerMinute ?? 25,
@@ -96,7 +146,6 @@ export function aiService(request = fetch, options = {}) {
 
   return async function (req, res, next) {
     if (!req.url?.startsWith("/api/studio/")) return next();
-    const host = req.headers.host;
     const reply = (status, data) => {
       if (!res.destroyed && !res.writableEnded) {
         res.writeHead(status, {
@@ -108,17 +157,8 @@ export function aiService(request = fetch, options = {}) {
         res.end(JSON.stringify(data));
       }
     };
-    if (
-      !["::1", "::ffff:127.0.0.1", "127.0.0.1"].includes(
-        req.socket.remoteAddress,
-      ) ||
-      req.method !== "POST" ||
-      !/^127\.0\.0\.1(:\d+)?$|^localhost(:\d+)?$/.test(host) ||
-      req.headers.origin !== "http://" + host ||
-      req.headers["x-douge"] !== "studio" ||
-      req.headers["content-type"] !== "application/json"
-    )
-      return reply(403, { error: "仅允许本机页面调用" });
+    if (!studioRequestAllowed(req, publicOrigins))
+      return reply(403, { error: "仅允许受信任的同源页面调用" });
 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 120_000);
