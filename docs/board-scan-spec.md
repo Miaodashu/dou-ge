@@ -22,7 +22,8 @@
 
 ### 阶段 A：多模态 VLM 结构与色盘诊断（可选，需用户确认外发）
 
-- 接口 `POST /api/studio/analyze`（`server/ai.mjs` + `server/providers.mjs`），适配 OpenAI、Google Gemini、火山方舟豆包、阿里百炼 `qwen-vl`、SiliconFlow 五大厂商及自定义兼容服务；
+- 接口 `POST /api/studio/analyze`（`server/ai.mjs` + `server/providers.mjs`），适配 OpenAI、Google Gemini、DeepSeek 官方（纯视觉）、火山方舟（首推视觉预设 `deepseek-v4-1-flash-261214`）、阿里百炼（`qwen-vl` / `deepseek-v4.1-flash`）、SiliconFlow 六大厂商及自定义兼容服务；
+- 纯视觉厂商（DeepSeek 官方）或双能力厂商选择「仅视觉分析（不启用重绘）」时，会话下发 `capabilities.imageGenerate = false`，Stage A 与视觉精校完整可用，Stage B「AI 修图」自动禁用并提示切换支持重绘的模型；
 - 返回经 `sanitizeVisionAnalysis` 严格白名单清洗的 `VisionAnalysis`：主体外包框、逻辑宽高 `[cols, rows]`、背景类型（`pegboard` / `grid_mat` / `plain` / `unknown`）、偏色诊断、本征主色语义与推荐 MARD 色号、水印区域；
 - 不要求大模型直接输出逐格色号数组；精确落格由本地亚像素锁相完成。
 

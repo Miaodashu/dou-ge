@@ -203,12 +203,11 @@ function acceptDialogs(p) {
 // most vendors accept the field; the folding path is tested explicitly.
 function mockAI(p, images, bodies = [], options = {}) {
   const queue = (Array.isArray(images) ? images : [images]).slice();
-  const caps = {
+  const baseCaps = {
     referenceImage: true,
     transparentBg: false,
     negativePrompt: true,
   };
-  Object.assign(caps, options.caps ?? {});
   const analysis = Object.assign(
     {
       subjectBox: [0.05, 0.05, 0.95, 0.95],
@@ -227,12 +226,19 @@ function mockAI(p, images, bodies = [], options = {}) {
   return p.route("**/api/studio/*", async (r) => {
     const name = r.request().url().split("/").at(-1);
     const payload =
-      name === "generate" || name === "analyze"
+      name === "generate" || name === "analyze" || name === "test"
         ? r.request().postDataJSON()
         : null;
     if (payload && name === "generate") bodies.push(payload);
     if (payload && name === "analyze" && options.analyzeBodies)
       options.analyzeBodies.push(payload);
+    const caps = Object.assign(
+      {},
+      baseCaps,
+      typeof options.caps === "function"
+        ? options.caps(payload)
+        : (options.caps ?? {}),
+    );
     // Reuse the last image once the queue drains, so a test that only cares
     // about one draw does not have to supply two.
     const png = queue.length > 1 ? queue.shift() : queue[0];
@@ -248,9 +254,23 @@ function mockAI(p, images, bodies = [], options = {}) {
       status: 200,
       json:
         name === "options"
-          ? { services: ["OpenAI"], providers: undefined }
+          ? {
+              services: ["OpenAI"],
+              providers: options.providers ?? undefined,
+            }
           : name === "test"
-            ? { token: "mock-token", capabilities: caps, visionModel: "gpt-4o-mini" }
+            ? {
+                token: "mock-token",
+                capabilities: caps,
+                visionModel:
+                  typeof options.visionModel === "function"
+                    ? options.visionModel(payload)
+                    : (options.visionModel ?? "gpt-4o-mini"),
+                model:
+                  payload && typeof payload.model === "string"
+                    ? payload.model
+                    : "gpt-image-1",
+              }
             : name === "analyze"
               ? { analysis }
               : name === "generate"
@@ -1319,4 +1339,333 @@ test("importing an SVG as an external flat chart is rejected", async ({
     });
   await expect(dialog.getByRole("alert")).toContainText("不接受 SVG");
   await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+});
+
+// --- Pure-vision (DeepSeek / Volcengine deepseek preset) -------------------
+
+const VISION_ONLY_CAPS = {
+  visionAnalyze: true,
+  imageGenerate: false,
+  referenceImage: false,
+  transparentBg: false,
+  negativePrompt: false,
+  mode: "vision_only",
+};
+
+const EDIT_CAPS = {
+  visionAnalyze: true,
+  imageGenerate: true,
+  referenceImage: true,
+  transparentBg: false,
+  negativePrompt: true,
+  mode: "sync",
+};
+
+const DEEPSEEK_PROVIDER = {
+  id: "DeepSeek",
+  label: "DeepSeek 官方（V4.1-Flash 视觉分析）",
+  visionOnly: true,
+  defaultModel: "",
+  defaultVisionModel: "deepseek-flash",
+  allowCustomModel: true,
+  models: [],
+  visionModels: [
+    { id: "deepseek-flash", label: "DeepSeek V4.1 Flash（官方多模态视觉）" },
+    { id: "deepseek-v4-flash", label: "DeepSeek V4 Flash（兼容别名）" },
+  ],
+};
+
+const VOLCENGINE_PROVIDER = {
+  id: "Volcengine",
+  label: "火山方舟（豆包 Seedream / SeedEdit）",
+  visionOnly: false,
+  defaultModel: "doubao-seededit-3-0-i2i-250628",
+  defaultVisionModel: "deepseek-v4-1-flash-261214",
+  allowCustomModel: true,
+  models: [
+    {
+      id: "doubao-seededit-3-0-i2i-250628",
+      label: "豆包 SeedEdit 3.0（图生图修图）",
+      referenceImage: true,
+      transparentBg: false,
+    },
+    {
+      id: "doubao-seedream-3-0-t2i-250415",
+      label: "豆包 Seedream 3.0（可填 ep- 接入点）",
+      referenceImage: false,
+      transparentBg: false,
+    },
+  ],
+  visionModels: [
+    { id: "deepseek-v4-1-flash-261214", label: "DeepSeek V4.1 Flash（视觉分析，首推预设）" },
+    { id: "doubao-seed-1-6-vision-250815", label: "豆包 Seed 1.6 视觉（视觉分析）" },
+    { id: "doubao-1-5-vision-pro-32k-250115", label: "豆包视觉 Pro（视觉分析）" },
+  ],
+};
+
+const OPENAI_PROVIDER = {
+  id: "OpenAI",
+  label: "OpenAI",
+  visionOnly: false,
+  defaultModel: "gpt-image-1",
+  defaultVisionModel: "gpt-4o-mini",
+  allowCustomModel: true,
+  models: [
+    {
+      id: "gpt-image-1",
+      label: "GPT Image 1（支持参考图 · 原生透明底）",
+      referenceImage: true,
+      transparentBg: true,
+    },
+  ],
+  visionModels: [{ id: "gpt-4o-mini", label: "GPT-4o mini（视觉分析）" }],
+};
+
+async function connectInConfig(config, key) {
+  await config.getByLabel("API Key").fill(key);
+  await btn(config, "测试连接").click();
+  await expect(config.getByText("已连接，本次会话有效期 30 分钟")).toBeVisible();
+}
+
+function overflowOf(dialog) {
+  return dialog.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return {
+      doc: document.documentElement.scrollWidth - window.innerWidth,
+      inner: el.scrollWidth - Math.ceil(box.width),
+    };
+  });
+}
+
+test("AC-07: AIConfigDialog puts vision first, hides image model for DeepSeek and offers one-click pure vision for Volcengine", async ({
+  page: p,
+}) => {
+  await mockAI(p, flatChart(REPAIR_CHART), [], {
+    providers: [DEEPSEEK_PROVIDER, VOLCENGINE_PROVIDER],
+    caps: (payload) =>
+      payload?.service === "DeepSeek" || !payload?.model
+        ? VISION_ONLY_CAPS
+        : EDIT_CAPS,
+    visionModel: (payload) =>
+      payload?.visionModel ||
+      (payload?.service === "DeepSeek"
+        ? "deepseek-flash"
+        : "deepseek-v4-1-flash-261214"),
+  });
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+
+  // DeepSeek is first in the provider list, so the default session switches to it.
+  await expect(config.getByLabel("服务商")).toHaveValue("DeepSeek");
+  await expect(config.getByLabel("视觉模型", { exact: true })).toHaveValue(
+    "deepseek-flash",
+  );
+  await expect(config.getByLabel("模型", { exact: true })).toHaveCount(0);
+  await expect(config.getByRole("group", { name: "预设模型" })).toHaveCount(0);
+  await expect(config.getByText(/纯视觉分析服务/)).toBeVisible();
+  await expect(config.getByText(/纯视觉分析模式/)).toBeVisible();
+
+  // Switch to Volcengine: vision analysis group sits above the image model group.
+  await config.getByLabel("服务商").selectOption("Volcengine");
+  await expect(config.getByLabel("视觉模型", { exact: true })).toHaveValue(
+    "deepseek-v4-1-flash-261214",
+  );
+  await expect(config.getByLabel("模型", { exact: true })).toHaveValue(
+    "doubao-seededit-3-0-i2i-250628",
+  );
+  const visionBox = await config
+    .getByRole("group", { name: "预设视觉模型" })
+    .boundingBox();
+  const imageBox = await config
+    .getByRole("group", { name: "预设模型" })
+    .boundingBox();
+  expect(visionBox.y).toBeLessThan(imageBox.y);
+
+  // One-click pure vision is the first preset in the image model group.
+  const imageGroup = config.getByRole("group", { name: "预设模型" });
+  await expect(imageGroup.getByRole("button").first()).toHaveText(
+    "仅视觉分析（不启用重绘）",
+  );
+  await btn(config, "仅视觉分析（不启用重绘）").click();
+  await expect(config.getByLabel("模型", { exact: true })).toHaveValue("");
+  await expect(config.getByText(/纯视觉分析模式/)).toBeVisible();
+
+  await connectInConfig(config, "ark-mock-secret-123456");
+  await btn(config, "关闭").click();
+  await expect(
+    dialog.getByText(
+      /已连接：火山方舟.*视觉 deepseek-v4-1-flash-261214（纯视觉分析）/,
+    ),
+  ).toBeVisible();
+});
+
+test("AC-08: pure vision runs Stage A, disables AI repair and keeps local repair working", async ({
+  page: p,
+}) => {
+  const generateBodies = [];
+  const analyzeBodies = [];
+  await mockAI(p, flatChart(REPAIR_CHART), generateBodies, {
+    providers: [DEEPSEEK_PROVIDER],
+    analyzeBodies,
+    analysis: {
+      estimatedCols: 10,
+      estimatedRows: 10,
+      backgroundType: "grid_mat",
+      dominantColors: [
+        { name: "黑", hex: "#111111", mardCode: "H7", weight: 1 },
+      ],
+    },
+    caps: VISION_ONLY_CAPS,
+    visionModel: "deepseek-flash",
+  });
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await connectInConfig(config, "sk-mock-deepseek-123456");
+  await btn(config, "关闭").click();
+  await expect(
+    dialog.getByText(/已连接：DeepSeek 官方.*视觉 deepseek-flash（纯视觉分析）/),
+  ).toBeVisible();
+
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  acceptDialogs(p);
+  await btn(dialog, "AI 智能识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).toContainText("10 × 10 格");
+  expect(analyzeBodies).toHaveLength(1);
+
+  await expect(btn(dialog, "AI 修图")).toBeDisabled();
+  await expect(
+    dialog.getByText(
+      "当前连接为纯视觉模型，已完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini",
+    ),
+  ).toBeVisible();
+
+  await btn(dialog, "本机结构修补").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  expect(generateBodies).toHaveLength(0);
+});
+
+test("AC-09: switching from pure vision to an image-capable session unlocks AI repair without losing the draft", async ({
+  page: p,
+}) => {
+  const bodies = [];
+  await mockAI(p, flatChart(REPAIR_CHART), bodies, {
+    providers: [DEEPSEEK_PROVIDER, OPENAI_PROVIDER],
+    caps: (payload) =>
+      payload?.service === "DeepSeek" ? VISION_ONLY_CAPS : EDIT_CAPS,
+    visionModel: (payload) =>
+      payload?.service === "DeepSeek"
+        ? "deepseek-flash"
+        : payload?.visionModel || "gpt-4o-mini",
+  });
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  let config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await config.getByLabel("服务商").selectOption("DeepSeek");
+  await connectInConfig(config, "sk-mock-deepseek-123456");
+  await btn(config, "关闭").click();
+
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await expect(btn(dialog, "AI 修图")).toBeDisabled();
+  await expect(
+    dialog.getByText(
+      "当前连接为纯视觉模型，可点击「AI 视觉精校」完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini",
+    ),
+  ).toBeVisible();
+
+  await btn(dialog, "配置 AI 服务").click();
+  config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await config.getByLabel("服务商").selectOption("OpenAI");
+  await expect(config.getByLabel("模型", { exact: true })).toHaveValue(
+    "gpt-image-1",
+  );
+  await connectInConfig(config, "sk-mock-openai-123456");
+  await btn(config, "关闭").click();
+
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await expect(btn(dialog, "AI 修图")).toBeEnabled();
+  acceptDialogs(p);
+  await btn(dialog, "AI 修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+  expect(bodies).toHaveLength(2);
+});
+
+test("AC-10: pure-vision config and board dialogs fit 390px with no persisted secrets or images", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 390, height: 844 });
+  await mockAI(p, flatChart(REPAIR_CHART), [], {
+    providers: [DEEPSEEK_PROVIDER, VOLCENGINE_PROVIDER],
+    caps: VISION_ONLY_CAPS,
+    visionModel: (payload) =>
+      payload?.visionModel || "deepseek-v4-1-flash-261214",
+  });
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+
+  let overflow = await overflowOf(config);
+  expect(overflow.doc).toBeLessThanOrEqual(1);
+  expect(overflow.inner).toBeLessThanOrEqual(1);
+
+  await config.getByLabel("服务商").selectOption("Volcengine");
+  await btn(config, "仅视觉分析（不启用重绘）").click();
+  overflow = await overflowOf(config);
+  expect(overflow.doc).toBeLessThanOrEqual(1);
+  expect(overflow.inner).toBeLessThanOrEqual(1);
+
+  await connectInConfig(config, "mock-secret-123456");
+  await btn(config, "关闭").click();
+
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  overflow = await overflowOf(dialog);
+  expect(overflow.doc).toBeLessThanOrEqual(1);
+  expect(overflow.inner).toBeLessThanOrEqual(1);
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const dump = JSON.stringify([
+    await db(p),
+    await p.evaluate(() => [
+      Object.entries(localStorage),
+      Object.entries(sessionStorage),
+    ]),
+  ]);
+  expect(dump).not.toMatch(/mock-secret|data:image\//);
 });

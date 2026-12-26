@@ -16,6 +16,7 @@ export type ProviderVisionModelOption = {
 export type ProviderOption = {
   id: string;
   label: string;
+  visionOnly?: boolean;
   defaultModel: string;
   defaultVisionModel?: string | null;
   allowCustomModel: boolean;
@@ -24,16 +25,31 @@ export type ProviderOption = {
 };
 
 export type AICapabilities = {
+  visionAnalyze?: boolean;
+  imageGenerate?: boolean;
   referenceImage: boolean;
   transparentBg: boolean;
   // Whether this vendor accepts a separate `negative_prompt` field. When false
   // the caller has to fold negatives into the prompt text or they are lost.
   negativePrompt?: boolean;
+  mode?: string;
 };
 
+const visionOnlyCapabilities = (): AICapabilities => ({
+  visionAnalyze: true,
+  imageGenerate: false,
+  referenceImage: false,
+  transparentBg: false,
+  negativePrompt: false,
+  mode: "vision_only",
+});
+
 const defaultCapabilities = (model: string): AICapabilities => {
+  if (!model || !model.trim()) return visionOnlyCapabilities();
   const lower = model.toLowerCase();
   return {
+    visionAnalyze: true,
+    imageGenerate: true,
     referenceImage:
       !lower.startsWith("dall-e-3") &&
       !lower.startsWith("imagen-") &&
@@ -170,12 +186,17 @@ export function AI({
   const activeProvider =
     providers.find((p) => p.id === service) ?? providers[0];
   const selectedPreset = activeProvider?.models.find((m) => m.id === model);
-  const currentCaps: AICapabilities = selectedPreset
-    ? {
-        referenceImage: selectedPreset.referenceImage,
-        transparentBg: selectedPreset.transparentBg,
-      }
-    : defaultCapabilities(model);
+  const currentCaps: AICapabilities =
+    activeProvider?.visionOnly || !model.trim()
+      ? visionOnlyCapabilities()
+      : selectedPreset
+        ? {
+            visionAnalyze: true,
+            imageGenerate: true,
+            referenceImage: selectedPreset.referenceImage,
+            transparentBg: selectedPreset.transparentBg,
+          }
+        : defaultCapabilities(model);
 
   function stop() {
     task.current?.abort();
@@ -221,7 +242,7 @@ export function AI({
         action === "test"
           ? {
               service,
-              model,
+              model: activeProvider?.visionOnly ? "" : model,
               visionModel: visionModel.trim() || undefined,
               key: secret,
             }
@@ -233,12 +254,21 @@ export function AI({
         const caps: AICapabilities =
           v.capabilities && typeof v.capabilities.referenceImage === "boolean"
             ? {
+                visionAnalyze: v.capabilities.visionAnalyze !== false,
+                imageGenerate:
+                  typeof v.capabilities.imageGenerate === "boolean"
+                    ? v.capabilities.imageGenerate
+                    : !!model.trim() && !activeProvider?.visionOnly,
                 referenceImage: !!v.capabilities.referenceImage,
                 transparentBg: !!v.capabilities.transparentBg,
                 // Absent means "unknown", and the safe assumption is that the
                 // vendor does not support it: folding negatives into the prompt
                 // always works, while a rejected field fails the whole request.
                 negativePrompt: v.capabilities.negativePrompt === true,
+                mode:
+                  typeof v.capabilities.mode === "string"
+                    ? v.capabilities.mode
+                    : undefined,
               }
             : currentCaps;
         const resolvedVision =
@@ -247,15 +277,22 @@ export function AI({
             : visionModel.trim() ||
               activeProvider?.defaultVisionModel ||
               model;
+        const resolvedModel =
+          typeof v.model === "string"
+            ? v.model
+            : activeProvider?.visionOnly
+              ? ""
+              : model;
         session = {
           service,
           label: activeProvider?.label ?? service,
-          model,
+          model: resolvedModel,
           visionModel: resolvedVision,
           token: v.token,
           capabilities: caps,
         };
         sessionEpoch++;
+        M(resolvedModel);
         VM(resolvedVision);
         N("已连接，本次会话有效期 30 分钟");
       }
@@ -279,7 +316,9 @@ export function AI({
         <div className="row5">
           <b>
             {session.token
-              ? (session.label || session.service) + " · " + session.model
+              ? session.model && session.capabilities.imageGenerate !== false
+                ? `${session.label || session.service} · ${session.model}`
+                : `${session.label || session.service} · 视觉 ${session.visionModel}（纯视觉分析）`
               : "尚未连接服务"}
           </b>
         </div>
@@ -297,7 +336,7 @@ export function AI({
                 V(nextId);
                 const found = providers.find((p) => p.id === nextId);
                 if (found) {
-                  M(found.defaultModel);
+                  M(found.visionOnly ? "" : found.defaultModel);
                   VM(found.defaultVisionModel || "");
                 }
               }}
@@ -308,55 +347,92 @@ export function AI({
                 </option>
               ))}
             </select>
-            {activeProvider && activeProvider.models.length > 0 && (
-              <div className="flow5" role="group" aria-label="预设模型">
-                {activeProvider.models.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    disabled={busy}
-                    aria-pressed={model === m.id}
-                    onClick={() => M(m.id)}
-                  >
-                    {m.label}
-                  </button>
-                ))}
+            {activeProvider && (
+              <div
+                className="stack5"
+                role="group"
+                aria-label="视觉分析模型配置"
+              >
+                <b>视觉分析模型（主 · AI 智能识别 / 视觉精校）</b>
+                {activeProvider.visionModels &&
+                  activeProvider.visionModels.length > 0 && (
+                    <div
+                      className="flow5"
+                      role="group"
+                      aria-label="预设视觉模型"
+                    >
+                      {activeProvider.visionModels.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          disabled={busy}
+                          aria-pressed={visionModel === m.id}
+                          onClick={() => VM(m.id)}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                <input
+                  disabled={busy || activeProvider?.allowCustomModel === false}
+                  aria-label="视觉模型"
+                  value={visionModel}
+                  onChange={(e) => VM(e.target.value)}
+                  placeholder="视觉分析模型 ID（支持自定义模型 ID 或火山 ep-... 接入点）"
+                />
               </div>
             )}
-            <input
-              disabled={busy || activeProvider?.allowCustomModel === false}
-              aria-label="模型"
-              value={model}
-              onChange={(e) => M(e.target.value)}
-              placeholder="图像模型 ID（如 gpt-image-1 或火山 ep- 接入点）"
-            />
-            {activeProvider?.visionModels &&
-              activeProvider.visionModels.length > 0 && (
-                <div className="flow5" role="group" aria-label="预设视觉模型">
-                  {activeProvider.visionModels.map((m) => (
+            {activeProvider?.visionOnly ? (
+              <p className="scan-hint">
+                纯视觉分析服务：仅支持 AI 智能识别与视觉精校，不提供图像生成接口
+              </p>
+            ) : (
+              activeProvider && (
+                <div
+                  className="stack5"
+                  role="group"
+                  aria-label="图像重绘模型配置"
+                >
+                  <b>图像重绘模型（可选增强 · AI 修图）</b>
+                  <div className="flow5" role="group" aria-label="预设模型">
                     <button
-                      key={m.id}
                       type="button"
                       disabled={busy}
-                      aria-pressed={visionModel === m.id}
-                      onClick={() => VM(m.id)}
+                      aria-pressed={model.trim() === ""}
+                      onClick={() => M("")}
                     >
-                      {m.label}
+                      仅视觉分析（不启用重绘）
                     </button>
-                  ))}
+                    {activeProvider.models.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={busy}
+                        aria-pressed={model === m.id}
+                        onClick={() => M(m.id)}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    disabled={busy || activeProvider?.allowCustomModel === false}
+                    aria-label="模型"
+                    value={model}
+                    onChange={(e) => M(e.target.value)}
+                    placeholder="选填：图像重绘模型 ID 或 ep- 接入点，未开通可点「仅视觉分析」或留空"
+                  />
                 </div>
-              )}
-            <input
-              disabled={busy || activeProvider?.allowCustomModel === false}
-              aria-label="视觉模型"
-              value={visionModel}
-              onChange={(e) => VM(e.target.value)}
-              placeholder="视觉分析模型 ID（留空自动用厂商默认多模态模型）"
-            />
+              )
+            )}
             <small>
               当前能力：
-              {currentCaps.referenceImage ? "支持参考图改绘" : "仅文字生图"}
-              {currentCaps.transparentBg ? " · 支持原生透明底" : ""}
+              {currentCaps.imageGenerate === false
+                ? "纯视觉分析模式（支持 AI 智能识别与视觉精校 · 未启用图像重绘）"
+                : `视觉分析 + ${
+                    currentCaps.referenceImage ? "支持参考图改绘" : "仅文字生图"
+                  }${currentCaps.transparentBg ? " · 支持原生透明底" : ""}`}
             </small>
             <input
               ref={key}

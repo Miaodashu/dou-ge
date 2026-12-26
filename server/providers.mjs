@@ -236,6 +236,17 @@ function statusFailure(status) {
   return "上游图像服务暂不可用";
 }
 
+function visionOnlyCapabilities() {
+  return {
+    visionAnalyze: true,
+    imageGenerate: false,
+    referenceImage: false,
+    transparentBg: false,
+    negativePrompt: false,
+    mode: "vision_only",
+  };
+}
+
 function createOpenAICompatibleAdapter({
   id,
   label,
@@ -246,6 +257,7 @@ function createOpenAICompatibleAdapter({
   visionModels = [],
   defaultVisionModel,
   allowedImageHosts,
+  visionOnly = false,
   probeMode = "model_endpoint",
   // How a reference image is transmitted for this vendor.
   //
@@ -267,9 +279,14 @@ function createOpenAICompatibleAdapter({
   const cleanBase = assertSafeHttpsUrl(baseUrl).href.replace(/\/$/, "");
 
   function resolveCapabilities(model) {
+    if (visionOnly || !String(model || "").trim()) {
+      return visionOnlyCapabilities();
+    }
     const preset = models.find((m) => m.id === model);
     if (preset) {
       return {
+        visionAnalyze: true,
+        imageGenerate: true,
         referenceImage: !!preset.referenceImage,
         transparentBg: !!preset.transparentBg,
         negativePrompt: supportsNegativePrompt,
@@ -278,6 +295,8 @@ function createOpenAICompatibleAdapter({
     }
     const lower = String(model || "").toLowerCase();
     return {
+      visionAnalyze: true,
+      imageGenerate: true,
       referenceImage:
         !lower.startsWith("dall-e-3") &&
         !lower.includes("t2i") &&
@@ -294,6 +313,7 @@ function createOpenAICompatibleAdapter({
     defaultModel,
     defaultVisionModel,
     allowCustomModel,
+    visionOnly,
     models,
     visionModels,
     capabilities: resolveCapabilities,
@@ -304,11 +324,16 @@ function createOpenAICompatibleAdapter({
           role: "user",
           content: [
             { type: "text", text: prompt },
-            { type: "image_url", image_url: { url: dataUrl } },
+            {
+              type: "image_url",
+              image_url: { url: dataUrl, detail: "high" },
+            },
           ],
         },
       ];
-      const send = (withJsonFormat) =>
+      const useThinkingControl =
+        id === "DeepSeek" || /deepseek/i.test(String(model || ""));
+      const send = ({ withJsonFormat, withThinking }) =>
         request(cleanBase + "/chat/completions", {
           method: "POST",
           headers: {
@@ -321,16 +346,22 @@ function createOpenAICompatibleAdapter({
             ...(withJsonFormat
               ? { response_format: { type: "json_object" } }
               : {}),
+            ...(withThinking ? { thinking: { type: "disabled" } } : {}),
             temperature: 0.1,
-            max_tokens: 1200,
+            max_tokens: 4096,
           }),
           redirect: "error",
           signal,
         });
-      let res = await send(true);
-      // Some OpenAI-compatible endpoints reject `response_format` outright
-      // with HTTP 400. Retry once without it instead of failing the analysis.
-      if (res.status === 400) res = await send(false);
+      let res = await send({
+        withJsonFormat: true,
+        withThinking: useThinkingControl,
+      });
+      // Some OpenAI-compatible endpoints reject `response_format` or `thinking`
+      // outright with HTTP 400. Retry once without either instead of failing
+      // the analysis.
+      if (res.status === 400)
+        res = await send({ withJsonFormat: false, withThinking: false });
       if (!res.ok) {
         const err = new Error(statusFailure(res.status));
         err.status = res.status === 429 ? 429 : 502;
@@ -347,11 +378,17 @@ function createOpenAICompatibleAdapter({
       }
       throw new Error("上游未返回视觉分析结果");
     },
-    async probe({ apiKey, model, request, signal }) {
+    async probe({ apiKey, model, visionModel, request, signal }) {
+      const probeModel = model || visionModel;
+      if (probeMode !== "models_list" && !validModelId(probeModel)) {
+        const err = new Error("缺少可用的模型 ID");
+        err.status = 400;
+        throw err;
+      }
       const probePath =
         probeMode === "models_list"
           ? "/models"
-          : "/models/" + encodeURIComponent(model);
+          : "/models/" + encodeURIComponent(probeModel);
       const res = await request(cleanBase + probePath, {
         method: "GET",
         headers: { Authorization: "Bearer " + apiKey },
@@ -377,6 +414,13 @@ function createOpenAICompatibleAdapter({
       allowTinyTestStub = false,
     }) {
       const caps = resolveCapabilities(model);
+      if (visionOnly || !String(model || "").trim() || !caps.imageGenerate) {
+        const err = new Error(
+          "当前服务仅支持视觉分析，未启用图像重绘模型；如需 AI 修图请切换支持生图的模型",
+        );
+        err.status = 400;
+        throw err;
+      }
       if (reference && !caps.referenceImage) {
         const err = new Error("当前模型不支持参考图，请移除参考图或更换模型");
         err.status = 400;
@@ -516,9 +560,12 @@ function createGeminiAdapter() {
     },
   ];
   const resolveCapabilities = (model) => {
+    if (!String(model || "").trim()) return visionOnlyCapabilities();
     const preset = models.find((m) => m.id === model);
     if (preset) {
       return {
+        visionAnalyze: true,
+        imageGenerate: true,
         referenceImage: preset.referenceImage,
         transparentBg: preset.transparentBg,
         // Gemini has no negative-prompt field, so the client must fold the
@@ -529,6 +576,8 @@ function createGeminiAdapter() {
       };
     }
     return {
+      visionAnalyze: true,
+      imageGenerate: true,
       referenceImage: !String(model).toLowerCase().startsWith("imagen-"),
       transparentBg: false,
       negativePrompt: false,
@@ -542,6 +591,7 @@ function createGeminiAdapter() {
     defaultModel: models[0].id,
     defaultVisionModel: visionModels[0].id,
     allowCustomModel: true,
+    visionOnly: false,
     models,
     visionModels,
     capabilities: resolveCapabilities,
@@ -591,9 +641,15 @@ function createGeminiAdapter() {
       if (!text.trim()) throw new Error("上游未返回视觉分析结果");
       return text;
     },
-    async probe({ apiKey, model, request, signal }) {
+    async probe({ apiKey, model, visionModel, request, signal }) {
+      const probeModel = model || visionModel;
+      if (!validModelId(probeModel)) {
+        const err = new Error("缺少可用的模型 ID");
+        err.status = 400;
+        throw err;
+      }
       const res = await request(
-        `${baseUrl}/models/${encodeURIComponent(model)}`,
+        `${baseUrl}/models/${encodeURIComponent(probeModel)}`,
         {
           method: "GET",
           // Pass API key strictly via header so URLs never leak credentials in logs.
@@ -619,6 +675,13 @@ function createGeminiAdapter() {
       allowTinyTestStub = false,
     }) {
       const caps = resolveCapabilities(model);
+      if (!String(model || "").trim() || !caps.imageGenerate) {
+        const err = new Error(
+          "当前服务仅支持视觉分析，未启用图像重绘模型；如需 AI 修图请切换支持生图的模型",
+        );
+        err.status = 400;
+        throw err;
+      }
       if (reference && !caps.referenceImage) {
         const err = new Error(
           "当前模型不支持参考图，请切换为 Gemini Flash Image",
@@ -709,6 +772,11 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
   const visionModels = [
     { id: "qwen-vl-max", label: "Qwen-VL Max（视觉分析）" },
     { id: "qwen-vl-plus", label: "Qwen-VL Plus（视觉分析）" },
+    { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash（视觉分析）" },
+    {
+      id: "deepseek-v4.1-flash-1214",
+      label: "DeepSeek V4.1 Flash 1214（视觉分析）",
+    },
   ];
   const models = [
     {
@@ -744,15 +812,21 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
     defaultModel: models[0].id,
     defaultVisionModel: visionModels[0].id,
     allowCustomModel: true,
+    visionOnly: false,
     models,
     visionModels,
-    capabilities: () => ({
-      referenceImage: false,
-      transparentBg: false,
-      // 万相 accepts native negatives on the async synthesis endpoint.
-      negativePrompt: true,
-      mode: "async_poll",
-    }),
+    capabilities: (model) =>
+      !String(model || "").trim()
+        ? visionOnlyCapabilities()
+        : {
+            visionAnalyze: true,
+            imageGenerate: true,
+            referenceImage: false,
+            transparentBg: false,
+            // 万相 accepts native negatives on the async synthesis endpoint.
+            negativePrompt: true,
+            mode: "async_poll",
+          },
     async probe({ apiKey, request, signal }) {
       const res = await request(compatModelsUrl, {
         method: "GET",
@@ -773,11 +847,15 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
           role: "user",
           content: [
             { type: "text", text: prompt },
-            { type: "image_url", image_url: { url: dataUrl } },
+            {
+              type: "image_url",
+              image_url: { url: dataUrl, detail: "high" },
+            },
           ],
         },
       ];
-      const send = (withJsonFormat) =>
+      const useThinkingControl = /deepseek/i.test(String(model || ""));
+      const send = ({ withJsonFormat, withThinking }) =>
         request(`${compatBase}/chat/completions`, {
           method: "POST",
           headers: {
@@ -790,14 +868,19 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
             ...(withJsonFormat
               ? { response_format: { type: "json_object" } }
               : {}),
+            ...(withThinking ? { thinking: { type: "disabled" } } : {}),
             temperature: 0.1,
-            max_tokens: 1200,
+            max_tokens: 4096,
           }),
           redirect: "error",
           signal,
         });
-      let res = await send(true);
-      if (res.status === 400) res = await send(false);
+      let res = await send({
+        withJsonFormat: true,
+        withThinking: useThinkingControl,
+      });
+      if (res.status === 400)
+        res = await send({ withJsonFormat: false, withThinking: false });
       if (!res.ok) {
         const err = new Error(statusFailure(res.status));
         err.status = res.status === 429 ? 429 : 502;
@@ -903,6 +986,13 @@ function createDashScopeAdapter({ pollIntervalMs = 1500, maxPolls = 35 } = {}) {
       request,
       signal,
     }) {
+      if (!String(model || "").trim()) {
+        const err = new Error(
+          "当前服务仅支持视觉分析，未启用图像重绘模型；如需 AI 修图请切换支持生图的模型",
+        );
+        err.status = 400;
+        throw err;
+      }
       if (reference) {
         const err = new Error(
           "通义万相当前预设仅支持文字生图，请移除参考图或切换模型",
@@ -965,13 +1055,45 @@ export function createProviderRegistry({
     }),
     createGeminiAdapter(),
     createOpenAICompatibleAdapter({
+      id: "DeepSeek",
+      label: "DeepSeek 官方（V4.1-Flash 视觉分析）",
+      baseUrl: "https://api.deepseek.com/v1",
+      defaultModel: "",
+      defaultVisionModel: "deepseek-flash",
+      allowCustomModel: true,
+      visionOnly: true,
+      visionModels: [
+        {
+          id: "deepseek-flash",
+          label: "DeepSeek V4.1 Flash（官方多模态视觉）",
+        },
+        {
+          id: "deepseek-v4-flash",
+          label: "DeepSeek V4 Flash（兼容别名）",
+        },
+      ],
+      // DeepSeek official exposes /models and /chat/completions only; there is
+      // no image generation endpoint, so `visionOnly` hides Stage B entirely.
+      allowedImageHosts: [],
+      probeMode: "models_list",
+      models: [],
+    }),
+    createOpenAICompatibleAdapter({
       id: "Volcengine",
       label: "火山方舟（豆包 Seedream / SeedEdit）",
       baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
-      defaultModel: "doubao-seedream-3-0-t2i-250415",
-      defaultVisionModel: "doubao-1-5-vision-pro-32k-250115",
+      defaultModel: "doubao-seededit-3-0-i2i-250628",
+      defaultVisionModel: "deepseek-v4-1-flash-261214",
       allowCustomModel: true,
       visionModels: [
+        {
+          id: "deepseek-v4-1-flash-261214",
+          label: "DeepSeek V4.1 Flash（视觉分析，首推预设）",
+        },
+        {
+          id: "doubao-seed-1-6-vision-250815",
+          label: "豆包 Seed 1.6 视觉（视觉分析）",
+        },
         {
           id: "doubao-1-5-vision-pro-32k-250115",
           label: "豆包视觉 Pro（视觉分析，可填 ep- 接入点）",
@@ -1076,6 +1198,7 @@ export function createProviderRegistry({
       return providers.map((p) => ({
         id: p.id,
         label: p.label,
+        visionOnly: p.visionOnly === true,
         defaultModel: p.defaultModel,
         defaultVisionModel: p.defaultVisionModel ?? null,
         allowCustomModel: p.allowCustomModel,

@@ -269,11 +269,12 @@ test("Multi-vendor ImageProviderAdapter routes OpenAI, Gemini, DashScope async, 
   assert.deepEqual(opts.services, [
     "OpenAI",
     "Gemini",
+    "DeepSeek",
     "Volcengine",
     "DashScope",
     "SiliconFlow",
   ]);
-  assert.equal(opts.providers.length, 5);
+  assert.equal(opts.providers.length, 6);
 
   // 2. OpenAI gpt-image-1 sends background:transparent & omits response_format; dall-e-3 includes response_format
   const oa = (
@@ -625,7 +626,7 @@ test("POST /api/studio/analyze routes five vendors' vision models and sanitizes 
       model: "ep-20260101-custom",
       key: "ak-volc-vision-secret",
       expectUrl: "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
-      expectModel: "doubao-1-5-vision-pro-32k-250115",
+      expectModel: "deepseek-v4-1-flash-261214",
     },
     {
       service: "DashScope",
@@ -946,4 +947,507 @@ test("image-to-image uses each vendor's real transport and forwards negatives", 
     tested.doc.token,
   );
   assert.equal(unset.status, 200);
+});
+
+async function startStudio(handler, options = {}) {
+  const server = createServer(aiService(handler, options));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const call = async (path, body, token = "") => {
+    const res = await fetch(origin + "/api/studio/" + path, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        "X-Douge": "studio",
+        "Content-Type": "application/json",
+        "X-Studio-Session": token,
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, doc: await res.json() };
+  };
+  return { server, origin, call, ...options };
+}
+
+const VISION_ONLY_CAPS = {
+  visionAnalyze: true,
+  imageGenerate: false,
+  referenceImage: false,
+  transparentBg: false,
+  negativePrompt: false,
+  mode: "vision_only",
+};
+
+test("options exposes DeepSeek vision-only provider and updated Volcengine/DashScope presets", async (t) => {
+  const args = await startStudio(async () => {
+    throw new Error("options must not contact upstream");
+  });
+  t.after(() => args.server.close());
+
+  const opts = (await args.call("options", {})).doc;
+  assert.deepEqual(opts.services, [
+    "OpenAI",
+    "Gemini",
+    "DeepSeek",
+    "Volcengine",
+    "DashScope",
+    "SiliconFlow",
+  ]);
+  const byId = Object.fromEntries(opts.providers.map((p) => [p.id, p]));
+  assert.equal(byId.DeepSeek.visionOnly, true);
+  assert.equal(byId.DeepSeek.defaultModel, "");
+  assert.equal(byId.DeepSeek.defaultVisionModel, "deepseek-flash");
+  assert.deepEqual(byId.DeepSeek.models, []);
+  assert.ok(
+    byId.DeepSeek.visionModels.some((m) => m.id === "deepseek-flash"),
+  );
+  assert.ok(
+    byId.DeepSeek.visionModels.some((m) => m.id === "deepseek-v4-flash"),
+  );
+
+  assert.equal(
+    byId.Volcengine.defaultVisionModel,
+    "deepseek-v4-1-flash-261214",
+  );
+  assert.equal(
+    byId.Volcengine.visionModels[0].id,
+    "deepseek-v4-1-flash-261214",
+  );
+  assert.ok(
+    byId.Volcengine.visionModels.some(
+      (m) => m.id === "doubao-seed-1-6-vision-250815",
+    ),
+  );
+  assert.ok(
+    byId.Volcengine.visionModels.some(
+      (m) => m.id === "doubao-1-5-vision-pro-32k-250115",
+    ),
+  );
+  assert.equal(
+    byId.Volcengine.defaultModel,
+    "doubao-seededit-3-0-i2i-250628",
+  );
+
+  assert.ok(
+    byId.DashScope.visionModels.some((m) => m.id === "deepseek-v4.1-flash"),
+  );
+  assert.ok(
+    byId.DashScope.visionModels.some(
+      (m) => m.id === "deepseek-v4.1-flash-1214",
+    ),
+  );
+});
+
+test("DeepSeek official pure-vision connect/analyze disables thinking and blocks generate with zero upstream image calls", async (t) => {
+  const pngBytes = makeRealPng(16, 16);
+  const dataUrl = "data:image/png;base64," + pngBytes.toString("base64");
+  const analysisJson = JSON.stringify({
+    estimatedCols: 18,
+    estimatedRows: 12,
+    backgroundType: "plain",
+    confidence: 0.75,
+  });
+  const seen = [];
+  const args = await startStudio(async (url, init = {}) => {
+    seen.push({ url, init });
+    if (url === "https://api.deepseek.com/v1/models") {
+      return Response.json({ data: [{ id: "deepseek-flash" }] });
+    }
+    if (url === "https://api.deepseek.com/v1/chat/completions") {
+      return Response.json({
+        choices: [{ message: { content: analysisJson } }],
+      });
+    }
+    return Response.json({ error: "unexpected " + url }, { status: 404 });
+  });
+  t.after(() => args.server.close());
+
+  const tested = await args.call("test", {
+    service: "DeepSeek",
+    model: "",
+    visionModel: "deepseek-flash",
+    key: "sk-deepseek-secret-123456",
+  });
+  assert.equal(tested.status, 200, tested.doc.error);
+  assert.ok(tested.doc.token);
+  assert.equal(tested.doc.visionModel, "deepseek-flash");
+  assert.deepEqual(tested.doc.capabilities, VISION_ONLY_CAPS);
+
+  const alias = await args.call("test", {
+    service: "DeepSeek",
+    model: "deepseek-flash",
+    key: "sk-deepseek-secret-123456",
+  });
+  assert.equal(alias.status, 200, alias.doc.error);
+  assert.equal(alias.doc.visionModel, "deepseek-flash");
+  assert.deepEqual(alias.doc.capabilities, VISION_ONLY_CAPS);
+
+  seen.length = 0;
+  const analyzed = await args.call(
+    "analyze",
+    { image: dataUrl, scanKind: "ironed_piece", confirm: true },
+    tested.doc.token,
+  );
+  assert.equal(analyzed.status, 200, analyzed.doc.error);
+  assert.equal(analyzed.doc.analysis.estimatedCols, 18);
+  const chatReq = seen.find((s) => s.url.endsWith("/chat/completions"));
+  assert.ok(chatReq, "DeepSeek analyze must hit /chat/completions");
+  const chatBody = JSON.parse(chatReq.init.body);
+  assert.equal(chatBody.model, "deepseek-flash");
+  assert.deepEqual(chatBody.thinking, { type: "disabled" });
+  assert.deepEqual(chatBody.response_format, { type: "json_object" });
+  assert.equal(chatBody.max_tokens, 4096);
+  assert.equal(chatBody.messages[0].content[1].image_url.detail, "high");
+
+  seen.length = 0;
+  const gen = await args.call(
+    "generate",
+    { prompt: "重绘", confirm: true },
+    tested.doc.token,
+  );
+  assert.equal(gen.status, 400);
+  assert.match(gen.doc.error, /视觉/);
+  assert.equal(
+    seen.some((s) => s.url.includes("/images/")),
+    false,
+    "pure-vision generate must not contact upstream",
+  );
+  assert.equal(seen.length, 0);
+});
+
+test("DeepSeek analyze retries once without thinking and response_format on HTTP 400", async (t) => {
+  const pngBytes = makeRealPng(16, 16);
+  const dataUrl = "data:image/png;base64," + pngBytes.toString("base64");
+  const analysisJson = JSON.stringify({
+    estimatedCols: 9,
+    estimatedRows: 9,
+    backgroundType: "pegboard",
+    confidence: 0.6,
+  });
+  const chatBodies = [];
+  const args = await startStudio(async (url, init = {}) => {
+    if (init.method === "GET") return Response.json({ data: [] });
+    if (url.endsWith("/chat/completions")) {
+      const body = JSON.parse(init.body);
+      chatBodies.push(body);
+      if (body.thinking || body.response_format) {
+        return Response.json(
+          { error: "unsupported field" },
+          { status: 400 },
+        );
+      }
+      return Response.json({
+        choices: [{ message: { content: analysisJson } }],
+      });
+    }
+    return Response.json({ error: "unexpected" }, { status: 404 });
+  });
+  t.after(() => args.server.close());
+
+  const tested = await args.call("test", {
+    service: "DeepSeek",
+    model: "",
+    visionModel: "deepseek-flash",
+    key: "sk-deepseek-retry-123456",
+  });
+  const analyzed = await args.call(
+    "analyze",
+    { image: dataUrl, confirm: true },
+    tested.doc.token,
+  );
+  assert.equal(analyzed.status, 200, analyzed.doc.error);
+  assert.equal(chatBodies.length, 2);
+  assert.deepEqual(chatBodies[0].thinking, { type: "disabled" });
+  assert.deepEqual(chatBodies[0].response_format, { type: "json_object" });
+  assert.equal(chatBodies[1].thinking, undefined);
+  assert.equal(chatBodies[1].response_format, undefined);
+  assert.equal(chatBodies[1].model, "deepseek-flash");
+});
+
+test("Volcengine supports pure-vision deepseek preset, dual endpoints, and model-less probe fallback", async (t) => {
+  const pngBytes = makeRealPng(16, 16);
+  const pngB64 = pngBytes.toString("base64");
+  const dataUrl = "data:image/png;base64," + pngB64;
+  const analysisJson = JSON.stringify({
+    estimatedCols: 8,
+    estimatedRows: 8,
+    backgroundType: "pegboard",
+    confidence: 0.9,
+  });
+  const seen = [];
+  const args = await startStudio(async (url, init = {}) => {
+    seen.push({ url, init });
+    if (url.startsWith("https://ark.cn-beijing.volces.com/api/v3/")) {
+      if (init.method === "GET") return Response.json({ data: [] });
+      if (url.endsWith("/chat/completions")) {
+        return Response.json({
+          choices: [{ message: { content: analysisJson } }],
+        });
+      }
+      if (url.endsWith("/images/generations")) {
+        return Response.json({ data: [{ b64_json: pngB64 }] });
+      }
+    }
+    if (init.method === "GET") return Response.json({ id: "ok" });
+    return Response.json({ error: "unexpected " + url }, { status: 404 });
+  });
+  t.after(() => args.server.close());
+
+  // 1. Volcengine pure-vision mode uses the default deepseek vision preset.
+  const pure = await args.call("test", {
+    service: "Volcengine",
+    model: "",
+    key: "ark-secret-123456",
+  });
+  assert.equal(pure.status, 200, pure.doc.error);
+  assert.equal(pure.doc.visionModel, "deepseek-v4-1-flash-261214");
+  assert.equal(pure.doc.capabilities.imageGenerate, false);
+  assert.deepEqual(pure.doc.capabilities, VISION_ONLY_CAPS);
+
+  seen.length = 0;
+  const pureAnalyze = await args.call(
+    "analyze",
+    { image: dataUrl, confirm: true },
+    pure.doc.token,
+  );
+  assert.equal(pureAnalyze.status, 200, pureAnalyze.doc.error);
+  const pureChat = JSON.parse(
+    seen.find((s) => s.url.endsWith("/chat/completions")).init.body,
+  );
+  assert.equal(pureChat.model, "deepseek-v4-1-flash-261214");
+  assert.deepEqual(pureChat.thinking, { type: "disabled" });
+
+  seen.length = 0;
+  const pureGen = await args.call(
+    "generate",
+    { prompt: "重绘", confirm: true },
+    pure.doc.token,
+  );
+  assert.equal(pureGen.status, 400);
+  assert.equal(
+    seen.some((s) => s.url.includes("/images/")),
+    false,
+  );
+
+  // 2. Dual-model mode: vision endpoint for analyze, edit endpoint for generate.
+  const dual = await args.call("test", {
+    service: "Volcengine",
+    model: "ep-edit-1",
+    visionModel: "ep-vision-1",
+    key: "ark-secret-123456",
+  });
+  assert.equal(dual.status, 200, dual.doc.error);
+  assert.equal(dual.doc.capabilities.imageGenerate, true);
+  seen.length = 0;
+  const dualAnalyze = await args.call(
+    "analyze",
+    { image: dataUrl, confirm: true },
+    dual.doc.token,
+  );
+  assert.equal(dualAnalyze.status, 200, dualAnalyze.doc.error);
+  assert.equal(
+    JSON.parse(
+      seen.find((s) => s.url.endsWith("/chat/completions")).init.body,
+    ).model,
+    "ep-vision-1",
+  );
+  const dualGen = await args.call(
+    "generate",
+    { prompt: "重绘", confirm: true },
+    dual.doc.token,
+  );
+  assert.equal(dualGen.status, 200, dualGen.doc.error);
+  const genReq = seen.find((s) => s.url.endsWith("/images/generations"));
+  assert.ok(genReq);
+  assert.equal(JSON.parse(genReq.init.body).model, "ep-edit-1");
+
+  // 3. OpenAI and Gemini with model:"" fall back to visionModel for probe.
+  seen.length = 0;
+  const oaEmpty = await args.call("test", {
+    service: "OpenAI",
+    model: "",
+    key: "sk-empty-model-123456",
+  });
+  assert.equal(oaEmpty.status, 200, oaEmpty.doc.error);
+  assert.ok(
+    seen.some(
+      (s) => s.url === "https://api.openai.com/v1/models/gpt-4o-mini",
+    ),
+    "OpenAI pure-vision probe must use visionModel",
+  );
+  assert.equal(oaEmpty.doc.capabilities.imageGenerate, false);
+
+  seen.length = 0;
+  const gmEmpty = await args.call("test", {
+    service: "Gemini",
+    model: "",
+    key: "AIzaSyEmptyModelSecret999",
+  });
+  assert.equal(gmEmpty.status, 200, gmEmpty.doc.error);
+  const gmProbe = seen.find(
+    (s) =>
+      s.url ===
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash",
+  );
+  assert.ok(gmProbe, "Gemini pure-vision probe must use visionModel");
+  assert.ok(gmProbe.init.headers["x-goog-api-key"]);
+  assert.equal(gmEmpty.doc.capabilities.imageGenerate, false);
+});
+
+test("DashScope supports deepseek vision presets with pure-vision guard", async (t) => {
+  const pngBytes = makeRealPng(16, 16);
+  const dataUrl = "data:image/png;base64," + pngBytes.toString("base64");
+  const analysisJson = JSON.stringify({
+    estimatedCols: 11,
+    estimatedRows: 7,
+    backgroundType: "grid_mat",
+    confidence: 0.8,
+  });
+  const seen = [];
+  const args = await startStudio(async (url, init = {}) => {
+    seen.push({ url, init });
+    if (url === "https://dashscope.aliyuncs.com/compatible-mode/v1/models") {
+      return Response.json({ data: [] });
+    }
+    if (
+      url ===
+      "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    ) {
+      return Response.json({
+        choices: [{ message: { content: analysisJson } }],
+      });
+    }
+    return Response.json({ error: "unexpected " + url }, { status: 404 });
+  });
+  t.after(() => args.server.close());
+
+  for (const visionModel of [
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1214",
+  ]) {
+    seen.length = 0;
+    const tested = await args.call("test", {
+      service: "DashScope",
+      model: "",
+      visionModel,
+      key: "sk-dash-deepseek-123456",
+    });
+    assert.equal(tested.status, 200, tested.doc.error);
+    assert.equal(tested.doc.visionModel, visionModel);
+    assert.equal(tested.doc.capabilities.imageGenerate, false);
+
+    seen.length = 0;
+    const analyzed = await args.call(
+      "analyze",
+      { image: dataUrl, confirm: true },
+      tested.doc.token,
+    );
+    assert.equal(analyzed.status, 200, analyzed.doc.error);
+    const chatReq = seen.find((s) => s.url.endsWith("/chat/completions"));
+    assert.ok(chatReq);
+    const chatBody = JSON.parse(chatReq.init.body);
+    assert.equal(chatBody.model, visionModel);
+    assert.deepEqual(chatBody.thinking, { type: "disabled" });
+    assert.equal(chatBody.max_tokens, 4096);
+    assert.equal(chatBody.messages[0].content[1].image_url.detail, "high");
+
+    seen.length = 0;
+    const gen = await args.call(
+      "generate",
+      { prompt: "重绘", confirm: true },
+      tested.doc.token,
+    );
+    assert.equal(gen.status, 400);
+    assert.equal(
+      seen.some((s) => s.url.includes("/images/") || s.url.includes("/aigc/")),
+      false,
+    );
+  }
+});
+
+test("invalid model IDs and unknown services are rejected and DeepSeek/Ark secrets are redacted", async (t) => {
+  let failWithSecret = "";
+  const args = await startStudio(async (url, init = {}) => {
+    if (failWithSecret && url.endsWith("/chat/completions")) {
+      throw new Error(`upstream rejected Bearer ${failWithSecret}`);
+    }
+    if (init.method === "GET")
+      return Response.json({ data: [], id: "ok" });
+    return Response.json({
+      choices: [{ message: { content: '{"estimatedCols":8,"estimatedRows":8}' } }],
+    });
+  });
+  t.after(() => args.server.close());
+
+  for (const [body, label] of [
+    [
+      {
+        service: "OpenAI",
+        model: "../bad",
+        visionModel: "gpt-4o-mini",
+        key: "sk-bad-model-123456",
+      },
+      "invalid image model",
+    ],
+    [
+      {
+        service: "DeepSeek",
+        model: "../bad",
+        key: "sk-bad-model-123456",
+      },
+      "invalid DeepSeek vision model",
+    ],
+    [
+      {
+        service: "OpenAI",
+        model: "",
+        visionModel: "../bad",
+        key: "sk-bad-model-123456",
+      },
+      "invalid vision model",
+    ],
+    [
+      {
+        service: "NoSuchService",
+        model: "",
+        key: "sk-unknown-service-123456",
+      },
+      "unknown service",
+    ],
+  ]) {
+    const res = await args.call("test", body);
+    assert.ok(
+      [400, 401].includes(res.status),
+      `${label} should be rejected, got ${res.status}`,
+    );
+  }
+
+  for (const [service, key] of [
+    ["DeepSeek", "sk-deepseek-leak-987654"],
+    ["Volcengine", "123e4567-e89b-12d3-a456-426614174000"],
+  ]) {
+    const tested = await args.call("test", {
+      service,
+      model: "",
+      ...(service === "DeepSeek" ? { visionModel: "deepseek-flash" } : {}),
+      key,
+    });
+    assert.equal(tested.status, 200, `${service} connect: ${tested.doc.error}`);
+    failWithSecret = key;
+    const res = await args.call(
+      "analyze",
+      {
+        image: "data:image/png;base64," + makeRealPng(16, 16).toString("base64"),
+        confirm: true,
+      },
+      tested.doc.token,
+    );
+    failWithSecret = "";
+    assert.equal(res.status, 502);
+    assert.ok(
+      !JSON.stringify(res.doc).includes(key),
+      `${service} response must not leak the API key`,
+    );
+    assert.match(res.doc.error, /REDACTED/);
+  }
 });

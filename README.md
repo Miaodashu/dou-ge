@@ -43,13 +43,15 @@ Node 20.20 或更新版本（纯 Node.js + 浏览器本地架构，无 Python �
 
 - **实拍还原工作台**：在「实拍还原」弹窗内直接配置 AI 服务（无需跳转）；支持「钉板垫板图（半成品）」与「已熨烫成品图」双模式，四角透视拉正、4× 放大镜、锁相采样圆点预览、`列/行 ±1` 实时微调、同屏半透明重叠 + 按住看原图核对，并可 1:1 挂载拉直原图进入像素编辑。
 - **本地优先与隐私分层**：本机自动锁相识别（`alignLatticePhase`）完全离线不上传；仅点击「AI 智能识别」（`POST /api/studio/analyze`）或「AI 修图」（原图正交重构）时，经用户二次确认才通过本机回环网关发往用户自配厂商，原图与密钥不落盘。无 API Key 时可复制动态格数咒语到豆包/即梦处理，再导入白底平涂图自动裁边落格。
-- **多厂商预设连接（BYOK）**：本地开发服务（`npm run dev`）挂载 `server/ai.mjs`，仅接受本机回环地址（`127.0.0.1` / `localhost`）同源调用。支持五大内置预设并分别选择图像重构模型与视觉分析模型：
+- **多厂商预设连接（BYOK）**：本地开发服务（`npm run dev`）挂载 `server/ai.mjs`，仅接受本机回环地址（`127.0.0.1` / `localhost`）同源调用。配置弹窗以「视觉分析模型（主）」置顶、「图像重绘模型（可选增强）」为次级项；DeepSeek 官方等纯视觉预设自动隐藏生图框，火山方舟 / 百炼等双能力厂商在生图预设首位提供「仅视觉分析（不启用重绘）」。支持六大内置预设：
   - **OpenAI**（`gpt-image-1` 支持参考图改绘、视觉 `gpt-4o-mini`）
   - **Google Gemini**（`gemini-2.5-flash-image`、视觉 `gemini-2.5-flash`）
-  - **火山方舟 · 豆包**（支持标准模型 ID、`ep-...` 推理接入点与视觉模型）
-  - **阿里百炼 · 通义**（图像重构与 `qwen-vl-max` / `qwen-vl-plus` 多模态视觉分析）
+  - **DeepSeek 官方**（纯视觉 `deepseek-flash` / `deepseek-v4-flash`，不提供图像生成接口）
+  - **火山方舟 · 豆包**（首推视觉 `deepseek-v4-1-flash-261214`，保留 `doubao-seed-1-6-vision-250815` / `doubao-1-5-vision-pro-32k-250115` 与 `ep-...` 接入点；重绘默认 `doubao-seededit-3-0-i2i-250628`，也可选择仅视觉分析）
+  - **阿里百炼 · 通义**（图像重构与 `qwen-vl-max` / `qwen-vl-plus` / `deepseek-v4.1-flash` / `deepseek-v4.1-flash-1214` 视觉分析，支持仅视觉分析模式）
   - **SiliconFlow · 硅基流动**（`Kwai-Kolors/Kolors`、视觉 `Qwen/Qwen2.5-VL-72B-Instruct`）
   - 也可在启动前通过环境变量 `DOUGE_IMAGE_BASE` 注入受信任的 HTTPS 兼容接口根地址。
+  - 纯视觉会话下 Stage A「AI 智能识别 / 视觉精校」与本机结构修补、外部白底图导入照常可用，Stage B「AI 修图」按钮自动禁用并提示切换支持重绘的模型；模型名含 `deepseek` 的视觉调用默认关闭深度思考（`thinking: { type: "disabled" }`）并在上游 400 时自动降级重试。
 - **密钥与安全边界**：
   - API Key **零落盘**：提交测试连接后输入框立即清空，密钥仅存于本机 Node 进程内存中（有效期 30 分钟，重启服务或点「清除配置」立即销毁，绝不写入浏览器存储、数据库或日志）；
   - 服务端内置 `server/security.mjs`：拦截私网/云元数据 IP 与 DNS 重绑定（防 SSRF）、强制厂商图片下载域名白名单、校验 PNG/JPEG/WebP 二进制帧头并拦截 `> 4096×4096` 像素解压炸弹与 SVG 脚本注入、全量报错密钥脱敏及单会话并发限流；`/api/studio/analyze` 返回的模型 JSON 经 `sanitizeVisionAnalysis` 逐字段白名单清洗与范围夹紧。

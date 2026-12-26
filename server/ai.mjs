@@ -161,30 +161,83 @@ export function aiService(request = fetch, options = {}) {
         !v ||
         !provider ||
         typeof v.key !== "string" ||
-        !/^\S{6,512}$/.test(v.key) ||
-        !validModelId(v.model)
+        !/^\S{6,512}$/.test(v.key)
       ) {
         return reply(401, { error: "请检查模型和密钥，或重新连接" });
       }
 
+      let resolvedModel = "";
+      let resolvedVisionModel = "";
       if (isTest) {
-        let visionModel = provider.defaultVisionModel || v.model;
-        if (
-          b.visionModel !== undefined &&
-          b.visionModel !== null &&
-          b.visionModel !== ""
-        ) {
-          if (!validModelId(b.visionModel)) {
+        const requestedModel =
+          typeof b.model === "string" ? b.model.trim() : "";
+        if (provider.visionOnly) {
+          const requestedVision =
+            (typeof b.visionModel === "string" && b.visionModel.trim()) ||
+            requestedModel ||
+            provider.defaultVisionModel ||
+            "";
+          if (!validModelId(requestedVision)) {
             return reply(400, { error: "视觉模型 ID 不合法" });
           }
-          visionModel = b.visionModel;
+          resolvedVisionModel = requestedVision;
+          resolvedModel = "";
+        } else {
+          if (
+            b.visionModel !== undefined &&
+            b.visionModel !== null &&
+            b.visionModel !== ""
+          ) {
+            if (!validModelId(b.visionModel)) {
+              return reply(400, { error: "视觉模型 ID 不合法" });
+            }
+            resolvedVisionModel = b.visionModel;
+          } else {
+            resolvedVisionModel =
+              provider.defaultVisionModel || requestedModel;
+          }
+          if (!validModelId(resolvedVisionModel)) {
+            return reply(400, { error: "请提供有效的视觉模型 ID" });
+          }
+          if (requestedModel) {
+            if (!validModelId(requestedModel)) {
+              return reply(400, { error: "模型 ID 不合法" });
+            }
+            resolvedModel = requestedModel;
+          } else {
+            resolvedModel = "";
+          }
         }
+      } else {
+        resolvedModel =
+          provider.visionOnly || typeof v.model !== "string" ? "" : v.model;
+        if (resolvedModel && !validModelId(resolvedModel)) {
+          return reply(401, { error: "请检查模型和密钥，或重新连接" });
+        }
+        if (
+          !resolvedModel &&
+          !validModelId(
+            typeof v.visionModel === "string" && v.visionModel
+              ? v.visionModel
+              : provider.defaultVisionModel || "",
+          )
+        ) {
+          return reply(401, { error: "视觉模型配置无效，请重新连接" });
+        }
+        resolvedVisionModel =
+          typeof v.visionModel === "string" && v.visionModel
+            ? v.visionModel
+            : provider.defaultVisionModel || resolvedModel;
+      }
+
+      if (isTest) {
         const lease = testGuard.acquire("local-probe");
         if (!lease.ok) return reply(429, { error: lease.reason });
         releaseGuard = lease.release;
         await provider.probe({
           apiKey: v.key,
-          model: v.model,
+          model: resolvedModel,
+          visionModel: resolvedVisionModel,
           request,
           signal: ctrl.signal,
         });
@@ -199,14 +252,15 @@ export function aiService(request = fetch, options = {}) {
         sessions.set(id, {
           key: v.key,
           service: v.service,
-          model: v.model,
-          visionModel,
+          model: resolvedModel,
+          visionModel: resolvedVisionModel,
           until: Date.now() + SESSION_TTL_MS,
         });
         return reply(200, {
           token: id,
-          visionModel,
-          capabilities: provider.capabilities(v.model),
+          model: resolvedModel,
+          visionModel: resolvedVisionModel,
+          capabilities: provider.capabilities(resolvedModel),
         });
       }
 
@@ -264,11 +318,11 @@ export function aiService(request = fetch, options = {}) {
           });
         }
         const visionModel =
-          typeof v.visionModel === "string" &&
-          v.visionModel &&
-          validModelId(v.visionModel)
-            ? v.visionModel
-            : provider.defaultVisionModel || v.model;
+          typeof resolvedVisionModel === "string" &&
+          resolvedVisionModel &&
+          validModelId(resolvedVisionModel)
+            ? resolvedVisionModel
+            : provider.defaultVisionModel || resolvedModel;
         if (!validModelId(visionModel)) {
           return reply(401, { error: "视觉模型配置无效，请重新连接" });
         }
@@ -300,6 +354,18 @@ export function aiService(request = fetch, options = {}) {
         b.prompt.length > 2200
       ) {
         return reply(400, { error: "请检查提示词并确认生成" });
+      }
+
+      const capabilities = provider.capabilities(resolvedModel);
+      if (
+        provider.visionOnly ||
+        !resolvedModel ||
+        capabilities.imageGenerate === false
+      ) {
+        return reply(400, {
+          error:
+            "当前连接为纯视觉分析模式，未启用图像重绘模型；如需 AI 修图请切换支持生图的模型",
+        });
       }
 
       // Optional negative prompt. Bounded because it is forwarded verbatim to
@@ -371,7 +437,7 @@ export function aiService(request = fetch, options = {}) {
 
       const out = await provider.generate({
         apiKey: v.key,
-        model: v.model,
+        model: resolvedModel,
         prompt: b.prompt.trim(),
         negativePrompt,
         strength,

@@ -1144,6 +1144,14 @@ export function BoardScan({
       );
       return;
     }
+    const pureVision =
+      svc.capabilities.imageGenerate === false || !svc.model;
+    if (pureVision) {
+      setRepairError(
+        "当前连接为纯视觉分析模式（未启用图像重绘模型），请切换支持改绘的模型。",
+      );
+      return;
+    }
     if (!svc.capabilities.referenceImage) {
       setRepairError("当前连接的模型不支持参考图修图，请切换支持改绘的模型。");
       return;
@@ -1388,6 +1396,9 @@ export function BoardScan({
   // --- render --------------------------------------------------------------
   const svc = currentAIService();
   void svcTick;
+  const visionOnlySession =
+    svc.connected &&
+    (svc.capabilities.imageGenerate === false || !svc.model);
   const gridNode = (
     <div
       className="scan-grid"
@@ -1449,7 +1460,9 @@ export function BoardScan({
         <div className="scan-ai-bar">
           <span className="scan-hint" role="status">
             {svc.connected
-              ? `已连接：${svc.name} · 视觉 ${svc.visionModel}`
+              ? `已连接：${svc.name} · 视觉 ${svc.visionModel}${
+                  visionOnlySession ? "（纯视觉分析）" : ""
+                }`
               : "未连接 AI · 离线仍可用本机自动锁相"}
           </span>
           {canConfigureAI && (
@@ -1967,7 +1980,7 @@ export function BoardScan({
                 type="button"
                 className="line5"
                 onClick={runRepair}
-                disabled={busy || !warpedUrl}
+                disabled={busy || !warpedUrl || visionOnlySession}
               >
                 {busy
                   ? "AI 修图中…"
@@ -2005,13 +2018,17 @@ export function BoardScan({
                 </button>
               )}
               <span className="scan-hint">
-                {repaired
-                  ? repairKind === "local"
-                    ? "已在本机补洞、折叠近色；不联网，可随时撤销"
-                    : repaired.fellBack
-                      ? "AI 结果不如本地识别，已保留本地豆稿；可再试一次"
-                      : `已按 AI 结果重排豆稿${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
-                  : "本机结构修补免费离线；AI 修图需连接服务并可能计费"}
+                {visionOnlySession
+                  ? visionAnalysis
+                    ? "当前连接为纯视觉模型，已完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"
+                    : "当前连接为纯视觉模型，可点击「AI 视觉精校」完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"
+                  : repaired
+                    ? repairKind === "local"
+                      ? "已在本机补洞、折叠近色；不联网，可随时撤销"
+                      : repaired.fellBack
+                        ? "AI 结果不如本地识别，已保留本地豆稿；可再试一次"
+                        : `已按 AI 结果重排豆稿${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
+                    : "本机结构修补免费离线；AI 修图需连接服务并可能计费"}
               </span>
             </div>
             {repairError && (
