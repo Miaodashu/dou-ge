@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildSync } from "esbuild";
+import { build, buildSync } from "esbuild";
 import { indexedDB } from "fake-indexeddb";
 globalThis.indexedDB = indexedDB;
 const code = buildSync({
@@ -253,13 +253,24 @@ test("stockedPaletteIds, perceptual shortage substitute, and extended config per
 });
 
 async function bundleStudio(entry) {
-  const { outputFiles } = buildSync({
+  const { outputFiles } = await build({
     entryPoints: [entry],
     format: "esm",
     bundle: true,
     write: false,
     jsx: "automatic",
     loader: { ".css": "empty" },
+    plugins: [
+      {
+        name: "external-react-singleton",
+        setup(b) {
+          b.onResolve({ filter: /^(react|react-dom)(\/.*)?$/ }, (args) => ({
+            path: import.meta.resolve(args.path),
+            external: true,
+          }));
+        },
+      },
+    ],
   });
   return import(
     "data:text/javascript;base64," +
@@ -644,4 +655,48 @@ test("scan tuning reuses an identical solution and refreshes only affected input
   });
   assert.notEqual(masked.features, tuned.features);
   assert.equal(first.features, geometry.features);
+});
+
+test("AC-07: fx wrappers degrade cleanly without WebGL or DOM globals in Node", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const fx = await bundleStudio("src/studio/fx.tsx");
+  assert.equal(fx.probeWebGLAvailable(), false);
+
+  // Inactive stage loader renders nothing at all
+  assert.equal(
+    renderToStaticMarkup(
+      React.createElement(fx.PixelMosaicStageLoader, {
+        active: false,
+        label: "正在生成…",
+      }),
+    ),
+    "",
+  );
+
+  // Active stage loader renders static fallback + status label without throwing
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(fx.PixelMosaicStageLoader, {
+      active: true,
+      label: "正在生成豆稿…",
+      orbState: "shaping",
+    }),
+  );
+  assert.match(activeHtml, /data-fx-loader="active"/);
+  assert.match(activeHtml, /data-fx-fallback="true"/);
+  assert.match(activeHtml, /正在生成豆稿…/);
+  assert.ok(
+    !/role="status"/.test(activeHtml),
+    "loader overlay must not emit duplicate role=status",
+  );
+
+  // BeamAction & BeamPanel preserve child button semantics without browser globals
+  const btnHtml = renderToStaticMarkup(
+    React.createElement(
+      fx.BeamAction,
+      { active: true, fullWidth: true },
+      React.createElement("button", { type: "button" }, "AI 补丁精修"),
+    ),
+  );
+  assert.match(btnHtml, /AI 补丁精修/);
 });

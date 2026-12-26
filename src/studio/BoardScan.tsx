@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { Popup } from "./common";
 import {
   loadImage,
@@ -21,6 +29,7 @@ import {
   type QuadCorners,
 } from "../algorithm/board-scan";
 import { defaultQuadCorners } from "../algorithm/homography";
+import { buildSuspectMask } from "../algorithm/draft-repair";
 import {
   ScanUploadStep,
   ScanKindPicker,
@@ -42,7 +51,13 @@ import {
 } from "./scan/scan-geometry";
 import { paletteCodes, paletteHex } from "../algorithm/color";
 import { rotateRgba90Clockwise } from "../algorithm/image-rotate";
-import { AI, callAI, canConfigureAI, currentAIService, onAIServiceChange } from "./AI";
+import {
+  AI,
+  callAI,
+  canConfigureAI,
+  currentAIService,
+  onAIServiceChange,
+} from "./AI";
 import { GridSizeBar } from "./GridSizeBar";
 import {
   OrthoGridCalibrator,
@@ -54,25 +69,19 @@ import {
 } from "./OrthoGridCalibrator";
 import { PreselectedPaletteBar } from "./PreselectedPaletteBar";
 import {
+  applyGridPatches,
   gridFromRepairedImages,
   localRepair,
+  renderPatchReferencePair,
   repairFactsFrom,
   repairRequest,
+  type GridPatchItem,
   type RepairOutcome,
+  type RepairScope,
 } from "./scan-repair-ai";
 import { repairPromptFor } from "./prompt-registry";
+import { BeamAction, PixelMosaicStageLoader } from "./fx";
 import "./board-scan.css";
-
-// Guided reverse-engineering of a photographed bead board.
-//
-// The scanner itself (src/algorithm/board-scan.ts) is pure maths and deliberately
-// knows nothing about where the board is. Automatic corner detection exists but is
-// only trustworthy on a clean top-down shot, and the bead pitch has a real 1x/2x
-// ambiguity because a bead's hole and the gap between beads both read as dark
-// minima. Rather than pretend either can be solved blind, this screen makes the
-// user part of the loop: they place the four corners and pick the board size, and
-// the algorithm then does the parts it is genuinely good at -- rectification,
-// per-cell sampling, occupancy, shading flattening and palette mapping.
 
 // Downscale a data URL so the request body stays under the gateway's image
 // limit. Returns the original URL when it already fits or Canvas is unavailable.
@@ -87,6 +96,7 @@ async function limitImageDataUrl(
 }
 
 type Step = 1 | 2 | 3;
+type MobileSection = "all" | "grid" | "palette" | "repair";
 
 type VisionColor = {
   name?: string;
@@ -141,6 +151,7 @@ export function BoardScan({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [patching, setPatching] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [, setSvcTick] = useState(0);
   const [visionAnalysis, setVisionAnalysis] = useState<VisionAnalysis | null>(
@@ -176,7 +187,14 @@ export function BoardScan({
   const [anchors, setAnchors] = useState<AnchorCalibration[]>([]);
   const [pickMode, setPickMode] = useState<PickMode>("none");
   const [anchorColor, setAnchorColor] = useState("H1");
-  const [repairKind, setRepairKind] = useState<"ai" | "local" | null>(null);
+  const [repairKind, setRepairKind] = useState<
+    "ai" | "ai_patch" | "local" | null
+  >(null);
+  const [repairScope, setRepairScope] =
+    useState<RepairScope>("local_guarded");
+  const [compareStage, setCompareStage] = useState<"after" | "before">("after");
+  const [highlightDiff, setHighlightDiff] = useState(true);
+  const [mobileSection, setMobileSection] = useState<MobileSection>("all");
   const [showGridLines, setShowGridLines] = useState(true);
   const [confirmedPaletteIds, setConfirmedPaletteIds] = useState<number[]>([]);
   const [aiDefaultPaletteIds, setAiDefaultPaletteIds] = useState<number[]>([]);
@@ -213,6 +231,7 @@ export function BoardScan({
     activeTask.current = null;
     setBusy(false);
     setAnalyzing(false);
+    setPatching(false);
     setExternalBusy(false);
     setRepairError("");
   }, []);
@@ -223,8 +242,11 @@ export function BoardScan({
     const epoch = currentAIService().epoch;
     const ctrl = new AbortController();
     activeTask.current = ctrl;
-    const live = () => activeTask.current === ctrl && !ctrl.signal.aborted &&
-      scanGenRef.current === generation && currentAIService().epoch === epoch;
+    const live = () =>
+      activeTask.current === ctrl &&
+      !ctrl.signal.aborted &&
+      scanGenRef.current === generation &&
+      currentAIService().epoch === epoch;
     return {
       signal: ctrl.signal,
       live,
@@ -233,6 +255,7 @@ export function BoardScan({
         activeTask.current = null;
         setBusy(false);
         setAnalyzing(false);
+        setPatching(false);
         setExternalBusy(false);
       },
     };
@@ -330,9 +353,13 @@ export function BoardScan({
       setManualInpaintRegions([]);
       setDraftInpaintBox(null);
       setOverlay("overlay");
+      setMobileSection("all");
+      setCompareStage("after");
       if (sizeValid) setStep(2);
     } catch (err) {
-      if (task.live()) setError(err instanceof Error ? err.message : "无法读取这张图片");
+      if (task.live()) {
+        setError(err instanceof Error ? err.message : "无法读取这张图片");
+      }
     } finally {
       task.finish();
     }
@@ -353,9 +380,6 @@ export function BoardScan({
     });
   }
 
-  // Rotate the decoded pixels clockwise and re-centre the corner handles for the
-  // new dimensions. A phone shot held sideways lands 90° off often enough that
-  // dragging four corners by hand is otherwise the main reason people give up.
   function rotatePhoto() {
     if (!pixels) return;
     invalidate();
@@ -383,6 +407,7 @@ export function BoardScan({
     setPickMode("none");
     setRepaired(null);
     setRepairKind(null);
+    setCompareStage("after");
     setRepairError("");
   }
 
@@ -394,6 +419,47 @@ export function BoardScan({
     ],
     [visionAnalysis, manualInpaintRegions],
   );
+
+  const retune = useCallback(() => {
+    invalidate();
+    setRepaired(null);
+    setRepairKind(null);
+    setCompareStage("after");
+  }, [invalidate]);
+
+  const allowed = stockOnly ? stockedIds : undefined;
+  const activePoolIds =
+    useConfirmedPalette && confirmedPaletteIds.length
+      ? confirmedPaletteIds
+      : undefined;
+  const effectiveRepairAllowed = useMemo(() => {
+    if (allowed && activePoolIds) {
+      const inter = activePoolIds.filter((id) => allowed.includes(id));
+      return inter.length ? inter : allowed;
+    }
+    return allowed ?? (activePoolIds ? [...activePoolIds] : undefined);
+  }, [allowed, activePoolIds]);
+
+  const confirmedColorLabels = useMemo(() => {
+    if (!effectiveRepairAllowed || effectiveRepairAllowed.length === 0) {
+      return undefined;
+    }
+    return effectiveRepairAllowed
+      .map((id) => {
+        const code = paletteCodes[id];
+        const hex = paletteHex[id];
+        return code && hex ? `${code} ${hex.toUpperCase()}` : "";
+      })
+      .filter(Boolean);
+  }, [effectiveRepairAllowed]);
+
+  const stockKey = allowed?.join(",");
+  const latestAllowed = useRef(allowed);
+  useLayoutEffect(() => {
+    if (latestAllowed.current?.join(",") !== stockKey) retune();
+    latestAllowed.current = allowed;
+  }, [allowed, stockKey, retune]);
+  const maxColors = limitColors ? 12 : undefined;
 
   function scanOptions(
     vision: VisionAnalysis | null,
@@ -504,6 +570,7 @@ export function BoardScan({
       setPickMode("none");
       setRepaired(null);
       setRepairKind(null);
+      setCompareStage("after");
       setRepairError("");
       setCachedScan(next);
       if (goStep3) setStep(3);
@@ -569,8 +636,6 @@ export function BoardScan({
     }
   }
 
-  // Estimate the true lattice count from the current rectified quad using the
-  // phase-locking solver, so a wrong initial guess can be corrected offline.
   function autoLockSize(snapCalibration = false) {
     if (!pixels || !corners) return;
     invalidate();
@@ -801,36 +866,13 @@ export function BoardScan({
         keepManualRegions: step === 3,
       });
     } catch (e) {
-      if (task.live()) setRepairError(e instanceof Error ? e.message : "AI 视觉分析失败");
+      if (task.live()) {
+        setRepairError(e instanceof Error ? e.message : "AI 视觉分析失败");
+      }
     } finally {
       task.finish();
     }
   }
-
-  const retune = useCallback(() => {
-    invalidate();
-    setRepaired(null);
-    setRepairKind(null);
-  }, [invalidate]);
-  const allowed = stockOnly ? stockedIds : undefined;
-  const activePoolIds =
-    useConfirmedPalette && confirmedPaletteIds.length
-      ? confirmedPaletteIds
-      : undefined;
-  const effectiveRepairAllowed = useMemo(() => {
-    if (allowed && activePoolIds) {
-      const inter = activePoolIds.filter((id) => allowed.includes(id));
-      return inter.length ? inter : allowed;
-    }
-    return allowed ?? (activePoolIds ? [...activePoolIds] : undefined);
-  }, [allowed, activePoolIds]);
-  const stockKey = allowed?.join(",");
-  const latestAllowed = useRef(allowed);
-  useLayoutEffect(() => {
-    if (latestAllowed.current?.join(",") !== stockKey) retune();
-    latestAllowed.current = allowed;
-  }, [allowed, stockKey, retune]);
-  const maxColors = limitColors ? 12 : undefined;
 
   // Re-resolve instantly from cached CellFeature[] when Step 3 tuning controls change.
   useEffect(() => {
@@ -872,18 +914,50 @@ export function BoardScan({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   ]);
 
-  // Only explicit tuning changes discard a repaired candidate.
-  const previewGrid = repaired?.grid ?? result?.grid ?? null;
-  const previewCells = sizeValid && previewGrid?.length === cols * rows ? previewGrid : null;
+  const suspectInfo = useMemo(() => {
+    if (!result) return null;
+    return buildSuspectMask({
+      grid: result.grid,
+      w: cols,
+      h: rows,
+      lowConfidenceCells: result.lowConfidenceCells,
+      inpaintedWatermarkCells: watermarkRepair
+        ? result.inpaintedWatermarkCells
+        : undefined,
+      watermarkRegions: watermarkRepair ? mergedWatermarkRegions : undefined,
+      emptySeeds,
+      anchors,
+      bufferRadius: 1,
+    });
+  }, [
+    result,
+    cols,
+    rows,
+    watermarkRepair,
+    mergedWatermarkRegions,
+    emptySeeds,
+    anchors,
+  ]);
+
+  // Committed draft vs visual stage preview (which allows temporary before/after compare).
+  const commitGrid = repaired?.grid ?? result?.grid ?? null;
+  const commitCells =
+    sizeValid && commitGrid?.length === cols * rows ? commitGrid : null;
+  const stageGrid =
+    repaired && compareStage === "before"
+      ? (result?.grid ?? repaired.grid)
+      : commitGrid;
+  const stageCells =
+    sizeValid && stageGrid?.length === cols * rows ? stageGrid : null;
 
   const countsByColor = useMemo(() => {
     const m = new Map<number, number>();
-    if (!previewCells) return m;
-    for (const v of previewCells) {
+    if (!commitCells) return m;
+    for (const v of commitCells) {
       if (v >= 0) m.set(v, (m.get(v) ?? 0) + 1);
     }
     return m;
-  }, [previewCells]);
+  }, [commitCells]);
 
   const occupied = useMemo(() => {
     if (repaired) {
@@ -900,42 +974,142 @@ export function BoardScan({
   const lowConf = repaired ? 0 : (result?.lowConfidenceCells.length ?? 0);
   const colorsUsed = countsByColor.size;
 
-  // --- AI repair -----------------------------------------------------------
-  //
-  // Only offered once the user has a draft to compare against, and only when the
-  // local AI bridge is reachable. The model gets the rectified photo plus the
-  // prompt built from the *current* reading, so it repairs this chart rather
-  // than redrawing the subject.
-  //
-  // Three deliberate choices here:
-  //
-  //   1. The prompt comes from `prompt-registry`, not from a literal, so it is
-  //      unit-tested and adapts to board size, fill ratio and board kind.
-  //   2. Two samples are requested and the better `craftScore` wins. A single
-  //      draw fails unpredictably (same prompt, different result), and asking the
-  //      user to retry by hand is worse than sampling twice.
-  //   3. A failed call still yields a draft: `localRepair` runs instead. The
-  //      photo-to-chart feature must not depend on the network to produce
-  //      something the user can build.
   function candidateError(grid: readonly number[]) {
-    if (!sizeValid || grid.length !== cols * rows) return "格数与尺寸不一致，请重新识别";
+    if (!sizeValid || grid.length !== cols * rows) {
+      return "格数与尺寸不一致，请重新识别";
+    }
     const ids = new Set(grid.filter((id) => id >= 0));
-    if (maxColors && ids.size > maxColors) return "颜色超过限色上限，请重新识别";
+    if (maxColors && ids.size > maxColors) {
+      return "颜色超过限色上限，请重新识别";
+    }
     const current = latestAllowed.current;
     if (stockOnly && (!current || [...ids].some((id) => !current.includes(id))))
       return "库存色号不足或已变化，请重新识别或取消仅用有货色号";
     return "";
   }
 
-  function acceptCandidate(outcome: RepairOutcome, kind: "ai" | "local") {
+  function acceptCandidate(
+    outcome: RepairOutcome,
+    nextKind: "ai" | "ai_patch" | "local",
+  ) {
     const problem = candidateError(outcome.grid);
     if (problem) return setRepairError(problem);
+    setCompareStage("after");
+    setHighlightDiff(true);
     setRepaired(outcome);
-    setRepairKind(kind);
+    setRepairKind(nextKind);
+  }
+
+  async function runPatch() {
+    if (!warpedUrl || !result || busy || analyzing || patching) return;
+    const svc = currentAIService();
+    if (!svc.connected || svc.capabilities.visionAnalyze === false) {
+      setRepairError("请先连接支持视觉分析的 AI 服务");
+      return;
+    }
+    const pinnedEpoch = svc.epoch;
+    if (
+      !confirm(
+        `将向 ${svc.name}（${svc.visionModel}）发送带行列标尺的实拍图与当前豆稿进行 AI 补丁精修，可能产生费用。确认调用？`,
+      )
+    ) {
+      return;
+    }
+
+    const hadPrevious = !!repaired;
+    const task = beginTask();
+    setPatching(true);
+    setRepairError("");
+    try {
+      const { warpedImage, draftImage } = await renderPatchReferencePair({
+        warpedUrl,
+        grid: result.grid,
+        cols,
+        rows,
+        suspectMask:
+          repairScope === "local_guarded" ? suspectInfo?.mask : undefined,
+      });
+      if (!task.live()) return;
+
+      const allowedPalette =
+        effectiveRepairAllowed && effectiveRepairAllowed.length > 0
+          ? effectiveRepairAllowed.map((id) => ({
+              code: paletteCodes[id],
+              hex: paletteHex[id],
+            }))
+          : undefined;
+
+      const coreSet = new Set(suspectInfo?.coreCells ?? []);
+      const orderedSuspects = suspectInfo
+        ? [
+            ...suspectInfo.coreCells,
+            ...suspectInfo.suspectCells.filter((i) => !coreSet.has(i)),
+          ]
+        : [];
+      const suspectCells = orderedSuspects.slice(0, 240).map((idx) => {
+        const gx = idx % cols;
+        const gy = (idx - gx) / cols;
+        const id = result.grid[idx];
+        return {
+          col: gx + 1,
+          row: gy + 1,
+          currentCode: id >= 0 ? (paletteCodes[id] ?? "EMPTY") : "EMPTY",
+        };
+      });
+
+      const out = await callAI(
+        "patch",
+        {
+          confirm: true,
+          scanKind: kind,
+          cols,
+          rows,
+          warpedImage,
+          draftImage,
+          allowedPalette,
+          suspectCells,
+        },
+        task.signal,
+        pinnedEpoch,
+      );
+      if (!task.live()) return;
+
+      const rawPatches = Array.isArray((out as { patches?: unknown }).patches)
+        ? (out as { patches: GridPatchItem[] }).patches
+        : [];
+      const outcome = applyGridPatches(rawPatches, {
+        cols,
+        rows,
+        grid: result.grid,
+        allowedPaletteIds: effectiveRepairAllowed,
+        suspectMask: suspectInfo?.mask,
+        repairScope,
+      });
+      if (outcome.fellBack) {
+        if (!hadPrevious) {
+          setRepaired(null);
+          setRepairKind(null);
+        }
+        setRepairError(
+          outcome.reason ?? "AI 未发现需修改的可疑格，已保留当前豆稿",
+        );
+      } else {
+        acceptCandidate(outcome, "ai_patch");
+      }
+    } catch (e) {
+      if (!task.live()) return;
+      if (!hadPrevious) {
+        setRepaired(null);
+        setRepairKind(null);
+      }
+      setRepairError(e instanceof Error ? e.message : "AI 补丁精修失败");
+    } finally {
+      task.finish();
+    }
   }
 
   async function runRepair() {
-    if (!warpedUrl || !result || busy) return;
+    if (!warpedUrl || !result || busy || analyzing || patching) return;
     const svc = currentAIService();
     if (!svc.connected || svc.capabilities.referenceImage !== true) {
       setRepairError("请连接支持参考图修图的模型");
@@ -951,11 +1125,14 @@ export function BoardScan({
     )
       return;
 
-    const hadLocal = repairKind === "local" && !!repaired;
+    const hadLocal =
+      (repairKind === "local" || repairKind === "ai_patch") && !!repaired;
     const task = beginTask();
     setBusy(true);
     try {
-      const sendUrl = await limitImageDataUrl(warpedUrl, 1024).catch(() => warpedUrl);
+      const sendUrl = await limitImageDataUrl(warpedUrl, 1024).catch(
+        () => warpedUrl,
+      );
       if (!task.live()) return;
       const facts = repairFactsFrom({
         cols,
@@ -964,12 +1141,15 @@ export function BoardScan({
         lowConfidence: result.lowConfidenceCells.length,
         kind,
         stockOnly,
+        confirmedColors: confirmedColorLabels,
       });
       const prompt = repairPromptFor({
         ...facts,
-        dominantColors: visionAnalysis?.dominantColors
-          ?.map((c) => [c.name, c.mardCode, c.hex].filter(Boolean).join(" "))
-          .filter(Boolean),
+        dominantColors: confirmedColorLabels
+          ? undefined
+          : visionAnalysis?.dominantColors
+              ?.map((c) => [c.name, c.mardCode, c.hex].filter(Boolean).join(" "))
+              .filter(Boolean),
       });
       const body = repairRequest(prompt, sendUrl, {
         flatten: !svc.capabilities.negativePrompt,
@@ -991,12 +1171,18 @@ export function BoardScan({
         }
       }
       const outcome = await gridFromRepairedImages(images, {
-        warped: sendUrl, cols, rows, grid: result.grid,
-        allowedPaletteIds: effectiveRepairAllowed, maxColors,
+        warped: sendUrl,
+        cols,
+        rows,
+        grid: result.grid,
+        allowedPaletteIds: effectiveRepairAllowed,
+        maxColors,
+        suspectMask: suspectInfo?.mask,
+        repairScope,
         failureReason: failure || undefined,
       });
       if (!task.live()) return;
-      if (!outcome.image) {
+      if (!outcome.image || outcome.fellBack) {
         if (!hadLocal) {
           setRepaired(null);
           setRepairKind(null);
@@ -1004,7 +1190,6 @@ export function BoardScan({
         setRepairError(outcome.reason ?? "AI 修图未生效，已保留本地识别结果");
       } else {
         acceptCandidate(outcome, "ai");
-        if (outcome.fellBack && outcome.reason) setRepairError(outcome.reason);
       }
     } catch (e) {
       if (!task.live()) return;
@@ -1018,22 +1203,22 @@ export function BoardScan({
     }
   }
 
-  // Pure local structural repair: fill interior holes and fold near-duplicate
-  // colours. It needs no API key and no network, so it is a first-class action
-  // rather than a hidden fallback behind a failed AI call.
   function runLocalRepair() {
     if (!result) return;
     invalidate();
-    acceptCandidate(localRepair({
-      warped: warpedUrl, cols, rows, grid: result.grid,
-      allowedPaletteIds: effectiveRepairAllowed, maxColors,
-    }), "local");
+    acceptCandidate(
+      localRepair({
+        warped: warpedUrl,
+        cols,
+        rows,
+        grid: result.grid,
+        allowedPaletteIds: effectiveRepairAllowed,
+        maxColors,
+      }),
+      "local",
+    );
   }
 
-  // External no-key loop: the user pastes the spell into a chat app, saves the
-  // flat chart, and imports it here. White margins are trimmed by the sampler
-  // and the baseline gate is bypassed (baseline 0) because the user explicitly
-  // chose this chart.
   async function importExternalChart(file: File | undefined) {
     if (!file || !result) return;
     try {
@@ -1050,7 +1235,11 @@ export function BoardScan({
     const task = beginTask();
     setExternalBusy(true);
     try {
-      const rawUrl = await readFileAsDataUrl(file, "无法读取这张图片", task.signal);
+      const rawUrl = await readFileAsDataUrl(
+        file,
+        "无法读取这张图片",
+        task.signal,
+      );
       if (!task.live()) return;
       const url = await limitImageDataUrl(rawUrl, 2048);
       if (!task.live()) return;
@@ -1061,6 +1250,8 @@ export function BoardScan({
         grid: result.grid,
         allowedPaletteIds: effectiveRepairAllowed,
         maxColors,
+        repairScope: "full_redraw",
+        alignToReference: false,
         baselineScore: 0,
       });
       if (!task.live()) return;
@@ -1102,19 +1293,36 @@ export function BoardScan({
       ? getOrthoBase()
       : null;
   const visionOnlySession =
-    svc.connected && svc.capabilities.referenceImage !== true &&
+    svc.connected &&
+    svc.capabilities.referenceImage !== true &&
     (svc.capabilities.imageGenerate === false || !svc.model);
   const repairDisabledReason = !svc.connected
     ? "请先连接支持参考图的 AI 服务"
     : svc.capabilities.referenceImage !== true
       ? "当前模型不支持参考图修图，请切换支持改绘的模型"
       : "";
-  const gridNode = previewCells && (
+  const patchDisabledReason = !svc.connected
+    ? "请先连接 AI 服务"
+    : svc.capabilities.visionAnalyze === false
+      ? "当前服务不支持视觉分析"
+      : "";
+
+  const activeDiffCells =
+    repaired && highlightDiff && compareStage === "after"
+      ? repaired.changedCells
+      : undefined;
+
+  const gridNode = stageCells && (
     <ScanReviewGrid
-      previewCells={previewCells}
+      previewCells={stageCells}
       cols={cols}
       rows={rows}
-      lowConfidenceCells={repaired ? undefined : result?.lowConfidenceCells}
+      lowConfidenceCells={
+        repaired && compareStage === "after"
+          ? undefined
+          : result?.lowConfidenceCells
+      }
+      diffCells={activeDiffCells}
       emptySeeds={emptySeeds}
       anchors={anchors}
       spotlightId={spotlightId}
@@ -1135,519 +1343,753 @@ export function BoardScan({
       }}
     />
   );
+
+  const stageAspectVars = {
+    "--scan-cols": cols,
+    "--scan-rows": rows,
+  } as CSSProperties;
+
   return (
     <>
-    <Popup title="实拍还原" close={close} wide>
-      <>
-      <div className="scan5">
-        <div className="scan-ai-bar">
-          <span className="scan-hint" role="status">
-            {svc.connected
-              ? `已连接：${svc.name} · 视觉 ${svc.visionModel}${
-                  visionOnlySession ? "（纯视觉分析）" : ""
-                }`
-              : "未连接 AI · 离线仍可用本机自动锁相"}
-          </span>
-          {canConfigureAI && (
-            <button
-              type="button"
-              className="line5"
-              onClick={openConfig}
-            >
-              配置 AI 服务
-            </button>
-          )}
-        </div>
-        {error && (
-          <p className="scan-error" role="alert">
-            {error}
-          </p>
-        )}
-
-        {!sizeValid && <p className="scan-error" role="alert">宽高必须是 4 到 128 的整数</p>}
-        {initialSize && (initialSize.w !== cols || initialSize.h !== rows ||
-          (specLocked && specChoice !== spec)) && (
-          <p className="scan-hint">尺寸改变或已扣库后改规格将另存为新作品，保留原稿。</p>
-        )}
-        {step === 1 && (
-          <ScanUploadStep
-            kind={kind}
-            changeKind={changeKind}
-            busy={busy}
-            hasPhoto={!!pixels}
-            sizeValid={sizeValid}
-            cols={cols}
-            rows={rows}
-            specChoice={specChoice}
-            pick={pick}
-            onContinue={() => setStep(2)}
-            onSize={(w, h) => {
-              invalidate();
-              setSizeTouched(true);
-              setCols(w);
-              setRows(h);
-              setSpecChoice(specForSize(w, h));
-            }}
-            onSpec={(next) => {
-              invalidate();
-              setSpecChoice(next);
-            }}
-          />
-        )}
-
-        {step === 2 && pixels && (
-          <section className="scan-step">
-            <h3>2　对齐四个角</h3>
-            <div className="scan-row">
-              <ScanKindPicker kind={kind} changeKind={changeKind} />
-              <div className="scan-chips" role="group" aria-label="对齐视图">
-                <button
-                  type="button"
-                  aria-pressed={step2View === "quad"}
-                  onClick={() => setStep2View("quad")}
-                >
-                  四角透视框选
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={step2View === "ortho"}
-                  disabled={!validQuad}
-                  onClick={() => validQuad && setStep2View("ortho")}
-                >
-                  正视角调网格
-                </button>
-              </div>
-            </div>
-            <p className="scan-hint">
-              {step2View === "quad"
-                ? "把四个控制点拖到板子的四个角上（按左上、右上、右下、左下），再切「正视角调网格」可像平面图纸一样直接拖四边与查看首尾 5×5 放大镜。"
-                : "照片已按四角拉成正视角平面：拖动蓝色四边或框内平移网格，观察左上/右下双联放大镜使首尾圆豆同时居中。"}
-            </p>
-            {step2View === "quad" ? (
-              <ScanQuadCanvas
-                pixels={pixels}
-                corners={corners}
-                cols={cols}
-                rows={rows}
-                calibration={calibration}
-                validQuad={validQuad}
-                sizeValid={sizeValid}
-                setProjectionFailed={setProjectionFailed}
-                onMove={moveCorner}
-              />
-            ) : (
-              orthoStageData && (
-                <OrthoGridCalibrator
-                  orthoUrl={orthoStageData.url}
-                  orthoPixels={orthoStageData}
-                  cols={cols}
-                  rows={rows}
-                  calibration={calibration}
-                  onChange={setCalibration}
-                  onCommit={commitOrthoCalibration}
-                  onSnapLattice={() => autoLockSize(true)}
-                />
-              )
-            )}
-            {!aligned && (
-              <p className="scan-error" role="alert">请调整四角，按顺时针围成有足够面积的凸四边形，避免重叠或交叉。</p>
-            )}
-            <p className="scan-hint">
-              {corners
-                ? corners
-                    .map(
-                      (c, i) =>
-                        `${CORNER_LABELS[i]} (${Math.round(c.x)}, ${Math.round(c.y)})`,
-                    )
-                    .join("　")
-                : ""}
-            </p>
-            <GridSizeBar
-              cols={cols}
-              rows={rows}
-              onCommit={commitGridSize}
-              onAutoLock={() => autoLockSize(false)}
-              autoLockDisabled={busy || analyzing || !aligned}
-            />
-            {repairError && <p className="scan-error" role="alert">{repairError}</p>}
-            {analyzing && (
-              <div className="scan-repair">
-                <button type="button" className="line5" onClick={invalidate}>
-                  取消分析
-                </button>
-                <span className="scan-hint">
-                  正在识别主体框、行列格数、水印与本征色盘，可取消等待。
-                </span>
-              </div>
-            )}
-            {visionAnalysis && (
-              <p className="scan-hint">
-                AI 先验：
-                {visionAnalysis.estimatedCols && visionAnalysis.estimatedRows
-                  ? `约 ${visionAnalysis.estimatedCols} × ${visionAnalysis.estimatedRows} 格`
-                  : "完成"}
-                {visionAnalysis.backgroundType
-                  ? ` · 背景 ${visionAnalysis.backgroundType}`
-                  : ""}
-                {visionAnalysis.dominantColors?.length
-                  ? ` · 主色 ${visionAnalysis.dominantColors
-                      .map((c) => c.mardCode || c.hex || c.name)
-                      .filter(Boolean)
-                      .join("、")}`
-                  : ""}
-              </p>
-            )}
-            <div className="scan-actions">
-              <button
-                type="button"
-                className="line5"
-                onClick={() => {
-                  invalidate();
-                  setStep(1);
-                }}
-              >
-                上一步
-              </button>
-              <button
-                type="button"
-                className="line5"
-                onClick={rotatePhoto}
-                disabled={busy}
-              >
-                顺时针旋转 90°
-              </button>
-              {svc.connected ? (
-                <>
-                  <button
-                    type="button"
-                    className="line5"
-                    onClick={runScan}
-                    disabled={busy || !aligned}
-                  >
-                    {busy ? "识别中…" : "开始识别"}
-                  </button>
-                  <button
-                    type="button"
-                    className="solid5"
-                    onClick={runAnalyze}
-                    disabled={busy || analyzing || !aligned}
-                  >
-                    {analyzing ? "视觉分析中…" : "AI 智能识别"}
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="line5"
-                    onClick={runAnalyze}
-                    disabled={busy || analyzing || !aligned}
-                  >
-                    {analyzing ? "视觉分析中…" : "AI 智能识别"}
-                  </button>
-                  <button
-                    type="button"
-                    className="solid5"
-                    onClick={runScan}
-                    disabled={busy || !aligned}
-                  >
-                    {busy ? "识别中…" : "开始识别"}
-                  </button>
-                </>
-              )}
-            </div>
-          </section>
-        )}
-
-        {step === 3 && result && previewCells && (
-          <section className="scan-step">
-            <h3>3　核对豆稿</h3>
-            <div className="scan-toggle" role="group" aria-label="对照方式">
-              {(
-                [
-                  ["overlay", "叠图透视"],
-                  ["calibrate", "正视角调网格"],
-                  ["compare", "并排对照"],
-                  ["warped", "只看拉直图"],
-                  ["grid", "只看豆稿"],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={overlay === key}
-                  onClick={() => setOverlay(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <GridSizeBar
-              cols={cols}
-              rows={rows}
-              onCommit={commitGridSize}
-              onAutoLock={() => autoLockSize(false)}
-              autoLockDisabled={busy || analyzing || !aligned}
-              hint="改格数或拖网格边界均立即本机重采样，不会重新调用 AI"
-            />
-            {vlmReconcile && (
-              <div className="scan-reconcile-bar" role="status">
-                <span>
-                  {vlmReconcile.usingFine
-                    ? `检测到约 ${vlmReconcile.factor}×${vlmReconcile.factor} 底纸粗格，已自动细分为 ${vlmReconcile.fineCols}×${vlmReconcile.fineRows} 单豆格`
-                    : `当前使用 AI 原始估值 ${vlmReconcile.vlmCols}×${vlmReconcile.vlmRows} 格`}
-                </span>
+      <Popup title="实拍还原" close={close} wide>
+        <>
+          <div className="scan5">
+            <div className="scan-ai-bar">
+              <span className="scan-hint" role="status">
+                {svc.connected
+                  ? `已连接：${svc.name} · 视觉 ${svc.visionModel}${
+                      visionOnlySession ? "（纯视觉分析）" : ""
+                    }`
+                  : "未连接 AI · 离线仍可用本机自动锁相"}
+              </span>
+              {canConfigureAI && (
                 <button
                   type="button"
                   className="line5"
-                  onClick={() => {
-                    const nextFine = !vlmReconcile.usingFine;
-                    const targetC = nextFine
-                      ? vlmReconcile.fineCols
-                      : vlmReconcile.vlmCols;
-                    const targetR = nextFine
-                      ? vlmReconcile.fineRows
-                      : vlmReconcile.vlmRows;
-                    setVlmReconcile({ ...vlmReconcile, usingFine: nextFine });
-                    commitGridSize(targetC, targetR);
-                  }}
+                  onClick={openConfig}
                 >
-                  {vlmReconcile.usingFine
-                    ? `切回 AI 原始估值 ${vlmReconcile.vlmCols}×${vlmReconcile.vlmRows}`
-                    : `细分为高频单豆 ${vlmReconcile.fineCols}×${vlmReconcile.fineRows}`}
+                  配置 AI 服务
                 </button>
-              </div>
+              )}
+            </div>
+            {error && (
+              <p className="scan-error" role="alert">
+                {error}
+              </p>
             )}
-            {overlay === "calibrate" && orthoStageData ? (
-              <OrthoGridCalibrator
-                orthoUrl={orthoStageData.url}
-                orthoPixels={orthoStageData}
+
+            {!sizeValid && (
+              <p className="scan-error" role="alert">
+                宽高必须是 4 到 128 的整数
+              </p>
+            )}
+            {initialSize &&
+              (initialSize.w !== cols ||
+                initialSize.h !== rows ||
+                (specLocked && specChoice !== spec)) && (
+                <p className="scan-hint">
+                  尺寸改变或已扣库后改规格将另存为新作品，保留原稿。
+                </p>
+              )}
+
+            {step === 1 && (
+              <ScanUploadStep
+                kind={kind}
+                changeKind={changeKind}
+                busy={busy}
+                hasPhoto={!!pixels}
+                sizeValid={sizeValid}
                 cols={cols}
                 rows={rows}
-                calibration={calibration}
-                onChange={setCalibration}
-                onCommit={commitOrthoCalibration}
-                onSnapLattice={() => autoLockSize(true)}
-              />
-            ) : overlay === "overlay" && warpedUrl ? (
-              <ScanOverlay
-                cols={cols}
-                rows={rows}
-                warpedUrl={warpedUrl}
-                overlayOpacity={overlayOpacity}
-                setOverlayOpacity={setOverlayOpacity}
-                holdOriginal={holdOriginal}
-                setHoldOriginal={setHoldOriginal}
-                showGridLines={showGridLines}
-                setShowGridLines={setShowGridLines}
-                pickMode={pickMode}
-                manualInpaintRegions={manualInpaintRegions}
-                draftInpaintBox={draftInpaintBox}
-                setDraftInpaintBox={setDraftInpaintBox}
-                onRegion={(box) => {
-                  retune();
-                  setWatermarkRepair(true);
-                  setManualInpaintRegions((prev) => [...prev, box]);
+                specChoice={specChoice}
+                pick={pick}
+                onContinue={() => setStep(2)}
+                onSize={(w, h) => {
+                  invalidate();
+                  setSizeTouched(true);
+                  setCols(w);
+                  setRows(h);
+                  setSpecChoice(specForSize(w, h));
                 }}
-              >
-                {gridNode}
-              </ScanOverlay>
-            ) : (
-              <div className={"scan-compare " + overlay}>
-                {overlay !== "grid" && warpedUrl && (
-                  <figure>
-                    <img src={warpedUrl} alt="正交拉直后的实拍图" />
-                    <figcaption>拉直图</figcaption>
-                  </figure>
-                )}
-                {overlay !== "warped" && (
-                  <figure>
-                    {gridNode}
-                    <figcaption>豆稿</figcaption>
-                  </figure>
-                )}
-              </div>
+                onSpec={(next) => {
+                  invalidate();
+                  setSpecChoice(next);
+                }}
+              />
             )}
-            <PreselectedPaletteBar
-              enabled={useConfirmedPalette}
-              onToggleEnabled={(next) => {
-                retune();
-                setUseConfirmedPalette(next);
-              }}
-              poolIds={confirmedPaletteIds}
-              countsByColor={countsByColor}
-              spotlightId={spotlightId}
-              onSpotlightChange={setSpotlightId}
-              onRemoveColor={(id) => {
-                retune();
-                setConfirmedPaletteIds((prev) =>
-                  prev.length <= 1 ? prev : prev.filter((x) => x !== id),
-                );
-                setUseConfirmedPalette(true);
-              }}
-              onAddColor={(id) => {
-                retune();
-                setConfirmedPaletteIds((prev) =>
-                  prev.includes(id) ? prev : [...prev, id],
-                );
-              }}
-              onReplacePool={(ids) => {
-                retune();
-                setConfirmedPaletteIds(ids);
-              }}
-              onAutoExtractFromDraft={() => {
-                if (!cachedScan) return;
-                retune();
-                const extracted = buildPreselectedPalette(
-                  cachedScan.features,
-                  cols,
-                  rows,
-                  scanOptions(visionAnalysis, mergedWatermarkRegions),
-                );
-                setConfirmedPaletteIds(extracted);
-                setUseConfirmedPalette(extracted.length > 0);
-              }}
-              onResetAiPool={
-                aiDefaultPaletteIds.length > 0
-                  ? () => {
-                      retune();
-                      setConfirmedPaletteIds(aiDefaultPaletteIds);
-                      setUseConfirmedPalette(true);
-                    }
-                  : undefined
-              }
-              hasAiPool={aiDefaultPaletteIds.length > 0}
-              hasWatermarkRegions={mergedWatermarkRegions.length > 0}
-              watermarkRepair={watermarkRepair}
-              onToggleWatermarkRepair={(next) => {
-                retune();
-                setWatermarkRepair(next);
-              }}
-              inpaintedCount={
-                repaired ? 0 : (result?.inpaintedWatermarkCells.length ?? 0)
-              }
-            />
-            <ScanCalibrationPanel
-              pickMode={pickMode}
-              setPickMode={setPickMode}
-              anchorColor={anchorColor}
-              setAnchorColor={setAnchorColor}
-              overlayOn={overlay === "overlay"}
-              showOverlay={() => setOverlay("overlay")}
-              seedCount={emptySeeds.length}
-              anchorCount={anchors.length}
-              clearCalibration={() => {
-                setEmptySeeds([]);
-                setAnchors([]);
-              }}
-              manualInpaintRegions={manualInpaintRegions}
-              setManualInpaintRegions={setManualInpaintRegions}
-              retune={retune}
-            />
-            <p className="scan-stats">
-              {cols} × {rows} 格　{occupied} 颗　{colorsUsed} 色
-              {lowConf > 0 && `　${lowConf} 格把握不大（虚线标出）`}
-              {repaired &&
-                `　${repairKind === "local" ? "本机修补后" : "AI 修图后"}　可拼性 ${repaired.scoreBefore} → ${repaired.scoreAfter}`}
-            </p>
-            <ScanRepairPanel
-              cols={cols}
-              rows={rows}
-              analyzing={analyzing}
-              busy={busy}
-              canCancel={!!activeTask.current}
-              hasWarp={!!warpedUrl}
-              repaired={repaired}
-              repairKind={repairKind}
-              repairDisabledReason={repairDisabledReason}
-              visionOnlySession={visionOnlySession}
-              hasAnalysis={!!visionAnalysis}
-              connected={svc.connected}
-              repairError={repairError}
-              setRepairError={setRepairError}
-              runAnalyze={runAnalyze}
-              invalidate={invalidate}
-              runLocalRepair={runLocalRepair}
-              runRepair={runRepair}
-              retune={retune}
-              copiedSpell={copiedSpell}
-              setCopiedSpell={setCopiedSpell}
-              externalBusy={externalBusy}
-              importExternalChart={importExternalChart}
-            />
-            <div className="scan-row">
-              <label htmlFor="scan-sens">空位灵敏度</label>
-              <input
-                id="scan-sens"
-                type="range"
-                min={0}
-                max={100}
-                value={sensitivity}
-                onChange={(e) => { retune(); setSensitivity(Number(e.target.value)); }}
-              />
-              <span>{sensitivity}</span>
-            </div>
-            <div className="scan-row scan-checks">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={shading}
-                  onChange={(e) => { retune(); setShading(e.target.checked); }}
-                />
-                抵消明暗渐变
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={stockOnly}
-                  disabled={!stockOnly && !stockedIds}
-                  onChange={(e) => { retune(); setStockOnly(e.target.checked); }}
-                />
-                仅用豆仓有货色号
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={limitColors}
-                  onChange={(e) => { retune(); setLimitColors(e.target.checked); }}
-                />
-                限色归并到 12 色
-              </label>
-            </div>
-            <div className="scan-actions">
-              <button
-                type="button"
-                className="line5"
-                onClick={() => {
-                  invalidate();
-                  setStep(2);
-                }}
+
+            {step === 2 && pixels && (
+              <section
+                className="scan-step scan-step-align"
+                style={stageAspectVars}
               >
-                重放四角
-              </button>
-              <button
-                type="button"
-                className="solid5"
-                disabled={!sizeValid || previewGrid?.length !== cols * rows}
-                onClick={() => {
-                  const grid = previewGrid ?? result.grid;
-                  const problem = candidateError(grid);
-                  if (problem) return setRepairError(problem);
-                  invalidate();
-                  create(grid, cols, rows, warpedUrl || undefined, specChoice);
-                }}
+                <div className="scan-step-head">
+                  <h3>2　对齐四个角</h3>
+                </div>
+                <div className="scan-workbench">
+                  <div className="scan-col-stage">
+                    <div className="scan-row">
+                      <div
+                        className="scan-chips"
+                        role="group"
+                        aria-label="对齐视图"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={step2View === "quad"}
+                          onClick={() => setStep2View("quad")}
+                        >
+                          四角透视框选
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={step2View === "ortho"}
+                          disabled={!validQuad}
+                          onClick={() => validQuad && setStep2View("ortho")}
+                        >
+                          正视角调网格
+                        </button>
+                      </div>
+                    </div>
+                    <div className="scan-stage-frame">
+                      {step2View === "quad" ? (
+                        <ScanQuadCanvas
+                          pixels={pixels}
+                          corners={corners}
+                          cols={cols}
+                          rows={rows}
+                          calibration={calibration}
+                          validQuad={validQuad}
+                          sizeValid={sizeValid}
+                          setProjectionFailed={setProjectionFailed}
+                          onMove={moveCorner}
+                        />
+                      ) : (
+                        orthoStageData && (
+                          <OrthoGridCalibrator
+                            orthoUrl={orthoStageData.url}
+                            orthoPixels={orthoStageData}
+                            cols={cols}
+                            rows={rows}
+                            calibration={calibration}
+                            onChange={setCalibration}
+                            onCommit={commitOrthoCalibration}
+                            onSnapLattice={() => autoLockSize(true)}
+                          />
+                        )
+                      )}
+                      <PixelMosaicStageLoader
+                        active={analyzing}
+                        label="正在识别主体框、行列格数与本征色盘…"
+                        orbState="searching"
+                      />
+                    </div>
+                    {!aligned && (
+                      <p className="scan-error" role="alert">
+                        请调整四角，按顺时针围成有足够面积的凸四边形，避免重叠或交叉。
+                      </p>
+                    )}
+                    <p className="scan-hint">
+                      {corners
+                        ? corners
+                            .map(
+                              (c, i) =>
+                                `${CORNER_LABELS[i]} (${Math.round(c.x)}, ${Math.round(c.y)})`,
+                            )
+                            .join("　")
+                        : ""}
+                    </p>
+                  </div>
+
+                  <div className="scan-col-controls">
+                    <div className="scan-controls-scroll">
+                      <div className="scan-row">
+                        <ScanKindPicker kind={kind} changeKind={changeKind} />
+                      </div>
+                      <p className="scan-hint">
+                        {step2View === "quad"
+                          ? "把四个控制点拖到板子的四个角上（按左上、右上、右下、左下），再切「正视角调网格」可像平面图纸一样直接拖四边与查看首尾 5×5 放大镜。"
+                          : "照片已按四角拉成正视角平面：拖动蓝色四边或框内平移网格，观察左上/右下双联放大镜使首尾圆豆同时居中。"}
+                      </p>
+                      <GridSizeBar
+                        cols={cols}
+                        rows={rows}
+                        onCommit={commitGridSize}
+                        onAutoLock={() => autoLockSize(false)}
+                        autoLockDisabled={busy || analyzing || !aligned}
+                      />
+                      {repairError && (
+                        <p className="scan-error" role="alert">
+                          {repairError}
+                        </p>
+                      )}
+                      {analyzing && (
+                        <div className="scan-repair">
+                          <button
+                            type="button"
+                            className="line5"
+                            onClick={invalidate}
+                          >
+                            取消分析
+                          </button>
+                          <span className="scan-hint">
+                            正在识别主体框、行列格数、水印与本征色盘，可取消等待。
+                          </span>
+                        </div>
+                      )}
+                      {visionAnalysis && (
+                        <p className="scan-hint">
+                          AI 先验：
+                          {visionAnalysis.estimatedCols &&
+                          visionAnalysis.estimatedRows
+                            ? `约 ${visionAnalysis.estimatedCols} × ${visionAnalysis.estimatedRows} 格`
+                            : "完成"}
+                          {visionAnalysis.backgroundType
+                            ? ` · 背景 ${visionAnalysis.backgroundType}`
+                            : ""}
+                          {visionAnalysis.dominantColors?.length
+                            ? ` · 主色 ${visionAnalysis.dominantColors
+                                .map((c) => c.mardCode || c.hex || c.name)
+                                .filter(Boolean)
+                                .join("、")}`
+                            : ""}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="scan-actions scan-actions-pinned">
+                      <button
+                        type="button"
+                        className="line5"
+                        onClick={() => {
+                          invalidate();
+                          setStep(1);
+                        }}
+                      >
+                        上一步
+                      </button>
+                      <button
+                        type="button"
+                        className="line5"
+                        onClick={rotatePhoto}
+                        disabled={busy}
+                      >
+                        顺时针旋转 90°
+                      </button>
+                      {svc.connected ? (
+                        <>
+                          <button
+                            type="button"
+                            className="line5"
+                            onClick={runScan}
+                            disabled={busy || !aligned}
+                          >
+                            {busy ? "识别中…" : "开始识别"}
+                          </button>
+                          <BeamAction
+                            active={Boolean(!busy && !analyzing && aligned)}
+                            strength={0.7}
+                          >
+                            <button
+                              type="button"
+                              className="solid5"
+                              onClick={runAnalyze}
+                              disabled={busy || analyzing || !aligned}
+                            >
+                              {analyzing ? "视觉分析中…" : "AI 智能识别"}
+                            </button>
+                          </BeamAction>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="line5"
+                            onClick={runAnalyze}
+                            disabled={busy || analyzing || !aligned}
+                          >
+                            {analyzing ? "视觉分析中…" : "AI 智能识别"}
+                          </button>
+                          <button
+                            type="button"
+                            className="solid5"
+                            onClick={runScan}
+                            disabled={busy || !aligned}
+                          >
+                            {busy ? "识别中…" : "开始识别"}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {step === 3 && result && stageCells && (
+              <section
+                className="scan-step scan-step-verify"
+                data-calibrate={overlay === "calibrate" ? "true" : "false"}
+                style={stageAspectVars}
               >
-                进入像素编辑
-              </button>
-            </div>
-          </section>
-        )}
-      </div>
-      </>
-    </Popup>
-    {configOpen && canConfigureAI && (
-      <AI close={closeConfig} />
-    )}
+                <div className="scan-step-head">
+                  <h3>3　核对豆稿</h3>
+                </div>
+                <div className="scan-workbench">
+                  <div className="scan-col-stage">
+                    <p className="scan-stats">
+                      {cols} × {rows} 格　{occupied} 颗　{colorsUsed} 色
+                      {lowConf > 0 && `　${lowConf} 格把握不大（虚线标出）`}
+                      {repaired &&
+                        `　${
+                          repairKind === "local"
+                            ? "本机修补后"
+                            : repairKind === "ai_patch"
+                              ? "AI 补丁精修后"
+                              : "AI 修图后"
+                        }　可拼性 ${repaired.scoreBefore} → ${repaired.scoreAfter}`}
+                    </p>
+                    <div className="scan-stage-toolbar">
+                      <div
+                        className="scan-toggle"
+                        role="group"
+                        aria-label="对照方式"
+                      >
+                        {(
+                          [
+                            ["overlay", "叠图透视"],
+                            ["calibrate", "正视角调网格"],
+                            ["compare", "并排对照"],
+                            ["warped", "只看拉直图"],
+                            ["grid", "只看豆稿"],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            aria-pressed={overlay === key}
+                            onClick={() => setOverlay(key)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      {repaired && (
+                        <div className="scan-diff-bar">
+                          <div
+                            className="scan-chips"
+                            role="group"
+                            aria-label="修图前后对照"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={compareStage === "after"}
+                              onClick={() => setCompareStage("after")}
+                            >
+                              修后结果
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={compareStage === "before"}
+                              onClick={() => setCompareStage("before")}
+                            >
+                              对比修前
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            className="line5 scan-diff-toggle"
+                            aria-pressed={
+                              highlightDiff && compareStage === "after"
+                            }
+                            disabled={compareStage === "before"}
+                            onClick={() => setHighlightDiff((v) => !v)}
+                          >
+                            高亮改动格（{repaired.changedCells.length} 格）
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="scan-stage-frame">
+                      {overlay === "calibrate" && orthoStageData ? (
+                        <OrthoGridCalibrator
+                          orthoUrl={orthoStageData.url}
+                          orthoPixels={orthoStageData}
+                          cols={cols}
+                          rows={rows}
+                          calibration={calibration}
+                          onChange={setCalibration}
+                          onCommit={commitOrthoCalibration}
+                          onSnapLattice={() => autoLockSize(true)}
+                        />
+                      ) : overlay === "overlay" && warpedUrl ? (
+                        <ScanOverlay
+                          cols={cols}
+                          rows={rows}
+                          warpedUrl={warpedUrl}
+                          overlayOpacity={overlayOpacity}
+                          setOverlayOpacity={setOverlayOpacity}
+                          holdOriginal={holdOriginal}
+                          setHoldOriginal={setHoldOriginal}
+                          showGridLines={showGridLines}
+                          setShowGridLines={setShowGridLines}
+                          pickMode={pickMode}
+                          manualInpaintRegions={manualInpaintRegions}
+                          draftInpaintBox={draftInpaintBox}
+                          setDraftInpaintBox={setDraftInpaintBox}
+                          onRegion={(box) => {
+                            retune();
+                            setWatermarkRepair(true);
+                            setManualInpaintRegions((prev) => [...prev, box]);
+                          }}
+                        >
+                          {gridNode}
+                        </ScanOverlay>
+                      ) : (
+                        <div className={"scan-compare " + overlay}>
+                          {overlay !== "grid" && warpedUrl && (
+                            <figure>
+                              <img
+                                src={warpedUrl}
+                                alt="正交拉直后的实拍图"
+                              />
+                              <figcaption>拉直图</figcaption>
+                            </figure>
+                          )}
+                          {overlay !== "warped" && (
+                            <figure>
+                              {gridNode}
+                              <figcaption>豆稿</figcaption>
+                            </figure>
+                          )}
+                        </div>
+                      )}
+                      <PixelMosaicStageLoader
+                        active={analyzing || patching || busy || externalBusy}
+                        label={
+                          analyzing
+                            ? "正在视觉精校尺寸与本征色盘…"
+                            : patching
+                              ? "正在对照实拍生成坐标补丁…"
+                              : externalBusy
+                                ? "正在对齐外部图纸落格…"
+                                : "正在采样重绘豆稿…"
+                        }
+                        orbState={analyzing ? "searching" : "shaping"}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="scan-col-controls">
+                    <div
+                      className="scan-mobile-tabs scan-chips"
+                      role="group"
+                      aria-label="精修工具分组"
+                    >
+                      {(
+                        [
+                          ["all", "全部展开"],
+                          ["grid", "① 网格尺寸"],
+                          ["palette", "② 色盘去污"],
+                          ["repair", "③ 智能精修"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-pressed={mobileSection === key}
+                          onClick={() => setMobileSection(key)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="scan-controls-scroll">
+                      <div
+                        className="scan-control-group"
+                        data-group="grid"
+                        data-mobile-hidden={
+                          mobileSection !== "all" && mobileSection !== "grid"
+                            ? "true"
+                            : undefined
+                        }
+                      >
+                        <GridSizeBar
+                          cols={cols}
+                          rows={rows}
+                          onCommit={commitGridSize}
+                          onAutoLock={() => autoLockSize(false)}
+                          autoLockDisabled={busy || analyzing || !aligned}
+                          hint="改格数或拖网格边界均立即本机重采样，不会重新调用 AI"
+                        />
+                        {vlmReconcile && (
+                          <div className="scan-reconcile-bar" role="status">
+                            <span>
+                              {vlmReconcile.usingFine
+                                ? `检测到约 ${vlmReconcile.factor}×${vlmReconcile.factor} 底纸粗格，已自动细分为 ${vlmReconcile.fineCols}×${vlmReconcile.fineRows} 单豆格`
+                                : `当前使用 AI 原始估值 ${vlmReconcile.vlmCols}×${vlmReconcile.vlmRows} 格`}
+                            </span>
+                            <button
+                              type="button"
+                              className="line5"
+                              onClick={() => {
+                                const nextFine = !vlmReconcile.usingFine;
+                                const targetC = nextFine
+                                  ? vlmReconcile.fineCols
+                                  : vlmReconcile.vlmCols;
+                                const targetR = nextFine
+                                  ? vlmReconcile.fineRows
+                                  : vlmReconcile.vlmRows;
+                                setVlmReconcile({
+                                  ...vlmReconcile,
+                                  usingFine: nextFine,
+                                });
+                                commitGridSize(targetC, targetR);
+                              }}
+                            >
+                              {vlmReconcile.usingFine
+                                ? `切回 AI 原始估值 ${vlmReconcile.vlmCols}×${vlmReconcile.vlmRows}`
+                                : `细分为高频单豆 ${vlmReconcile.fineCols}×${vlmReconcile.fineRows}`}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div
+                        className="scan-control-group"
+                        data-group="palette"
+                        data-mobile-hidden={
+                          mobileSection !== "all" && mobileSection !== "palette"
+                            ? "true"
+                            : undefined
+                        }
+                      >
+                        <PreselectedPaletteBar
+                          enabled={useConfirmedPalette}
+                          onToggleEnabled={(next) => {
+                            retune();
+                            setUseConfirmedPalette(next);
+                          }}
+                          poolIds={confirmedPaletteIds}
+                          countsByColor={countsByColor}
+                          spotlightId={spotlightId}
+                          onSpotlightChange={setSpotlightId}
+                          onRemoveColor={(id) => {
+                            retune();
+                            setConfirmedPaletteIds((prev) =>
+                              prev.length <= 1
+                                ? prev
+                                : prev.filter((x) => x !== id),
+                            );
+                            setUseConfirmedPalette(true);
+                          }}
+                          onAddColor={(id) => {
+                            retune();
+                            setConfirmedPaletteIds((prev) =>
+                              prev.includes(id) ? prev : [...prev, id],
+                            );
+                          }}
+                          onReplacePool={(ids) => {
+                            retune();
+                            setConfirmedPaletteIds(ids);
+                          }}
+                          onAutoExtractFromDraft={() => {
+                            if (!cachedScan) return;
+                            retune();
+                            const extracted = buildPreselectedPalette(
+                              cachedScan.features,
+                              cols,
+                              rows,
+                              scanOptions(
+                                visionAnalysis,
+                                mergedWatermarkRegions,
+                              ),
+                            );
+                            setConfirmedPaletteIds(extracted);
+                            setUseConfirmedPalette(extracted.length > 0);
+                          }}
+                          onResetAiPool={
+                            aiDefaultPaletteIds.length > 0
+                              ? () => {
+                                  retune();
+                                  setConfirmedPaletteIds(aiDefaultPaletteIds);
+                                  setUseConfirmedPalette(true);
+                                }
+                              : undefined
+                          }
+                          hasAiPool={aiDefaultPaletteIds.length > 0}
+                          hasWatermarkRegions={
+                            mergedWatermarkRegions.length > 0
+                          }
+                          watermarkRepair={watermarkRepair}
+                          onToggleWatermarkRepair={(next) => {
+                            retune();
+                            setWatermarkRepair(next);
+                          }}
+                          inpaintedCount={
+                            repaired
+                              ? 0
+                              : (result?.inpaintedWatermarkCells.length ?? 0)
+                          }
+                        />
+                        <ScanCalibrationPanel
+                          pickMode={pickMode}
+                          setPickMode={setPickMode}
+                          anchorColor={anchorColor}
+                          setAnchorColor={setAnchorColor}
+                          overlayOn={overlay === "overlay"}
+                          showOverlay={() => setOverlay("overlay")}
+                          seedCount={emptySeeds.length}
+                          anchorCount={anchors.length}
+                          clearCalibration={() => {
+                            setEmptySeeds([]);
+                            setAnchors([]);
+                          }}
+                          manualInpaintRegions={manualInpaintRegions}
+                          setManualInpaintRegions={setManualInpaintRegions}
+                          retune={retune}
+                        />
+                      </div>
+
+                      <div
+                        className="scan-control-group"
+                        data-group="repair"
+                        data-mobile-hidden={
+                          mobileSection !== "all" && mobileSection !== "repair"
+                            ? "true"
+                            : undefined
+                        }
+                      >
+                        <ScanRepairPanel
+                          cols={cols}
+                          rows={rows}
+                          analyzing={analyzing}
+                          patching={patching}
+                          busy={busy}
+                          canCancel={!!activeTask.current}
+                          hasWarp={!!warpedUrl}
+                          repaired={repaired}
+                          repairKind={repairKind}
+                          repairScope={repairScope}
+                          setRepairScope={setRepairScope}
+                          suspectCount={suspectInfo?.suspectCells.length ?? 0}
+                          confirmedColorLabels={confirmedColorLabels}
+                          repairDisabledReason={repairDisabledReason}
+                          patchDisabledReason={patchDisabledReason}
+                          visionOnlySession={visionOnlySession}
+                          hasAnalysis={!!visionAnalysis}
+                          connected={svc.connected}
+                          repairError={repairError}
+                          setRepairError={setRepairError}
+                          runAnalyze={runAnalyze}
+                          runPatch={runPatch}
+                          invalidate={invalidate}
+                          runLocalRepair={runLocalRepair}
+                          runRepair={runRepair}
+                          retune={retune}
+                          copiedSpell={copiedSpell}
+                          setCopiedSpell={setCopiedSpell}
+                          externalBusy={externalBusy}
+                          importExternalChart={importExternalChart}
+                        />
+                        <div className="scan-row">
+                          <label htmlFor="scan-sens">空位灵敏度</label>
+                          <input
+                            id="scan-sens"
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={sensitivity}
+                            onChange={(e) => {
+                              retune();
+                              setSensitivity(Number(e.target.value));
+                            }}
+                          />
+                          <span>{sensitivity}</span>
+                        </div>
+                        <div className="scan-row scan-checks">
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={shading}
+                              onChange={(e) => {
+                                retune();
+                                setShading(e.target.checked);
+                              }}
+                            />
+                            抵消明暗渐变
+                          </label>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={stockOnly}
+                              disabled={!stockOnly && !stockedIds}
+                              onChange={(e) => {
+                                retune();
+                                setStockOnly(e.target.checked);
+                              }}
+                            />
+                            仅用豆仓有货色号
+                          </label>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={limitColors}
+                              onChange={(e) => {
+                                retune();
+                                setLimitColors(e.target.checked);
+                              }}
+                            />
+                            限色归并到 12 色
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="scan-actions scan-actions-pinned">
+                      <button
+                        type="button"
+                        className="line5"
+                        onClick={() => {
+                          invalidate();
+                          setStep(2);
+                        }}
+                      >
+                        重放四角
+                      </button>
+                      <button
+                        type="button"
+                        className="solid5"
+                        disabled={
+                          !sizeValid || commitGrid?.length !== cols * rows
+                        }
+                        onClick={() => {
+                          const grid = commitGrid ?? result.grid;
+                          const problem = candidateError(grid);
+                          if (problem) return setRepairError(problem);
+                          invalidate();
+                          create(
+                            grid,
+                            cols,
+                            rows,
+                            warpedUrl || undefined,
+                            specChoice,
+                          );
+                        }}
+                      >
+                        进入像素编辑
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+          </div>
+        </>
+      </Popup>
+      {configOpen && canConfigureAI && <AI close={closeConfig} />}
     </>
   );
 }

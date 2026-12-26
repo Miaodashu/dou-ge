@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {
   createProviderRegistry,
   sanitizeVisionAnalysis,
+  sanitizeVisionPatch,
   validModelId,
 } from "./providers.mjs";
 import {
@@ -37,6 +38,59 @@ export function buildVisionPrompt({ scanKind, hintCols, hintRows } = {}) {
     '"watermarkRegions": [[xmin,ymin,xmax,ymax]], "confidence": 0~1}',
     "关键计数铁律：拼豆常垫在每 5×5、10×10 格或按厘米印有粗方格刻度线的定位纸/切割垫/拼接板上（1 个底纸粗方格内往往容纳 2×2 至 5×5 颗真实小拼豆）。必须放大辨认最细小的单颗圆形或圆角方形拼豆颗粒（观察单豆外壁接缝与中心微孔）来统计 estimatedCols/estimatedRows；2.6mm 迷你豆作品常达 50～110 列/行（如 78×78、78×56、104×104），严禁把底纸粗方格当成 1 格！若可见底纸方格线，请先数清 1 个粗方格内横纵各含几颗小圆豆，再乘以主体跨越的粗方格数交叉核验。",
     "水印与本征色盘要求：watermarkRegions 必须完整框出画面所有平台水印、作者署名文字或角标（包括压在拼豆主体或盘面内部的半透明白字/黑字水印，如小红书/抖音角标）。dominantColors 最多 20 个，按各语义部位完整列出扣除暖光和阴影偏色后的本征塑料色 hex 与最准确的 MARD 色号，切勿漏掉面积虽小但关键的五官/点睛色（如纯黑眼珠 H7、纯白高光 H1 等）。",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function buildPatchPrompt({
+  scanKind,
+  cols,
+  rows,
+  allowedPalette = [],
+  suspectCells = [],
+} = {}) {
+  const kindText =
+    scanKind === "ironed_piece"
+      ? "实拍图为已熨烫成型的拼豆成品（无钉板，可能有阴影、反光或水印）。"
+      : "实拍图为钉板上的拼豆半成品（可见空钉柱与钉板底纹）。";
+  const paletteLine =
+    Array.isArray(allowedPalette) && allowedPalette.length > 0
+      ? "可用 MARD 色卡白名单（mardCode 只能从此列表选取，或填 EMPTY 表示空格不放豆）：" +
+        allowedPalette
+          .slice(0, 221)
+          .map((p) =>
+            [p?.code, p?.hex, p?.name]
+              .filter((x) => typeof x === "string" && x.trim())
+              .join(" "),
+          )
+          .filter(Boolean)
+          .join("、")
+      : "mardCode 请填写标准 MARD 色号（如 H7、H1、F5、A4），若实拍该格为空钉/背景空格请填 EMPTY。";
+  const suspectLine =
+    Array.isArray(suspectCells) && suspectCells.length > 0
+      ? "待重点核查的可疑格列表（1-based 列,行=当前色号）：" +
+        suspectCells
+          .slice(0, 240)
+          .map(
+            (s) =>
+              `(${s.col},${s.row}=${s.currentCode || "EMPTY"})`,
+          )
+          .join(" ")
+      : "请重点核查图 2 中青色高亮框标出的可疑格以及五官、外轮廓断点、水印遮挡与孤立杂色格。";
+
+  return [
+    "你是拼豆网格语义校对专家。请对照图 1（带 1.." +
+      cols +
+      " 列标尺与 1.." +
+      rows +
+      " 行标尺的正交拉直实拍图）与图 2（同坐标系当前识别豆稿图，青色框为可疑待修格），只输出严格合法的 JSON 对象，不要输出 Markdown 代码块或任何解释。",
+    kindText,
+    `网格尺寸严格为 ${cols} 列 × ${rows} 行，列号 col 取值 1..${cols}（从左到右），行号 row 取值 1..${rows}（从上到下），与图片四周边框数字标尺完全一致。`,
+    paletteLine,
+    suspectLine,
+    "校对原则：只输出确实与实拍原图语义不符、漏豆、多出背景噪点或被水印/阴影染错色的格子补丁；已经准确的格子不要输出。最多输出 240 条。",
+    'JSON 格式：{"patches":[{"col":整数,"row":整数,"mardCode":"MARD色号或EMPTY"}]}',
   ]
     .filter(Boolean)
     .join("\n");
@@ -345,6 +399,151 @@ export function aiService(request = fetch, options = {}) {
         });
         const analysis = sanitizeVisionAnalysis(rawText);
         reply(200, { analysis });
+        return;
+      }
+
+      if (action === "patch") {
+        if (b.confirm !== true) {
+          return reply(400, { error: "请确认补丁精修请求" });
+        }
+        const scanKind =
+          b.scanKind === undefined ? "pegboard_wip" : b.scanKind;
+        if (scanKind !== "ironed_piece" && scanKind !== "pegboard_wip") {
+          return reply(400, { error: "实拍类型不支持" });
+        }
+        if (
+          typeof b.cols !== "number" ||
+          !Number.isInteger(b.cols) ||
+          b.cols < 4 ||
+          b.cols > 128 ||
+          typeof b.rows !== "number" ||
+          !Number.isInteger(b.rows) ||
+          b.rows < 4 ||
+          b.rows > 128
+        ) {
+          return reply(400, { error: "网格行列数需为 4 至 128 的整数" });
+        }
+        if (
+          typeof b.warpedImage !== "string" ||
+          !b.warpedImage ||
+          typeof b.draftImage !== "string" ||
+          !b.draftImage
+        ) {
+          return reply(400, { error: "请提供拉直实拍图与当前豆稿对照图" });
+        }
+        const decodeCheckedImage = (dataUrl) => {
+          const parsed = parseImageDataUrl(dataUrl);
+          if (parsed.error) return parsed;
+          if (request === fetch || parsed.raw.length >= 8) {
+            const check = inspectImageBytes(parsed.raw);
+            if (!check.ok) return { error: check.reason, status: 400 };
+            return { bytes: parsed.raw, mime: check.mime };
+          }
+          const head = parsed.raw.toString("utf8").trimStart();
+          if (head.startsWith("<")) {
+            return { error: "参考图格式不支持", status: 400 };
+          }
+          return { bytes: parsed.raw, mime: "image/" + parsed.format };
+        };
+        const warpedImg = decodeCheckedImage(b.warpedImage);
+        if (warpedImg.error) {
+          return reply(warpedImg.status || 400, { error: warpedImg.error });
+        }
+        const draftImg = decodeCheckedImage(b.draftImage);
+        if (draftImg.error) {
+          return reply(draftImg.status || 400, { error: draftImg.error });
+        }
+        if (typeof provider.analyze !== "function") {
+          return reply(400, {
+            error: "当前服务不支持视觉分析，请更换服务商",
+          });
+        }
+        const visionModel =
+          typeof resolvedVisionModel === "string" &&
+          resolvedVisionModel &&
+          validModelId(resolvedVisionModel)
+            ? resolvedVisionModel
+            : provider.defaultVisionModel || resolvedModel;
+        if (!validModelId(visionModel)) {
+          return reply(401, { error: "视觉模型配置无效，请重新连接" });
+        }
+
+        const cleanPalette = [];
+        const allowedCodes = [];
+        if (Array.isArray(b.allowedPalette)) {
+          for (const item of b.allowedPalette.slice(0, 221)) {
+            if (!item || typeof item !== "object") continue;
+            const code =
+              typeof item.code === "string"
+                ? item.code.trim().toUpperCase().slice(0, 12)
+                : "";
+            const hex =
+              typeof item.hex === "string" &&
+              /^#[0-9a-fA-F]{6}$/.test(item.hex.trim())
+                ? item.hex.trim().toUpperCase()
+                : "";
+            if (!code) continue;
+            allowedCodes.push(code);
+            cleanPalette.push({
+              code,
+              hex,
+              name:
+                typeof item.name === "string"
+                  ? item.name.replace(/[<>]/g, "").trim().slice(0, 20)
+                  : "",
+            });
+          }
+        }
+
+        const cleanSuspects = [];
+        if (Array.isArray(b.suspectCells)) {
+          for (const s of b.suspectCells.slice(0, 240)) {
+            if (!s || typeof s !== "object") continue;
+            const col = Number(s.col);
+            const row = Number(s.row);
+            if (
+              !Number.isInteger(col) ||
+              !Number.isInteger(row) ||
+              col < 1 ||
+              col > b.cols ||
+              row < 1 ||
+              row > b.rows
+            ) {
+              continue;
+            }
+            const currentCode =
+              typeof s.currentCode === "string"
+                ? s.currentCode.replace(/[<>]/g, "").trim().toUpperCase().slice(0, 12)
+                : "EMPTY";
+            cleanSuspects.push({ col, row, currentCode: currentCode || "EMPTY" });
+          }
+        }
+
+        const lease = genGuard.acquire(token);
+        if (!lease.ok) return reply(429, { error: lease.reason });
+        releaseGuard = lease.release;
+
+        const rawText = await provider.analyze({
+          apiKey: v.key,
+          model: visionModel,
+          prompt: buildPatchPrompt({
+            scanKind,
+            cols: b.cols,
+            rows: b.rows,
+            allowedPalette: cleanPalette,
+            suspectCells: cleanSuspects,
+          }),
+          image: warpedImg,
+          images: [warpedImg, draftImg],
+          request,
+          signal: ctrl.signal,
+        });
+        const out = sanitizeVisionPatch(rawText, {
+          cols: b.cols,
+          rows: b.rows,
+          allowedCodes: allowedCodes.length > 0 ? allowedCodes : undefined,
+        });
+        reply(200, { patches: out.patches, note: out.note });
         return;
       }
 

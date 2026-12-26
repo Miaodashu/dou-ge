@@ -1,38 +1,45 @@
 // AI-assisted draft repair for the photo-to-bead workflow.
 //
-// The local classifier is deliberately conservative: on a translucent board a
-// pale bead and a bare peg are nearly the same colour, so anything it cannot
-// prove stays empty. That is correct for a first pass but leaves a draft with
-// sliced silhouettes and speckled colour, which is what "the result does not look
-// good" means in practice.
-//
-// The image model sees the *same* rectified photo the scanner saw, but it does
-// not have to reason per-cell about peg colour physics -- it can follow the
-// visible figure and close the gaps. We then re-run the deterministic per-cell
-// sampler on the model's output. So the model contributes shape understanding and
-// the local code keeps control of grid geometry and palette matching; the model
-// is never asked to emit a colour index or a grid.
-//
-// Two guarantees this module is responsible for, both learned the hard way:
-//
-//   1. **A model result is never silently worse than the local draft.** Image
-//      models occasionally return something unusable (a redrawn character, a
-//      chart at the wrong scale, a near-blank canvas). Because every candidate is
-//      scored with the same `craftScore` the local draft gets, we can detect that
-//      and keep the local reading instead of shipping the regression.
-//   2. **A failed call degrades, it does not block.** If the model call fails or
-//      times out, the caller still gets a usable draft from the local repair
-//      pass, flagged as such. A photo-to-chart feature must not depend on a
-//      network round trip to produce *something*.
-//
-// This module is DOM-dependent on purpose (canvas, data URLs). Anything that does
-// not need pixels lives in `draft-repair.ts` and `prompt-registry.ts` so it stays
-// unit-testable.
+// Three layered guarantees govern this module:
+//   1. High-confidence local cells stay anchored in `local_guarded` mode: AI
+//      only edits cells inside `suspectMask` (low-confidence cells, watermarks,
+//      1-cell structural pinholes/strays, plus a 1-cell buffer ring, excluding
+//      user-calibrated seeds and colour anchors).
+//   2. Non-full-bleed subjects surrounded by legitimate empty board cells are
+//      aligned back to the reference draft's subject bounding box rather than
+//      stretched across the entire board when white margins are trimmed.
+//   3. Confirmed MARD palette pools (`allowedPaletteIds`) constrain local
+//      repair, VLM coordinate patches, and diffusion image re-sampling alike.
 
-import { paletteOklab, rgbToOklab } from "../algorithm/color";
-import { craftScore, repairScannedGrid } from "../algorithm/draft-repair";
+import {
+  oklabDistSq,
+  paletteCodes,
+  paletteHex,
+  paletteOklab,
+  rgbToOklab,
+} from "../algorithm/color";
+import {
+  craftScore,
+  diffGridCells,
+  repairScannedGrid,
+} from "../algorithm/draft-repair";
 import { loadImage, readImagePixels } from "./image-io";
 import type { CraftPrompt, RepairFacts } from "./prompt-registry";
+
+export type RepairScope = "local_guarded" | "full_redraw";
+
+export type SubjectGridBox = {
+  minCol: number;
+  minRow: number;
+  maxCol: number;
+  maxRow: number;
+};
+
+export type GridPatchItem = {
+  col: number;
+  row: number;
+  mardCode: string | null;
+};
 
 export type RepairInput = {
   // The orthographic rectified board photo.
@@ -41,15 +48,23 @@ export type RepairInput = {
   rows: number;
   // Current draft, as palette ids or -1.
   grid: readonly number[];
-  // Palette ids allowed in the result (stock filter), if any.
+  // Palette ids allowed in the result (confirmed pool / stock filter), if any.
   allowedPaletteIds?: number[];
   maxColors?: number;
+  // 1 = editable suspect cell, 0 = locked high-confidence cell.
+  suspectMask?: Uint8Array;
+  repairScope?: RepairScope;
+  referenceSubjectBox?: SubjectGridBox | null;
+  // When false (e.g. external flat chart import), skip reference subject-box
+  // mapping and phase nudges so standard evenly-spaced charts sample at exact
+  // cell centres without touching bead-rim antialiasing.
+  alignToReference?: boolean;
 };
 
 export type RepairOutcome = {
   grid: number[];
   // The model's own returned image, for the before/after comparison. Empty when
-  // the outcome came from the local fallback rather than the model.
+  // the outcome came from local repair or VLM patch rather than image redraw.
   image: string;
   scoreBefore: number;
   scoreAfter: number;
@@ -57,16 +72,73 @@ export type RepairOutcome = {
   beads: number;
   // How many model candidates were sampled. 0 means the local fallback ran.
   candidates: number;
-  // True when the AI result scored no better than the local draft, so the local
-  // draft was kept. The UI uses this to explain why "AI 修图" appears to do
-  // nothing, which otherwise reads as a bug.
+  // True when the AI result was rejected or produced no usable improvement, so
+  // the local draft was kept.
   fellBack: boolean;
+  // Indices of cells whose palette id changed relative to `input.grid`.
+  changedCells: number[];
   // Present when a model call failed or was rejected, so the UI can say why.
   reason?: string;
 };
 
-// Derive the facts the prompt builder needs from the current draft. Kept out of
-// the prompt module so that module stays free of grid semantics.
+export function computeSubjectGridBox(
+  grid: readonly number[],
+  cols: number,
+  rows: number,
+): SubjectGridBox | null {
+  let minCol = cols;
+  let minRow = rows;
+  let maxCol = -1;
+  let maxRow = -1;
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      if ((grid[y * cols + x] ?? -1) < 0) continue;
+      if (x < minCol) minCol = x;
+      if (x > maxCol) maxCol = x;
+      if (y < minRow) minRow = y;
+      if (y > maxRow) maxRow = y;
+    }
+  }
+  if (maxCol < minCol || maxRow < minRow) return null;
+  return { minCol, minRow, maxCol, maxRow };
+}
+
+function nearestAllowedId(id: number, allowed: readonly number[]): number {
+  if (id < 0 || !allowed.length) return id;
+  if (allowed.includes(id)) return id;
+  const target = paletteOklab[id];
+  if (!target) return allowed[0];
+  let best = allowed[0];
+  let bestD = Infinity;
+  for (const cand of allowed) {
+    const lab = paletteOklab[cand];
+    if (!lab) continue;
+    const d = oklabDistSq(target, lab);
+    if (d < bestD) {
+      bestD = d;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+export function remapGridToAllowed(
+  grid: readonly number[],
+  allowed?: readonly number[],
+): number[] {
+  const out = Array.from(grid, (v) => (v >= 0 ? v : -1));
+  if (!allowed || allowed.length === 0) return out;
+  const set = new Set(allowed);
+  for (let i = 0; i < out.length; i++) {
+    const v = out[i];
+    if (v >= 0 && !set.has(v)) {
+      out[i] = nearestAllowedId(v, allowed);
+    }
+  }
+  return out;
+}
+
+// Derive the facts the prompt builder needs from the current draft.
 export function repairFactsFrom(input: {
   cols: number;
   rows: number;
@@ -75,6 +147,7 @@ export function repairFactsFrom(input: {
   kind?: "pegboard_wip" | "ironed_piece";
   stockOnly?: boolean;
   colorNames?: readonly string[];
+  confirmedColors?: readonly string[];
 }): RepairFacts {
   const n = input.cols * input.rows;
   let beads = 0;
@@ -95,6 +168,7 @@ export function repairFactsFrom(input: {
     kind: input.kind ?? "pegboard_wip",
     stockOnly: input.stockOnly,
     colorNames: input.colorNames,
+    confirmedColors: input.confirmedColors,
   };
 }
 
@@ -108,10 +182,7 @@ export type AutoTrimResult = {
   bounds: { x: number; y: number; width: number; height: number };
 };
 
-// Strip the plain white border a model tends to add around its chart. Image
-// models cannot reliably obey "no margin", and sampling a padded image as if it
-// were the full grid shifts every cell (a 1-cell pad becomes a 2-cell scale
-// error across the board). Pure array math so it can be unit tested in Node.
+// Strip the plain white border a model tends to add around its chart.
 export function autoTrimWhiteMargin(
   rgba: Uint8ClampedArray,
   width: number,
@@ -119,15 +190,7 @@ export function autoTrimWhiteMargin(
   options: {
     whiteThreshold?: number;
     minMargin?: number;
-    // When true, only trim when all four sides carry white margin. A model
-    // chart that legitimately reaches the left/top/right edges but leaves bare
-    // rows at the bottom must not be cropped on that one side.
     requireAllSides?: boolean;
-    // Target grid aspect (cols / rows). When set, a partial trim (only top /
-    // bottom or only left / right) is applied only if it moves the cropped
-    // aspect significantly closer to the target. This lets a square model
-    // canvas carrying a wide chart (top/bottom white only) be cropped without
-    // eating the legitimate bottom rows of an already square chart.
     targetAspect?: number;
   } = {},
 ): AutoTrimResult {
@@ -163,8 +226,6 @@ export function autoTrimWhiteMargin(
       if (y > maxY) maxY = y;
     }
   }
-  // A fully blank image is not a chart; keep it as-is so the plausibility gate
-  // reports "nothing usable" instead of inventing a crop.
   if (maxX < minX || maxY < minY) {
     return { rgba, width, height, trimmed: false, bounds: full };
   }
@@ -221,49 +282,40 @@ export function autoTrimWhiteMargin(
   };
 }
 
-// Sample a model's returned image back onto the board grid.
-//
-// The model image is first drawn at the grid's working resolution, its random
-// white border is trimmed, and the remaining subject area is divided into
-// cols x rows. Each cell centre is read as a small disc median-ish average so
-// antialiasing at disc edges does not bleed into the colour. A cell whose patch
-// is close to white paper is treated as empty.
-function sampleImageData(
-  data: Uint8ClampedArray,
-  width: number,
-  height: number,
+export type SampleLatticeOptions = {
+  referenceGrid?: readonly number[];
+  referenceSubjectBox?: SubjectGridBox | null;
+  suspectMask?: Uint8Array;
+  localOverflow?: boolean;
+  alignToReference?: boolean;
+};
+
+function sampleSubGridAtOffset(
+  src: Uint8ClampedArray,
+  w: number,
+  h: number,
   cols: number,
   rows: number,
+  box: SubjectGridBox,
   allowed: Set<number> | undefined,
+  shiftX = 0,
+  shiftY = 0,
 ): number[] {
-  // Canvas returns unpremultiplied RGBA. Composite before both crop and sampling.
-  for (let i = 0; i < data.length; i += 4) {
-    if (data[i + 3] === 255) continue;
-    const alpha = data[i + 3] / 255;
-    for (let c = i; c < i + 3; c++) data[c] = 255 + (data[c] - 255) * alpha;
-    data[i + 3] = 255;
-  }
-  const cellEstimate = Math.min(
-    width / Math.max(1, cols),
-    height / Math.max(1, rows),
-  );
-  const trimmed = autoTrimWhiteMargin(data, width, height, {
-    // Ignore a sub-half-cell fringe: that is antialiasing around the chart,
-    // not the model's arbitrary white padding (which is at least ~1 cell).
-    minMargin: Math.max(2, Math.round(Math.min(SIDE, cellEstimate) * 0.5)),
-    targetAspect: cols / Math.max(1, rows),
-  });
-  const src = trimmed.rgba;
-  const w = trimmed.width;
-  const h = trimmed.height;
-  const cellW = w / cols;
-  const cellH = h / rows;
+  const subCols = Math.max(1, box.maxCol - box.minCol + 1);
+  const subRows = Math.max(1, box.maxRow - box.minRow + 1);
+  const cellW = w / subCols;
+  const cellH = h / subRows;
   const out = new Array<number>(cols * rows).fill(-1);
   const radius = Math.max(1, Math.floor(Math.min(cellW, cellH) * 0.18));
-  for (let gy = 0; gy < rows; gy++) {
-    for (let gx = 0; gx < cols; gx++) {
-      const cx = (gx + 0.5) * cellW;
-      const cy = (gy + 0.5) * cellH;
+
+  for (let sy = 0; sy < subRows; sy++) {
+    const gy = box.minRow + sy;
+    if (gy < 0 || gy >= rows) continue;
+    for (let sx = 0; sx < subCols; sx++) {
+      const gx = box.minCol + sx;
+      if (gx < 0 || gx >= cols) continue;
+      const cx = (sx + 0.5 + shiftX) * cellW;
+      const cy = (sy + 0.5 + shiftY) * cellH;
       const pixels: { r: number; g: number; b: number; lum: number }[] = [];
       for (let dy = -radius; dy <= radius; dy++) {
         for (let dx = -radius; dx <= radius; dx++) {
@@ -274,18 +326,17 @@ function sampleImageData(
           const pr = src[o];
           const pg = src[o + 1];
           const pb = src[o + 2];
-          pixels.push({ r: pr, g: pg, b: pb, lum: 0.299 * pr + 0.587 * pg + 0.114 * pb });
+          pixels.push({
+            r: pr,
+            g: pg,
+            b: pb,
+            lum: 0.299 * pr + 0.587 * pg + 0.114 * pb,
+          });
         }
       }
       if (!pixels.length) continue;
-      // Median pixel (by luminance) instead of arithmetic mean: circular bead
-      // charts antialias their rim against white paper, and averaging that
-      // fringe into a dark bead invents a phantom mid-grey color that matches
-      // a third palette entry. The median stays on the bead's true color.
       pixels.sort((a, b) => a.lum - b.lum);
       const mid = pixels[Math.floor(pixels.length / 2)];
-      // Paper white means empty. Be generous: the model rarely returns a true
-      // 255 and a light bead is still meaningfully darker than blank paper.
       if (mid.r > 242 && mid.g > 242 && mid.b > 242) continue;
       const [L, A, B] = rgbToOklab(mid.r, mid.g, mid.b);
       let best = -1;
@@ -308,16 +359,212 @@ function sampleImageData(
   return out;
 }
 
+// Keep nudges strictly inside the flat bead core (0.15 + 0.18 = 0.33 < 0.40 disc radius)
+// so a nudge never drifts onto anti-aliased bead rims.
+const PHASE_NUDGES: readonly (readonly [number, number])[] = [
+  [0, 0],
+  [-0.15, 0],
+  [0.15, 0],
+  [0, -0.15],
+  [0, 0.15],
+];
+
+function anchorMatchScore(
+  candidate: readonly number[],
+  reference: readonly number[],
+  suspectMask: Uint8Array | undefined,
+  allowedList: readonly number[] | undefined,
+): { score: number; anchorCount: number } {
+  const n = Math.min(candidate.length, reference.length);
+  let occAnchors = 0;
+  let occHits = 0;
+  let emptyAnchors = 0;
+  let emptyHits = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (suspectMask && suspectMask[i]) continue;
+    const refId = reference[i];
+    const candId = candidate[i];
+    if (refId >= 0) {
+      occAnchors++;
+      if (candId >= 0) {
+        const expected =
+          allowedList && allowedList.length
+            ? nearestAllowedId(refId, allowedList)
+            : refId;
+        const d = Math.sqrt(
+          oklabDistSq(paletteOklab[candId], paletteOklab[expected]),
+        );
+        if (candId === expected) occHits += 1;
+        else if (d < 0.16) occHits += 0.85 - d * 2;
+      }
+    } else {
+      emptyAnchors++;
+      if (candId < 0) emptyHits++;
+    }
+  }
+
+  const totalAnchors = occAnchors + emptyAnchors;
+  if (totalAnchors === 0) return { score: 1, anchorCount: 0 };
+  if (occAnchors === 0) {
+    return { score: emptyHits / emptyAnchors, anchorCount: emptyAnchors };
+  }
+  const occRate = occHits / occAnchors;
+  const emptyRate = emptyAnchors > 0 ? emptyHits / emptyAnchors : occRate;
+  const score =
+    emptyAnchors > 0 ? occRate * 0.72 + emptyRate * 0.28 : occRate;
+  return { score, anchorCount: totalAnchors };
+}
+
+export function sampleImageData(
+  rawRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  cols: number,
+  rows: number,
+  allowed: Set<number> | undefined,
+  options: SampleLatticeOptions = {},
+): number[] {
+  const data = new Uint8ClampedArray(rawRgba);
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 255) continue;
+    const alpha = data[i + 3] / 255;
+    for (let c = i; c < i + 3; c++) data[c] = 255 + (data[c] - 255) * alpha;
+    data[i + 3] = 255;
+  }
+
+  const cellEstimate = Math.min(
+    width / Math.max(1, cols),
+    height / Math.max(1, rows),
+  );
+  const minMargin = Math.max(2, Math.round(Math.min(SIDE, cellEstimate) * 0.5));
+
+  const allowAlign = options.alignToReference !== false;
+  let refBox: SubjectGridBox | null = null;
+  if (allowAlign) {
+    if (options.referenceSubjectBox !== undefined) {
+      refBox = options.referenceSubjectBox;
+    } else if (options.referenceGrid && !options.localOverflow) {
+      let refBeads = 0;
+      for (let i = 0; i < cols * rows && i < options.referenceGrid.length; i++) {
+        if (options.referenceGrid[i] >= 0) refBeads++;
+      }
+      if (refBeads >= 16) {
+        refBox = computeSubjectGridBox(options.referenceGrid, cols, rows);
+      }
+    }
+  }
+
+  const fullBox: SubjectGridBox = {
+    minCol: 0,
+    minRow: 0,
+    maxCol: cols - 1,
+    maxRow: rows - 1,
+  };
+
+  let targetBox = fullBox;
+  let trimmed: AutoTrimResult;
+
+  const isInteriorSubject =
+    !!refBox &&
+    (refBox.minCol > 0 ||
+      refBox.maxCol < cols - 1 ||
+      refBox.minRow > 0 ||
+      refBox.maxRow < rows - 1);
+
+  if (isInteriorSubject && refBox) {
+    const subCols = Math.max(1, refBox.maxCol - refBox.minCol + 1);
+    const subRows = Math.max(1, refBox.maxRow - refBox.minRow + 1);
+    const subAspect = subCols / subRows;
+    const subTrim = autoTrimWhiteMargin(data, width, height, {
+      minMargin,
+      targetAspect: subAspect,
+    });
+    const fgAspect = subTrim.width / Math.max(1, subTrim.height);
+    if (
+      subTrim.trimmed &&
+      Math.abs(Math.log(fgAspect / subAspect)) <= 0.6
+    ) {
+      trimmed = subTrim;
+      targetBox = refBox;
+    } else {
+      trimmed = autoTrimWhiteMargin(data, width, height, {
+        minMargin,
+        targetAspect: cols / Math.max(1, rows),
+      });
+    }
+  } else {
+    trimmed = autoTrimWhiteMargin(data, width, height, {
+      minMargin,
+      targetAspect: cols / Math.max(1, rows),
+    });
+  }
+
+  const baseSample = sampleSubGridAtOffset(
+    trimmed.rgba,
+    trimmed.width,
+    trimmed.height,
+    cols,
+    rows,
+    targetBox,
+    allowed,
+    0,
+    0,
+  );
+
+  if (!allowAlign || !options.referenceGrid || options.localOverflow) {
+    return baseSample;
+  }
+
+  const allowedList = allowed ? [...allowed] : undefined;
+  const zeroEval = anchorMatchScore(
+    baseSample,
+    options.referenceGrid,
+    options.suspectMask,
+    allowedList,
+  );
+  if (zeroEval.anchorCount < 8 || zeroEval.score >= 0.85) {
+    return baseSample;
+  }
+
+  const baseColors = countDistinctColors(baseSample);
+  let bestGrid = baseSample;
+  let bestScore = zeroEval.score;
+  for (let k = 1; k < PHASE_NUDGES.length; k++) {
+    const [dx, dy] = PHASE_NUDGES[k];
+    const nudged = sampleSubGridAtOffset(
+      trimmed.rgba,
+      trimmed.width,
+      trimmed.height,
+      cols,
+      rows,
+      targetBox,
+      allowed,
+      dx,
+      dy,
+    );
+    if (countDistinctColors(nudged) > baseColors) continue;
+    const { score } = anchorMatchScore(
+      nudged,
+      options.referenceGrid,
+      options.suspectMask,
+      allowedList,
+    );
+    if (score > bestScore + 0.06) {
+      bestScore = score;
+      bestGrid = nudged;
+    }
+  }
+  return bestGrid;
+}
+
 export function sampleModelImageWithAutoLattice(
   img: HTMLImageElement,
   cols: number,
   rows: number,
   allowed?: Set<number>,
+  options?: SampleLatticeOptions,
 ): number[] {
-  // Read the model's image at its own resolution (bounded to 2048px) before
-  // trimming. Downscaling to cols*SIDE first destroys the white-margin
-  // geometry: a 1024x1024 canvas carrying a 20x10 chart would be squashed
-  // before the top/bottom margins could be detected and trimmed.
   const rawW = img.naturalWidth || img.width || cols * SIDE;
   const rawH = img.naturalHeight || img.height || rows * SIDE;
   const pixels = readImagePixels(img, rawW, rawH, {
@@ -325,17 +572,17 @@ export function sampleModelImageWithAutoLattice(
     imageSmoothingEnabled: true,
   });
   if (!pixels) return new Array(cols * rows).fill(-1);
-  return sampleImageData(pixels.rgba, pixels.width, pixels.height, cols, rows, allowed);
+  return sampleImageData(
+    pixels.rgba,
+    pixels.width,
+    pixels.height,
+    cols,
+    rows,
+    allowed,
+    options,
+  );
 }
 
-// Rejection rules for a model candidate, applied before scoring.
-//
-// The old rule compared the model's bead count to the local draft's `[0.34x,
-// 2.2x]`. That was backwards: the local draft is most broken precisely when the
-// user reaches for AI (a mat misread as 2200 phantom beads), so the correct
-// 600-bead subject was thrown away as "too small". A candidate only has to be a
-// real, non-degenerate chart; `craftScore` and the explicit baseline still
-// decide whether it beats the local reading.
 function borderFillOf(
   grid: readonly number[],
   cols: number,
@@ -469,9 +716,6 @@ function candidateIsPlausible(
       refColors.add(reference[i]);
     }
   }
-  // A multi-colour reference collapsing to a single flat blob is the signature
-  // of a dead-black or thresholded model response, unless the stock filter
-  // itself allows only one colour.
   if (
     refColors.size >= 3 &&
     context.allowedColorCount !== 1 &&
@@ -493,7 +737,27 @@ function candidateIsPlausible(
   return true;
 }
 
-type Scored = { grid: number[]; score: number; colors: number; beads: number };
+type Scored = {
+  grid: number[];
+  score: number;
+  colors: number;
+  beads: number;
+  anchorScore: number;
+};
+
+function effectiveMaxColorsFor(input: RepairInput): number {
+  if (input.maxColors !== undefined) return input.maxColors;
+  if (input.allowedPaletteIds && input.allowedPaletteIds.length > 0) {
+    return input.allowedPaletteIds.length;
+  }
+  return 16;
+}
+
+function countDistinctColors(grid: readonly number[]): number {
+  const s = new Set<number>();
+  for (const v of grid) if (v >= 0) s.add(v);
+  return s.size;
+}
 
 // Score one sampled candidate.
 function evaluate(
@@ -502,51 +766,97 @@ function evaluate(
   cols: number,
   rows: number,
   context: EvalContext,
+  scope: RepairScope,
 ): Scored | null {
-  // The same structural pass the local route uses, so both routes get identical
-  // clean-up and the scores are directly comparable.
-  const repaired = repairScannedGrid(raw, cols, rows, paletteOklab, {
-    maxColors: input.maxColors ?? 16,
+  const cleaned = repairScannedGrid(raw, cols, rows, paletteOklab, {
+    maxColors: effectiveMaxColorsFor(input),
     strictMaxColors: input.maxColors !== undefined,
     fillNeighbours: 5,
   });
+
+  if (scope === "local_guarded" && input.suspectMask) {
+    const { score: anchorScore, anchorCount } = anchorMatchScore(
+      cleaned.grid,
+      input.grid,
+      input.suspectMask,
+      input.allowedPaletteIds,
+    );
+    // Reject hallucinated or completely off-pose draws before fusing into the
+    // suspect mask, so high-confidence anchors also validate candidate quality.
+    if (anchorCount >= 8 && anchorScore < 0.45) {
+      return null;
+    }
+    const fused = Array.from(input.grid, (v) => (v >= 0 ? v : -1));
+    for (let i = 0; i < cols * rows && i < input.suspectMask.length; i++) {
+      if (input.suspectMask[i]) {
+        fused[i] = cleaned.grid[i];
+      }
+    }
+    if (!candidateIsPlausible(fused, input.grid, cols, rows, context)) {
+      return null;
+    }
+    const score = craftScore(fused, cols, rows);
+    return {
+      grid: fused,
+      score: score.total,
+      colors: countDistinctColors(fused),
+      beads: score.beads,
+      anchorScore,
+    };
+  }
+
   if (
-    !candidateIsPlausible(repaired.grid, input.grid, cols, rows, context)
-  )
+    !candidateIsPlausible(cleaned.grid, input.grid, cols, rows, context)
+  ) {
     return null;
-  const score = craftScore(repaired.grid, cols, rows);
+  }
+  const score = craftScore(cleaned.grid, cols, rows);
   return {
-    grid: repaired.grid,
+    grid: cleaned.grid,
     score: score.total,
-    colors: repaired.colorsAfter,
+    colors: cleaned.colorsAfter,
     beads: score.beads,
+    anchorScore: 1,
   };
 }
 
-// The local-only repair, used as the fallback and as the bar the model must beat.
+// The local-only repair, used as the fallback and as a zero-network action.
 export function localRepair(input: RepairInput): RepairOutcome {
   const before = craftScore(input.grid, input.cols, input.rows);
+  const constrained = remapGridToAllowed(input.grid, input.allowedPaletteIds);
   const repaired = repairScannedGrid(
-    input.grid,
+    constrained,
     input.cols,
     input.rows,
     paletteOklab,
     {
-      maxColors: input.maxColors ?? 16,
+      maxColors: effectiveMaxColorsFor(input),
       strictMaxColors: input.maxColors !== undefined,
       fillNeighbours: 5,
     },
   );
-  const after = craftScore(repaired.grid, input.cols, input.rows);
+  let finalGrid = repaired.grid;
+  if (input.repairScope === "local_guarded" && input.suspectMask) {
+    finalGrid = Array.from(constrained);
+    for (
+      let i = 0;
+      i < input.cols * input.rows && i < input.suspectMask.length;
+      i++
+    ) {
+      if (input.suspectMask[i]) finalGrid[i] = repaired.grid[i];
+    }
+  }
+  const after = craftScore(finalGrid, input.cols, input.rows);
   return {
-    grid: repaired.grid,
+    grid: finalGrid,
     image: "",
     scoreBefore: before.total,
     scoreAfter: after.total,
-    colors: repaired.colorsAfter,
+    colors: countDistinctColors(finalGrid),
     beads: after.beads,
     candidates: 0,
     fellBack: false,
+    changedCells: diffGridCells(input.grid, finalGrid),
   };
 }
 
@@ -558,31 +868,47 @@ export type GridFromImagesOptions = RepairInput & {
 };
 
 // Turn one or more model images into the best board grid available.
-//
-// Multiple images are scored and the best kept, because a single model sample is
-// unreliable in a way that varies independently per draw: the same prompt yields
-// a clean chart on one attempt and a redrawn character on the next. Sampling
-// twice and keeping the better craft score raises the floor without asking the
-// user to retry by hand.
 export async function gridFromRepairedImages(
   images: readonly string[],
   input: GridFromImagesOptions,
 ): Promise<RepairOutcome> {
   const cols = input.cols;
   const rows = input.rows;
-  const allowed = input.allowedPaletteIds
-    ? new Set(input.allowedPaletteIds)
-    : undefined;
+  const scope: RepairScope =
+    input.repairScope ?? (input.suspectMask ? "local_guarded" : "full_redraw");
+  const allowed =
+    input.allowedPaletteIds && input.allowedPaletteIds.length > 0
+      ? new Set(input.allowedPaletteIds)
+      : undefined;
   const before = craftScore(input.grid, cols, rows);
-  const local = localRepair(input);
+  const local = localRepair({ ...input, repairScope: "full_redraw" });
   const baseline =
     input.baselineScore ?? Math.max(before.total, local.scoreAfter);
 
-  // Detect a local draft poisoned by background overflow (e.g. a cutting mat
-  // misread as ~2200 phantom beads). Its craft score can be near 100, so using
-  // it as an absolute baseline would reject a clean chart that correctly
-  // extracted the subject. When that happened and the model's candidate has a
-  // clean frame, the candidate wins without the baseline veto.
+  if (scope === "local_guarded" && input.suspectMask) {
+    let suspectCount = 0;
+    for (let i = 0; i < cols * rows && i < input.suspectMask.length; i++) {
+      if (input.suspectMask[i]) suspectCount++;
+    }
+    if (suspectCount === 0) {
+      const copy = Array.from(input.grid, (v) => (v >= 0 ? v : -1));
+      return {
+        grid: copy,
+        image: "",
+        scoreBefore: before.total,
+        scoreAfter: before.total,
+        colors: countDistinctColors(copy),
+        beads: before.beads,
+        candidates: images.filter(Boolean).length,
+        fellBack: true,
+        changedCells: [],
+        reason:
+          input.failureReason ??
+          "当前没有待修复的可疑格，已保留高置信原稿；如需整盘重绘请切换「全图重绘」",
+      };
+    }
+  }
+
   let refBeads = 0;
   for (let i = 0; i < cols * rows; i++) {
     if (input.grid[i] >= 0) refBeads++;
@@ -611,25 +937,91 @@ export async function gridFromRepairedImages(
     } catch {
       continue;
     }
-    const raw = sampleModelImageWithAutoLattice(img, cols, rows, allowed);
-    const result = evaluate(raw, input, cols, rows, context);
-    if (result && (!best || result.score > best.score)) {
+    const raw = sampleModelImageWithAutoLattice(img, cols, rows, allowed, {
+      referenceGrid: input.grid,
+      referenceSubjectBox: input.referenceSubjectBox,
+      suspectMask: input.suspectMask,
+      localOverflow,
+      alignToReference: input.alignToReference,
+    });
+    const result = evaluate(raw, input, cols, rows, context, scope);
+    if (
+      result &&
+      (!best ||
+        result.score + result.anchorScore * 4 >
+          best.score + best.anchorScore * 4)
+    ) {
       best = result;
       bestImage = image;
     }
   }
 
   if (!best) {
-    // Nothing usable came back. Keep the local reading and say why.
+    const safeCopy =
+      scope === "local_guarded"
+        ? Array.from(input.grid, (v) => (v >= 0 ? v : -1))
+        : local.grid;
+    const safeAfter = craftScore(safeCopy, cols, rows);
     return {
-      ...local,
+      grid: safeCopy,
+      image: "",
+      scoreBefore: before.total,
+      scoreAfter: safeAfter.total,
+      colors: countDistinctColors(safeCopy),
+      beads: safeAfter.beads,
       candidates,
       fellBack: true,
+      changedCells: diffGridCells(input.grid, safeCopy),
       reason:
         input.failureReason ??
         (candidates
-          ? "AI 返回的图纸与实拍差距过大，已保留本地识别结果"
+          ? "AI 返回的图纸与实拍高置信锚点差距过大，已保留本地识别结果"
           : "AI 修图没有返回可用图片，已保留本地识别结果"),
+    };
+  }
+
+  if (scope === "local_guarded") {
+    const changedCells = diffGridCells(input.grid, best.grid);
+    if (changedCells.length === 0) {
+      return {
+        grid: Array.from(input.grid, (v) => (v >= 0 ? v : -1)),
+        image: "",
+        scoreBefore: before.total,
+        scoreAfter: before.total,
+        colors: countDistinctColors(input.grid),
+        beads: before.beads,
+        candidates,
+        fellBack: true,
+        changedCells: [],
+        reason: input.failureReason ?? "AI 局部精修未发现需要改动的可疑格，已保留本地豆稿",
+      };
+    }
+    if (input.baselineScore !== 0 && best.score < before.total - 4) {
+      return {
+        grid: Array.from(input.grid, (v) => (v >= 0 ? v : -1)),
+        image: "",
+        scoreBefore: before.total,
+        scoreAfter: before.total,
+        colors: countDistinctColors(input.grid),
+        beads: before.beads,
+        candidates,
+        fellBack: true,
+        changedCells: [],
+        reason:
+          input.failureReason ??
+          "AI 局部精修后结构可拼性下降，已保留本地识别结果",
+      };
+    }
+    return {
+      grid: best.grid,
+      image: bestImage,
+      scoreBefore: before.total,
+      scoreAfter: best.score,
+      colors: best.colors,
+      beads: best.beads,
+      candidates,
+      fellBack: false,
+      changedCells,
     };
   }
 
@@ -641,17 +1033,13 @@ export async function gridFromRepairedImages(
     (candBorderFill < refBorderFill * 0.6 ||
       (candFill <= 0.8 && (candFill < refFill || candFill <= 0.5)));
 
-  // Even a plausible candidate can be no better than the local draft. In that
-  // case the local repaired grid must be kept for real -- returning the model's
-  // grid while only flagging `fellBack` silently shipped the worse chart.
-  // The one exception is a local draft that overflowed its frame with phantom
-  // background beads: its inflated craft score is not a meaningful baseline.
   if (!bypassBaseline && best.score <= baseline) {
     return {
       ...local,
       scoreBefore: before.total,
       candidates,
       fellBack: true,
+      changedCells: diffGridCells(input.grid, local.grid),
       reason:
         input.failureReason ??
         "AI 修图结果未超过本地基准，已保留本地豆稿",
@@ -667,15 +1055,268 @@ export async function gridFromRepairedImages(
     beads: best.beads,
     candidates,
     fellBack: false,
+    changedCells: diffGridCells(input.grid, best.grid),
+  };
+}
+
+// Apply validated sparse 1-based VLM coordinate patches onto the current grid.
+export function applyGridPatches(
+  patches: readonly GridPatchItem[],
+  input: {
+    cols: number;
+    rows: number;
+    grid: readonly number[];
+    allowedPaletteIds?: readonly number[];
+    suspectMask?: Uint8Array;
+    repairScope?: RepairScope;
+  },
+): RepairOutcome & {
+  appliedCount: number;
+  skippedLocked: number;
+  skippedInvalid: number;
+} {
+  const { cols, rows } = input;
+  const scope: RepairScope = input.repairScope ?? "local_guarded";
+  const allowedSet =
+    input.allowedPaletteIds && input.allowedPaletteIds.length > 0
+      ? new Set(input.allowedPaletteIds)
+      : null;
+
+  const next = Array.from(input.grid, (v) => (v >= 0 ? v : -1));
+  let appliedCount = 0;
+  let skippedLocked = 0;
+  let skippedInvalid = 0;
+
+  for (const item of patches) {
+    if (!item || !Number.isInteger(item.col) || !Number.isInteger(item.row)) {
+      skippedInvalid++;
+      continue;
+    }
+    if (item.col < 1 || item.col > cols || item.row < 1 || item.row > rows) {
+      skippedInvalid++;
+      continue;
+    }
+    const idx = (item.row - 1) * cols + (item.col - 1);
+    if (
+      scope === "local_guarded" &&
+      input.suspectMask &&
+      idx < input.suspectMask.length &&
+      input.suspectMask[idx] === 0
+    ) {
+      skippedLocked++;
+      continue;
+    }
+
+    let nextId = -1;
+    const rawCode =
+      item.mardCode === null || item.mardCode === undefined
+        ? "EMPTY"
+        : String(item.mardCode).trim().toUpperCase();
+    if (
+      rawCode === "" ||
+      rawCode === "EMPTY" ||
+      rawCode === "NONE" ||
+      rawCode === "-1"
+    ) {
+      nextId = -1;
+    } else {
+      const pid = paletteCodes.indexOf(rawCode);
+      if (pid < 0 || (allowedSet && !allowedSet.has(pid))) {
+        skippedInvalid++;
+        continue;
+      }
+      nextId = pid;
+    }
+
+    next[idx] = nextId;
+    appliedCount++;
+  }
+
+  const before = craftScore(input.grid, cols, rows);
+  const after = craftScore(next, cols, rows);
+  const changedCells = diffGridCells(input.grid, next);
+
+  if (changedCells.length === 0) {
+    return {
+      grid: Array.from(input.grid, (v) => (v >= 0 ? v : -1)),
+      image: "",
+      scoreBefore: before.total,
+      scoreAfter: before.total,
+      colors: countDistinctColors(input.grid),
+      beads: before.beads,
+      candidates: 1,
+      fellBack: true,
+      changedCells: [],
+      appliedCount,
+      skippedLocked,
+      skippedInvalid,
+      reason:
+        patches.length > 0 && skippedLocked > 0 && appliedCount === 0
+          ? "AI 建议的坐标均位于已锁定的高置信格内，已保护原稿未改动；如需全盘放开可切「全图重绘」"
+          : "AI 未发现需修改的可疑格，已保留当前豆稿",
+    };
+  }
+
+  return {
+    grid: next,
+    image: "",
+    scoreBefore: before.total,
+    scoreAfter: after.total,
+    colors: countDistinctColors(next),
+    beads: after.beads,
+    candidates: 1,
+    fellBack: false,
+    changedCells,
+    appliedCount,
+    skippedLocked,
+    skippedInvalid,
+  };
+}
+
+// Render a 1:1 aligned pair of ruler-annotated images (`<= 1024px` max edge)
+// for `POST /api/studio/patch`:
+//   1. `warpedImage`: rectified photo + grid lines + 1..cols / 1..rows rulers
+//   2. `draftImage` : current bead draft + cyan boxes on suspect cells + rulers
+export async function renderPatchReferencePair(input: {
+  warpedUrl: string;
+  grid: readonly number[];
+  cols: number;
+  rows: number;
+  suspectMask?: Uint8Array;
+}): Promise<{ warpedImage: string; draftImage: string }> {
+  const { warpedUrl, grid, cols, rows, suspectMask } = input;
+  const img = await loadImage(warpedUrl);
+  const pad = 26;
+  const maxInner = 1024 - pad * 2;
+  const cellPx = Math.max(
+    6,
+    Math.min(18, Math.floor(maxInner / Math.max(1, cols, rows))),
+  );
+  const innerW = cols * cellPx;
+  const innerH = rows * cellPx;
+  const totalW = innerW + pad * 2;
+  const totalH = innerH + pad * 2;
+
+  const drawAxesAndGrid = (
+    ctx: CanvasRenderingContext2D,
+    strongSuspect: boolean,
+  ) => {
+    ctx.fillStyle = "#f4f6f9";
+    ctx.fillRect(0, 0, totalW, pad);
+    ctx.fillRect(0, totalH - pad, totalW, pad);
+    ctx.fillRect(0, 0, pad, totalH);
+    ctx.fillRect(totalW - pad, 0, pad, totalH);
+
+    // Minor and major 5/10 grid lines
+    for (let c = 0; c <= cols; c++) {
+      const x = pad + c * cellPx + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, pad);
+      ctx.lineTo(x, pad + innerH);
+      if (c % 10 === 0) {
+        ctx.strokeStyle = "rgba(201, 42, 42, 0.72)";
+        ctx.lineWidth = 1.4;
+      } else if (c % 5 === 0) {
+        ctx.strokeStyle = "rgba(217, 72, 15, 0.55)";
+        ctx.lineWidth = 1.1;
+      } else {
+        ctx.strokeStyle = "rgba(20, 40, 70, 0.22)";
+        ctx.lineWidth = 0.75;
+      }
+      ctx.stroke();
+    }
+    for (let r = 0; r <= rows; r++) {
+      const y = pad + r * cellPx + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(pad, y);
+      ctx.lineTo(pad + innerW, y);
+      if (r % 10 === 0) {
+        ctx.strokeStyle = "rgba(201, 42, 42, 0.72)";
+        ctx.lineWidth = 1.4;
+      } else if (r % 5 === 0) {
+        ctx.strokeStyle = "rgba(217, 72, 15, 0.55)";
+        ctx.lineWidth = 1.1;
+      } else {
+        ctx.strokeStyle = "rgba(20, 40, 70, 0.22)";
+        ctx.lineWidth = 0.75;
+      }
+      ctx.stroke();
+    }
+
+    if (strongSuspect && suspectMask) {
+      ctx.strokeStyle = "#00d4b2";
+      ctx.lineWidth = Math.max(1.4, cellPx * 0.14);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          if (!suspectMask[r * cols + c]) continue;
+          ctx.strokeRect(
+            pad + c * cellPx + 1,
+            pad + r * cellPx + 1,
+            Math.max(2, cellPx - 2),
+            Math.max(2, cellPx - 2),
+          );
+        }
+      }
+    }
+
+    // 1-based ruler labels
+    const colStep = cols <= 16 ? 1 : cols <= 40 ? 2 : 5;
+    const rowStep = rows <= 16 ? 1 : rows <= 40 ? 2 : 5;
+    ctx.fillStyle = "#1d2939";
+    ctx.font = "600 10px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (let c = 1; c <= cols; c++) {
+      if (c !== 1 && c !== cols && c % colStep !== 0) continue;
+      const cx = pad + (c - 0.5) * cellPx;
+      ctx.fillText(String(c), cx, pad * 0.5);
+      ctx.fillText(String(c), cx, totalH - pad * 0.5);
+    }
+    for (let r = 1; r <= rows; r++) {
+      if (r !== 1 && r !== rows && r % rowStep !== 0) continue;
+      const cy = pad + (r - 0.5) * cellPx;
+      ctx.fillText(String(r), pad * 0.5, cy);
+      ctx.fillText(String(r), totalW - pad * 0.5, cy);
+    }
+  };
+
+  const c1 = document.createElement("canvas");
+  c1.width = totalW;
+  c1.height = totalH;
+  const ctx1 = c1.getContext("2d");
+
+  const c2 = document.createElement("canvas");
+  c2.width = totalW;
+  c2.height = totalH;
+  const ctx2 = c2.getContext("2d");
+
+  if (!ctx1 || !ctx2) {
+    return { warpedImage: warpedUrl, draftImage: warpedUrl };
+  }
+
+  ctx1.fillStyle = "#ffffff";
+  ctx1.fillRect(0, 0, totalW, totalH);
+  ctx1.drawImage(img, pad, pad, innerW, innerH);
+  drawAxesAndGrid(ctx1, false);
+
+  ctx2.fillStyle = "#ffffff";
+  ctx2.fillRect(0, 0, totalW, totalH);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const id = grid[r * cols + c] ?? -1;
+      ctx2.fillStyle = id >= 0 ? (paletteHex[id] ?? "#888888") : "#ffffff";
+      ctx2.fillRect(pad + c * cellPx, pad + r * cellPx, cellPx, cellPx);
+    }
+  }
+  drawAxesAndGrid(ctx2, true);
+
+  return {
+    warpedImage: c1.toDataURL("image/jpeg", 0.9),
+    draftImage: c2.toDataURL("image/png"),
   };
 }
 
 // Build the request body for the gateway.
-//
-// `flatten` decides how negatives travel: vendors with a `negative_prompt` field
-// get them separately, and the rest need them folded into the prompt text. The
-// caller knows which vendor is connected, so this stays a parameter rather than a
-// guess.
 export function repairRequest(
   prompt: CraftPrompt,
   warped: string,

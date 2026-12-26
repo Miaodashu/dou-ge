@@ -62,6 +62,38 @@ function extractBalancedJsonObject(input) {
   return null;
 }
 
+function extractBalancedJsonArray(input) {
+  const start = input.indexOf("[");
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "[") {
+      depth++;
+    } else if (ch === "]") {
+      depth--;
+      if (depth === 0) return input.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
 // Clean whatever a vision model said into the shape the client expects. This
 // function must never throw: malformed model output is expected, not a bug.
 export function sanitizeVisionAnalysis(raw) {
@@ -190,6 +222,113 @@ export function sanitizeVisionAnalysis(raw) {
     dominantColors,
     watermarkRegions,
     confidence: finite(obj.confidence) ? clamp01(obj.confidence) : 0,
+  };
+}
+
+// Sanitize VLM sparse coordinate patches into strict 1-based `{ col, row, mardCode }`
+// entries within `[1..cols] x [1..rows]` and `MARD_CODES` (plus optional `allowedCodes`).
+export function sanitizeVisionPatch(
+  raw,
+  { cols = 128, rows = 128, allowedCodes } = {},
+) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    let text = raw.trim();
+    text = text.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+    const arrStart = text.indexOf("[");
+    const objStart = text.indexOf("{");
+    if (arrStart >= 0 && (objStart < 0 || arrStart < objStart)) {
+      const arrJson = extractBalancedJsonArray(text);
+      if (!arrJson) {
+        throw new Error("视觉模型返回了无法解析的补丁内容");
+      }
+      parsed = { patches: JSON.parse(arrJson) };
+    } else {
+      const json = extractBalancedJsonObject(text);
+      if (!json) {
+        throw new Error("视觉模型返回了无法解析的补丁内容");
+      }
+      parsed = JSON.parse(json);
+    }
+  }
+
+  const maxCol =
+    typeof cols === "number" && Number.isInteger(cols) && cols >= 4 && cols <= 128
+      ? cols
+      : 128;
+  const maxRow =
+    typeof rows === "number" && Number.isInteger(rows) && rows >= 4 && rows <= 128
+      ? rows
+      : 128;
+
+  let allowedSet = null;
+  if (Array.isArray(allowedCodes) && allowedCodes.length > 0) {
+    const valid = allowedCodes
+      .filter((c) => typeof c === "string")
+      .map((c) => c.trim().toUpperCase())
+      .filter((c) => !MARD_CODES.size || MARD_CODES.has(c));
+    allowedSet = new Set(valid);
+  }
+
+  const obj =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed
+      : { patches: Array.isArray(parsed) ? parsed : [] };
+  const rawList = Array.isArray(obj.patches) ? obj.patches : [];
+  const byCoord = new Map();
+
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const col = Number(item.col);
+    const row = Number(item.row);
+    if (
+      !Number.isInteger(col) ||
+      !Number.isInteger(row) ||
+      col < 1 ||
+      col > maxCol ||
+      row < 1 ||
+      row > maxRow
+    ) {
+      continue;
+    }
+
+    let mardCode = null;
+    const rawCode =
+      item.mardCode === null || item.mardCode === undefined
+        ? "EMPTY"
+        : typeof item.mardCode === "string" || typeof item.mardCode === "number"
+          ? String(item.mardCode).trim().toUpperCase()
+          : null;
+    if (rawCode === null) continue;
+
+    if (
+      rawCode === "" ||
+      rawCode === "EMPTY" ||
+      rawCode === "NONE" ||
+      rawCode === "-1"
+    ) {
+      mardCode = null;
+    } else {
+      if (MARD_CODES.size && !MARD_CODES.has(rawCode)) continue;
+      if (allowedSet && !allowedSet.has(rawCode)) continue;
+      mardCode = rawCode;
+    }
+
+    const key = `${col},${row}`;
+    if (!byCoord.has(key) && byCoord.size >= 512) continue;
+    byCoord.set(key, { col, row, mardCode });
+  }
+
+  const note =
+    typeof obj.note === "string"
+      ? obj.note.replace(/[<>]/g, "").trim().slice(0, 80)
+      : typeof obj.summary === "string"
+        ? obj.summary.replace(/[<>]/g, "").trim().slice(0, 80)
+        : "";
+
+  return {
+    patches: [...byCoord.values()],
+    note,
   };
 }
 
@@ -359,23 +498,31 @@ function createOpenAICompatibleAdapter({
     models,
     visionModels,
     capabilities: resolveCapabilities,
-    async analyze({ apiKey, model, prompt, image, request, signal }) {
-      const dataUrl = `data:${image.mime};base64,${image.bytes.toString("base64")}`;
-      const messages = [
+    async analyze({ apiKey, model, prompt, image, images, request, signal }) {
+      const imageList =
+        Array.isArray(images) && images.length > 0
+          ? images
+          : image
+            ? [image]
+            : [];
+      const makeMessages = (imgs) => [
         {
           role: "user",
           content: [
             { type: "text", text: prompt },
-            {
+            ...imgs.map((img) => ({
               type: "image_url",
-              image_url: { url: dataUrl, detail: "high" },
-            },
+              image_url: {
+                url: `data:${img.mime};base64,${img.bytes.toString("base64")}`,
+                detail: "high",
+              },
+            })),
           ],
         },
       ];
       const useThinkingControl =
         id === "DeepSeek" || /deepseek/i.test(String(model || ""));
-      const send = ({ withJsonFormat, withThinking }) =>
+      const send = ({ imgs, withJsonFormat, withThinking }) =>
         sendRequest(request, cleanBase + "/chat/completions", {
           method: "POST",
           headers: {
@@ -384,7 +531,7 @@ function createOpenAICompatibleAdapter({
           },
           body: JSON.stringify({
             model,
-            messages,
+            messages: makeMessages(imgs),
             ...(withJsonFormat
               ? { response_format: { type: "json_object" } }
               : {}),
@@ -396,15 +543,27 @@ function createOpenAICompatibleAdapter({
           signal,
         });
       let res = await send({
+        imgs: imageList,
         withJsonFormat: true,
         withThinking: useThinkingControl,
       });
-      // Some OpenAI-compatible endpoints reject `response_format` or `thinking`
-      // outright with HTTP 400. Retry once without either instead of failing
-      // the analysis.
+      // Some OpenAI-compatible endpoints reject `response_format`, `thinking`,
+      // or multi-image content arrays with HTTP 400. Retry cleanly in order.
       if (res.status === 400) {
         await res.body?.cancel();
-        res = await send({ withJsonFormat: false, withThinking: false });
+        res = await send({
+          imgs: imageList,
+          withJsonFormat: false,
+          withThinking: false,
+        });
+      }
+      if (res.status === 400 && imageList.length > 1) {
+        await res.body?.cancel();
+        res = await send({
+          imgs: [imageList[0]],
+          withJsonFormat: false,
+          withThinking: false,
+        });
       }
       if (!res.ok) {
         throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
@@ -634,7 +793,13 @@ function createGeminiAdapter(sendRequest) {
     models,
     visionModels,
     capabilities: resolveCapabilities,
-    async analyze({ apiKey, model, prompt, image, request, signal }) {
+    async analyze({ apiKey, model, prompt, image, images, request, signal }) {
+      const imageList =
+        Array.isArray(images) && images.length > 0
+          ? images
+          : image
+            ? [image]
+            : [];
       const res = await sendRequest(request,
         `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`,
         {
@@ -649,12 +814,12 @@ function createGeminiAdapter(sendRequest) {
                 role: "user",
                 parts: [
                   { text: prompt },
-                  {
+                  ...imageList.map((img) => ({
                     inlineData: {
-                      mimeType: image.mime,
-                      data: image.bytes.toString("base64"),
+                      mimeType: img.mime,
+                      data: img.bytes.toString("base64"),
                     },
-                  },
+                  })),
                 ],
               },
             ],
@@ -925,17 +1090,25 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
       }
       await readLimitedText(res, PROBE_LIMIT);
     },
-    async analyze({ apiKey, model, prompt, image, request, signal }) {
-      const dataUrl = `data:${image.mime};base64,${image.bytes.toString("base64")}`;
-      const messages = [
+    async analyze({ apiKey, model, prompt, image, images, request, signal }) {
+      const imageList =
+        Array.isArray(images) && images.length > 0
+          ? images
+          : image
+            ? [image]
+            : [];
+      const makeMessages = (imgs) => [
         {
           role: "user",
           content: [
             { type: "text", text: prompt },
-            {
+            ...imgs.map((img) => ({
               type: "image_url",
-              image_url: { url: dataUrl, detail: "high" },
-            },
+              image_url: {
+                url: `data:${img.mime};base64,${img.bytes.toString("base64")}`,
+                detail: "high",
+              },
+            })),
           ],
         },
       ];
@@ -945,7 +1118,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
         : /qwen/i.test(modelId)
           ? { enable_thinking: false }
           : {};
-      const send = (options = {}) =>
+      const send = (imgs, options = {}) =>
         sendRequest(request, `${compatBase}/chat/completions`, {
           method: "POST",
           headers: {
@@ -954,7 +1127,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
           },
           body: JSON.stringify({
             model,
-            messages,
+            messages: makeMessages(imgs),
             ...options,
             temperature: 0.1,
             max_tokens: 4096,
@@ -962,13 +1135,17 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
           redirect: "error",
           signal,
         });
-      let res = await send({
+      let res = await send(imageList, {
         response_format: { type: "json_object" },
         ...thinkingControl,
       });
       if (res.status === 400) {
         await res.body?.cancel();
-        res = await send();
+        res = await send(imageList);
+      }
+      if (res.status === 400 && imageList.length > 1) {
+        await res.body?.cancel();
+        res = await send([imageList[0]]);
       }
       if (!res.ok) {
         throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });

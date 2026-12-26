@@ -285,6 +285,16 @@
   height: 36px;
   border-radius: 11px;
 }
+.studio5 .benchActions5 .benchPrimaryWrap5 {
+  border-radius: 19px;
+}
+.studio5[data-palette="reference-neo"] .benchActions5 .benchPrimaryWrap5 {
+  box-shadow: var(--neo-raised);
+}
+.studio5[data-palette="reference-neo"] .benchActions5 .benchPrimaryWrap5 button.benchPrimary5 {
+  box-shadow: none;
+  height: 100%;
+}
 .studio5 .benchActions5 button.benchPrimary5 {
   position: relative;
 }
@@ -377,6 +387,10 @@
     width: 30px;
     height: 30px;
   }
+  .studio5 .benchActions5 .benchPrimaryWrap5 {
+    grid-column: 1 / -1;
+    border-radius: 14px;
+  }
   .studio5 .benchActions5 button.benchPrimary5 {
     grid-column: 1 / -1;
     min-height: 64px;
@@ -401,6 +415,9 @@
   }
 }
 @media (prefers-contrast: more), (forced-colors: active) {
+  .studio5[data-palette="reference-neo"] .benchActions5 .benchPrimaryWrap5 {
+    box-shadow: none;
+  }
   .studio5[data-palette="reference-neo"] .benchActions5 button {
     box-shadow: none;
     border-color: currentColor;

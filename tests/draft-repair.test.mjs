@@ -20,11 +20,17 @@ const { outputFiles } = buildSync({
   write: false,
   format: "esm",
 });
-const { repairScannedGrid, craftScore, paletteCodes, paletteOklab } =
-  await import(
-    "data:text/javascript;base64," +
-      Buffer.from(outputFiles[0].contents).toString("base64")
-  );
+const {
+  repairScannedGrid,
+  craftScore,
+  buildSuspectMask,
+  diffGridCells,
+  paletteCodes,
+  paletteOklab,
+} = await import(
+  "data:text/javascript;base64," +
+    Buffer.from(outputFiles[0].contents).toString("base64")
+);
 
 const idx = (code) => {
   const i = paletteCodes.indexOf(code);
@@ -914,6 +920,262 @@ test("a 20x10 chart centered inside a 1024 squared canvas trims top/bottom white
         modelGrid[i],
         `cell ${i} shifted after trimming the top/bottom white bands`,
       );
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("AC-03: buildSuspectMask marks low-confidence, watermarks, pinholes, strays + 1-cell ring, and exempts manual seeds/anchors", () => {
+  const w = 12,
+    h = 12;
+  const grid = new Array(w * h).fill(-1);
+  // Solid high-confidence block in [1..6, 1..6]
+  rect(grid, w, 1, 1, 6, 6, BLACK);
+  // Interior 1-cell hole at (3, 3) -> 8 occupied neighbours
+  grid[3 * w + 3] = -1;
+  // Floating stray bead at (10, 10)
+  grid[10 * w + 10] = RED;
+
+  const manualEmpty = 3 * w + 2; // adjacent to hole (3,3), would be dilated without exemption
+  const manualAnchor = 10 * w + 9; // adjacent to stray (10,10), would be dilated without exemption
+
+  const res = buildSuspectMask({
+    grid,
+    w,
+    h,
+    lowConfidenceCells: [1 * w + 1],
+    watermarkRegions: [[0.75, 0.0, 1.0, 0.25]], // cols 9..11, rows 0..2
+    emptySeeds: [manualEmpty],
+    anchors: [{ cellIndex: manualAnchor, paletteId: BLACK }],
+    bufferRadius: 1,
+  });
+
+  // Core + 1-cell buffer marked
+  assert.equal(res.mask[3 * w + 3], 1, "interior pinhole must be suspect");
+  assert.equal(res.mask[3 * w + 4], 1, "1-cell buffer around pinhole must be suspect");
+  assert.equal(res.mask[10 * w + 10], 1, "isolated stray must be suspect");
+  assert.equal(res.mask[1 * w + 1], 1, "low-confidence cell must be suspect");
+  assert.equal(res.mask[0 * w + 10], 1, "watermark box cell must be suspect");
+
+  // Deep high-confidence interior cell (5, 5) has distance >= 2 from all defects -> locked 0
+  assert.equal(res.mask[5 * w + 5], 0, "clean interior high-confidence cell must stay locked");
+
+  // Manual calibration cells must be strictly exempted (0) even inside dilation ring
+  assert.equal(res.mask[manualEmpty], 0, "manual emptySeed must stay 0");
+  assert.equal(res.mask[manualAnchor], 0, "manual colour anchor must stay 0");
+});
+
+test("AC-03 & AC-04: local_guarded locks all non-suspect cells on image redraw & VLM patch, and rejects off-pose hallucinations", async () => {
+  const { outputFiles: repairFiles } = buildSync({
+    stdin: {
+      contents:
+        "export * from './scan-repair-ai';export * from '../algorithm/color';export * from '../algorithm/draft-repair'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { gridFromRepairedImages, applyGridPatches, paletteRgb } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(repairFiles[0].contents).toString("base64")
+  );
+
+  const cols = 10,
+    rows = 10;
+  const F5 = idx("F5");
+  const baseGrid = new Array(cols * rows).fill(-1);
+  rect(baseGrid, cols, 0, 0, 9, 9, BLACK);
+  // Carve four corners so fill < 96%
+  baseGrid[0] = -1;
+  baseGrid[9] = -1;
+  baseGrid[90] = -1;
+  baseGrid[99] = -1;
+  // Wash out two suspect eye cells at (4,4) and (5,4)
+  const eyeL = 4 * cols + 4;
+  const eyeR = 4 * cols + 5;
+  const mask = new Uint8Array(cols * rows);
+  mask[eyeL] = 1;
+  mask[eyeR] = 1;
+
+  // Model returns mostly matching BLACK body, plus F5 on eyes AND attempts to
+  // overwrite locked cell (2,2) with YELLOW!
+  const lockedTarget = 2 * cols + 2;
+  const modelGrid = baseGrid.slice();
+  modelGrid[eyeL] = F5;
+  modelGrid[eyeR] = F5;
+  modelGrid[lockedTarget] = YELLOW;
+
+  const restore = installMockModel({ grid: modelGrid, paletteRgb });
+  try {
+    const guarded = await gridFromRepairedImages(["mock://guarded"], {
+      warped: "",
+      cols,
+      rows,
+      grid: baseGrid,
+      suspectMask: mask,
+      repairScope: "local_guarded",
+    });
+    assert.equal(guarded.fellBack, false, guarded.reason);
+    assert.equal(guarded.grid[eyeL], F5, "suspect cell should be updated");
+    assert.equal(guarded.grid[eyeR], F5, "suspect cell should be updated");
+    assert.equal(
+      guarded.grid[lockedTarget],
+      BLACK,
+      "locked high-confidence cell must stay 100% unchanged",
+    );
+    assert.deepEqual(guarded.changedCells, [eyeL, eyeR]);
+    for (const c of guarded.changedCells) {
+      assert.equal(mask[c], 1, "changedCells must be a strict subset of suspectMask");
+    }
+  } finally {
+    restore();
+  }
+
+  // Negative check: completely off-pose hallucinated model draw (all RED -> 0% anchor match with BLACK)
+  const hallucinatedGrid = baseGrid.map((v) => (v >= 0 ? RED : -1));
+  const restoreBad = installMockModel({ grid: hallucinatedGrid, paletteRgb });
+  try {
+    const rejected = await gridFromRepairedImages(["mock://hallucinated"], {
+      warped: "",
+      cols,
+      rows,
+      grid: baseGrid,
+      suspectMask: mask,
+      repairScope: "local_guarded",
+    });
+    assert.equal(rejected.fellBack, true);
+    assert.deepEqual(rejected.grid, baseGrid, "hallucinated draw must not touch draft");
+    assert.deepEqual(rejected.changedCells, []);
+  } finally {
+    restoreBad();
+  }
+
+  // VLM Grid Patch (`applyGridPatches`) respects suspectMask, 1-based bounds, and allowedPaletteIds
+  const patchRes = applyGridPatches(
+    [
+      { col: 5, row: 5, mardCode: "F5" }, // 1-based (5,5) -> index 4*10+4 = eyeL (suspect)
+      { col: 3, row: 3, mardCode: "A5" }, // 1-based (3,3) -> locked cell -> skippedLocked
+      { col: 0, row: 1, mardCode: "F5" }, // out of bounds -> skippedInvalid
+      { col: 6, row: 5, mardCode: "ZZ99" }, // invalid code -> skippedInvalid
+    ],
+    {
+      cols,
+      rows,
+      grid: baseGrid,
+      allowedPaletteIds: [BLACK, F5],
+      suspectMask: mask,
+      repairScope: "local_guarded",
+    },
+  );
+  assert.equal(patchRes.fellBack, false);
+  assert.equal(patchRes.appliedCount, 1);
+  assert.equal(patchRes.skippedLocked, 1);
+  assert.equal(patchRes.skippedInvalid, 2);
+  assert.equal(patchRes.grid[eyeL], F5);
+  assert.equal(patchRes.grid[lockedTarget], BLACK);
+  assert.deepEqual(patchRes.changedCells, [eyeL]);
+});
+
+test("AC-05: centered 12x12 subject on a 24x24 pegboard aligns back to [6..17, 6..17] without white-margin stretch, and localRepair honours allowedPaletteIds", async () => {
+  const { outputFiles: repairFiles } = buildSync({
+    stdin: {
+      contents:
+        "export * from './scan-repair-ai';export * from '../algorithm/color';export * from '../algorithm/draft-repair'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { gridFromRepairedImages, localRepair, paletteRgb } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(repairFiles[0].contents).toString("base64")
+  );
+
+  const cols = 24,
+    rows = 24;
+  const F5 = idx("F5");
+  const A4 = idx("A4");
+  const allowed = [BLACK, F5, A4];
+
+  // Local scan has a 12x12 character at [6..17, 6..17] surrounded by legitimate empty pegs,
+  // plus an out-of-pool stray colour RED inside the figure.
+  const refGrid = new Array(cols * rows).fill(-1);
+  for (let y = 6; y <= 17; y++) {
+    for (let x = 6; x <= 17; x++) {
+      refGrid[y * cols + x] = (x + y) % 2 === 0 ? BLACK : F5;
+    }
+  }
+  refGrid[10 * cols + 10] = RED; // out-of-pool colour
+  refGrid[11 * cols + 11] = -1; // interior hole
+
+  // 1. localRepair maps out-of-pool RED into allowed `{H7, F5, A4}` and fills the interior hole
+  const localOut = localRepair({
+    warped: "",
+    cols,
+    rows,
+    grid: refGrid,
+    allowedPaletteIds: allowed,
+  });
+  const usedLocal = new Set(localOut.grid.filter((v) => v >= 0));
+  for (const id of usedLocal) {
+    assert.ok(allowed.includes(id), `localRepair leaked disallowed colour ${id}`);
+  }
+  assert.ok(localOut.grid[11 * cols + 11] >= 0, "interior hole should be filled");
+  assert.ok(localOut.changedCells.length >= 2);
+
+  // 2. Diffusion model returns a 512x512 white canvas where the 12x12 subject is drawn
+  // with arbitrary model margins [80..416, 96..432] (shifted & scaled!).
+  // Without subject-box alignment, autoTrimWhiteMargin would stretch those 12x12 beads to 24x24!
+  const expectedModelSubject = new Array(cols * rows).fill(-1);
+  for (let y = 6; y <= 17; y++) {
+    for (let x = 6; x <= 17; x++) {
+      expectedModelSubject[y * cols + x] = (x + y) % 2 === 0 ? BLACK : A4;
+    }
+  }
+  const W = 512,
+    H = 512;
+  const xStart = 80,
+    yStart = 96,
+    boxSpan = 336; // 28px per cell for 12 cells
+  const bitmap = new Uint8ClampedArray(W * H * 4).fill(255);
+  for (let sy = 0; sy < 12; sy++) {
+    for (let sx = 0; sx < 12; sx++) {
+      const id = expectedModelSubject[(6 + sy) * cols + (6 + sx)];
+      // Sprinkle a slightly drifted red-ish pixel if needed — sampler must clamp to `allowed`
+      const [r, g, b] = paletteRgb[id];
+      const px0 = xStart + sx * 28 + 3;
+      const py0 = yStart + sy * 28 + 3;
+      for (let py = py0; py < py0 + 22; py++) {
+        for (let px = px0; px < px0 + 22; px++) {
+          const o = (py * W + px) * 4;
+          bitmap[o] = r;
+          bitmap[o + 1] = g;
+          bitmap[o + 2] = b;
+          bitmap[o + 3] = 255;
+        }
+      }
+    }
+  }
+
+  const restore = installMockModel({ width: W, height: H, bitmap, paletteRgb });
+  try {
+    const out = await gridFromRepairedImages(["mock://centered-12x12"], {
+      warped: "",
+      cols,
+      rows,
+      grid: refGrid,
+      allowedPaletteIds: allowed,
+      repairScope: "full_redraw",
+      baselineScore: 0,
+    });
+    assert.equal(out.fellBack, false, out.reason);
+    // Every cell outside [6..17, 6..17] must remain empty (-1), and [6..17, 6..17] must match!
+    assert.deepEqual(diffGridCells(out.grid, expectedModelSubject), []);
+    for (const id of out.grid) {
+      if (id >= 0) assert.ok(allowed.includes(id));
     }
   } finally {
     restore();

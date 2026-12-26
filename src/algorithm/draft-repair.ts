@@ -268,6 +268,168 @@ export function repairScannedGrid(
   };
 }
 
+export type SuspectRegion = readonly [number, number, number, number];
+
+export type SuspectMaskInput = {
+  grid: readonly number[];
+  w: number;
+  h: number;
+  lowConfidenceCells?: readonly number[];
+  inpaintedWatermarkCells?: readonly number[];
+  watermarkRegions?: readonly SuspectRegion[];
+  emptySeeds?: readonly number[];
+  anchors?: readonly { cellIndex: number; paletteId: number }[];
+  bufferRadius?: number;
+};
+
+export type SuspectMaskResult = {
+  mask: Uint8Array;
+  coreCells: number[];
+  suspectCells: number[];
+  lockedCount: number;
+};
+
+export function diffGridCells(
+  before: readonly number[],
+  after: readonly number[],
+): number[] {
+  const len = Math.min(before.length, after.length);
+  const changed: number[] = [];
+  for (let i = 0; i < len; i++) {
+    const a = before[i] !== undefined && before[i] >= 0 ? before[i] : -1;
+    const b = after[i] !== undefined && after[i] >= 0 ? after[i] : -1;
+    if (a !== b) changed.push(i);
+  }
+  return changed;
+}
+
+// Build a deterministic suspect mask (1 = editable suspect cell, 0 = locked
+// high-confidence anchor cell) from low-confidence scanner flags, watermark /
+// glare boxes, 1-cell structural pinholes/strays/speckles, plus a 1-cell
+// Chebyshev buffer ring. User-calibrated seeds and color anchors are exempted.
+export function buildSuspectMask(input: SuspectMaskInput): SuspectMaskResult {
+  const w = Math.max(0, Math.floor(input.w));
+  const h = Math.max(0, Math.floor(input.h));
+  const n = w * h;
+  if (n <= 0) {
+    return {
+      mask: new Uint8Array(0),
+      coreCells: [],
+      suspectCells: [],
+      lockedCount: 0,
+    };
+  }
+
+  const core = new Uint8Array(n);
+  if (input.lowConfidenceCells) {
+    for (const idx of input.lowConfidenceCells) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < n) core[idx] = 1;
+    }
+  }
+  if (input.inpaintedWatermarkCells) {
+    for (const idx of input.inpaintedWatermarkCells) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < n) core[idx] = 1;
+    }
+  }
+  if (input.watermarkRegions && input.watermarkRegions.length > 0) {
+    for (const r of input.watermarkRegions) {
+      if (!r || r.length < 4) continue;
+      const x0 = Math.max(0, Math.min(1, r[0]));
+      const y0 = Math.max(0, Math.min(1, r[1]));
+      const x1 = Math.max(0, Math.min(1, r[2]));
+      const y1 = Math.max(0, Math.min(1, r[3]));
+      if (x1 <= x0 || y1 <= y0) continue;
+      const minGx = Math.max(0, Math.floor(x0 * w));
+      const maxGx = Math.min(w - 1, Math.ceil(x1 * w) - 1);
+      const minGy = Math.max(0, Math.floor(y0 * h));
+      const maxGy = Math.min(h - 1, Math.ceil(y1 * h) - 1);
+      for (let gy = minGy; gy <= maxGy; gy++) {
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          core[gy * w + gx] = 1;
+        }
+      }
+    }
+  }
+
+  for (let gy = 0; gy < h; gy++) {
+    for (let gx = 0; gx < w; gx++) {
+      const i = gy * w + gx;
+      const v = i < input.grid.length ? input.grid[i] : -1;
+      let occ = 0;
+      let same = 0;
+      for (const [dx, dy] of NEIGHBOURS) {
+        const nx = gx + dx;
+        const ny = gy + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const nv = input.grid[ny * w + nx];
+        if (nv !== undefined && nv >= 0) {
+          occ++;
+          if (nv === v) same++;
+        }
+      }
+      if (v < 0) {
+        if (occ >= 4) core[i] = 1;
+      } else {
+        if (occ <= 1 || (occ >= 5 && same === 0)) core[i] = 1;
+      }
+    }
+  }
+
+  const radius = Math.max(0, Math.floor(input.bufferRadius ?? 1));
+  const mask = new Uint8Array(n);
+  if (radius === 0) {
+    mask.set(core);
+  } else {
+    for (let gy = 0; gy < h; gy++) {
+      for (let gx = 0; gx < w; gx++) {
+        if (!core[gy * w + gx]) continue;
+        const yLo = Math.max(0, gy - radius);
+        const yHi = Math.min(h - 1, gy + radius);
+        const xLo = Math.max(0, gx - radius);
+        const xHi = Math.min(w - 1, gx + radius);
+        for (let ny = yLo; ny <= yHi; ny++) {
+          for (let nx = xLo; nx <= xHi; nx++) {
+            mask[ny * w + nx] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Manual calibration seeds & anchors are ground truth and never overwritten.
+  if (input.emptySeeds) {
+    for (const idx of input.emptySeeds) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < n) {
+        core[idx] = 0;
+        mask[idx] = 0;
+      }
+    }
+  }
+  if (input.anchors) {
+    for (const a of input.anchors) {
+      const idx = a?.cellIndex;
+      if (Number.isInteger(idx) && idx >= 0 && idx < n) {
+        core[idx] = 0;
+        mask[idx] = 0;
+      }
+    }
+  }
+
+  const coreCells: number[] = [];
+  const suspectCells: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (core[i]) coreCells.push(i);
+    if (mask[i]) suspectCells.push(i);
+  }
+
+  return {
+    mask,
+    coreCells,
+    suspectCells,
+    lockedCount: n - suspectCells.length,
+  };
+}
+
 // Score how buildable a draft is, so the UI can show whether the repair helped
 // instead of asking the user to eyeball it. Higher is better, 0..100.
 export function craftScore(

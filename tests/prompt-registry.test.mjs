@@ -210,3 +210,26 @@ test("external spells are generated per grid size", () => {
     }
   }
 });
+
+test("AC-05: confirmed palette codes + HEX override stale guesses in both repairPromptFor and externalSpell", () => {
+  const confirmed = ["H7 #000000", "F5 #E10328", "A4 #FFF066"];
+  const p = repairPromptFor({
+    ...facts(),
+    dominantColors: ["脏杂色 ZZ99 #123456"],
+    confirmedColors: confirmed,
+  });
+  assert.match(p.affirmative, /严格限定仅使用以下已确认拼豆色号/);
+  assert.match(p.affirmative, /H7 #000000/);
+  assert.match(p.affirmative, /F5 #E10328/);
+  assert.match(p.affirmative, /A4 #FFF066/);
+  assert.ok(
+    !p.affirmative.includes("ZZ99"),
+    "stale unconfirmed colour must not leak when confirmedColors is provided",
+  );
+  assert.ok(flattenPrompt(p).length <= LIMITS.prompt);
+
+  const spell = externalSpell("repair", 24, 24, confirmed);
+  assert.match(spell, /24 列 × 24 行/);
+  assert.match(spell, /H7 #000000/);
+  assert.match(spell, /F5 #E10328/);
+});

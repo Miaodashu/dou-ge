@@ -9,6 +9,7 @@ export function ScanReviewGrid({
   cols,
   rows,
   lowConfidenceCells,
+  diffCells,
   emptySeeds,
   anchors,
   spotlightId,
@@ -19,6 +20,7 @@ export function ScanReviewGrid({
   cols: number;
   rows: number;
   lowConfidenceCells?: number[];
+  diffCells?: number[];
   emptySeeds: number[];
   anchors: AnchorCalibration[];
   spotlightId: number | null;
@@ -29,6 +31,7 @@ export function ScanReviewGrid({
     () => new Set(lowConfidenceCells),
     [lowConfidenceCells],
   );
+  const changedSet = useMemo(() => new Set(diffCells), [diffCells]);
   const seeds = useMemo(() => new Set(emptySeeds), [emptySeeds]);
   const anchorCells = useMemo(
     () => new Set(anchors.map((a) => a.cellIndex)),
@@ -47,6 +50,7 @@ export function ScanReviewGrid({
     >
       {previewCells.map((v, i) => {
         const low = lowCells.has(i);
+        const diff = changedSet.has(i);
         const seed = seeds.has(i);
         const anchor = anchorCells.has(i);
         const pale = v >= 0 && isPaleColor(v);
@@ -54,6 +58,7 @@ export function ScanReviewGrid({
         const spotDim = spotlightId !== null && v >= 0 && v !== spotlightId;
         const cls = [
           low ? "low" : "",
+          diff ? "diff-hit" : "",
           seed ? "seed" : "",
           anchor ? "anchor" : "",
           pale ? "pale" : "",
@@ -68,6 +73,7 @@ export function ScanReviewGrid({
             className={cls || undefined}
             data-seed={seed ? "true" : undefined}
             data-anchor={anchor ? "true" : undefined}
+            data-diff={diff ? "true" : undefined}
             data-spot={spotHit ? "hit" : spotDim ? "dim" : undefined}
             style={{
               ...(v >= 0 ? { background: colorOf(v) } : {}),

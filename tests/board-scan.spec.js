@@ -226,12 +226,17 @@ function mockAI(p, images, bodies = [], options = {}) {
   return p.route("**/api/studio/*", async (r) => {
     const name = r.request().url().split("/").at(-1);
     const payload =
-      name === "generate" || name === "analyze" || name === "test"
+      name === "generate" ||
+      name === "analyze" ||
+      name === "patch" ||
+      name === "test"
         ? r.request().postDataJSON()
         : null;
     if (payload && name === "generate") bodies.push(payload);
     if (payload && name === "analyze" && options.analyzeBodies)
       options.analyzeBodies.push(payload);
+    if (payload && name === "patch" && options.patchBodies)
+      options.patchBodies.push(payload);
     const caps = Object.assign(
       {},
       baseCaps,
@@ -249,6 +254,11 @@ function mockAI(p, images, bodies = [], options = {}) {
       return r.fulfill({
         status: options.status ?? 200,
         json: { error: options.error },
+      });
+    if (name === "patch" && options.patchError)
+      return r.fulfill({
+        status: options.patchStatus ?? 502,
+        json: { error: options.patchError },
       });
     await r.fulfill({
       status: 200,
@@ -273,11 +283,19 @@ function mockAI(p, images, bodies = [], options = {}) {
               }
             : name === "analyze"
               ? { analysis }
-              : name === "generate"
+              : name === "patch"
                 ? {
-                    image: "data:image/png;base64," + png.toString("base64"),
+                    patches:
+                      typeof options.patches === "function"
+                        ? options.patches(payload)
+                        : (options.patches ?? []),
+                    note: "",
                   }
-                : { ok: true },
+                : name === "generate"
+                  ? {
+                      image: "data:image/png;base64," + png.toString("base64"),
+                    }
+                  : { ok: true },
     });
   });
 }
@@ -315,7 +333,8 @@ test.beforeEach(async ({ context, page }) => {
       url.pathname.startsWith("/api/archive") ||
       url.pathname.includes("cat.svg") ||
       url.pathname.endsWith("/generate") ||
-      url.pathname.endsWith("/analyze")
+      url.pathname.endsWith("/analyze") ||
+      url.pathname.endsWith("/patch")
       ? r.abort()
       : r.continue();
   });
@@ -524,6 +543,8 @@ test("AI repair replaces the draft with the model's chart and can be undone", as
   await expect(btn(dialog, "AI 修图")).toBeVisible();
   await expect(btn(dialog, "撤销修图")).toHaveCount(0);
 
+  // Switch to full redraw to exercise the whole-board replacement branch.
+  await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
 
   // The model's chart is what the panel now shows. Asking for the grid size in
@@ -583,6 +604,7 @@ test("the better of two model draws wins", async ({ page: p }) => {
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
 
   // The blank first draw must not win: the panel shows the solid chart.
@@ -633,6 +655,7 @@ test("re-scanning after a repair drops back to the local reading", async ({
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   const callsAfterRepair = bodies.length;
@@ -689,6 +712,7 @@ test("vendors without a negative-prompt field get the negatives folded in", asyn
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
 
@@ -1611,6 +1635,7 @@ test("AC-09: switching from pure vision to an image-capable session unlocks AI r
   await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
   await expect(btn(dialog, "AI 修图")).toBeEnabled();
   acceptDialogs(p);
+  await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   expect(bodies).toHaveLength(2);
@@ -2100,4 +2125,276 @@ test("AC-04, AC-05, AC-06 & AC-07: AI primary CTA, untouched hint omission, harm
   await btn(dialog, "清空去污框").click();
   await expect(btn(dialog, "撤销选框")).toHaveCount(0);
   expect(analyzeBodies).toHaveLength(1);
+});
+
+// --- scan-ux-and-repair v2 acceptance suite (AC-01 .. AC-07) ---------------
+
+test("AC-01 & AC-02: dual-column constant stage on desktop, unscoped wide5 isolation, and 390px segmented group switching with zero overflow", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 1200, height: 800 });
+  await p.goto("/");
+
+  // Negative check: non-BoardScan wide dialog (`图片转图`) keeps `<= 960px` width
+  await btn(p, "图片转图").click();
+  const newWorkDialog = p.getByRole("dialog", { name: "图片转图" });
+  const newWorkBox = await newWorkDialog.boundingBox();
+  expect(newWorkBox.width).toBeLessThanOrEqual(961);
+  await btn(newWorkDialog, "关闭").click();
+
+  // BoardScan widens on >= 860px and renders left constant stage + right scrollable drawer
+  const dialog = await scanBoard(p);
+  const scanBox = await dialog.boundingBox();
+  expect(scanBox.width).toBeGreaterThan(980);
+  await expect(dialog.locator(".scan-stats")).toHaveCount(1);
+
+  const stageCol = dialog.locator(".scan-col-stage");
+  const controlsCol = dialog.locator(".scan-col-controls");
+  const scrollPane = dialog.locator(".scan-controls-scroll");
+  const beforeStageBox = await stageCol.boundingBox();
+  const controlsBox = await controlsCol.boundingBox();
+  expect(beforeStageBox.x).toBeLessThan(controlsBox.x);
+
+  // Scroll right drawer all the way down: left stage stays 100% motionless in viewport
+  await scrollPane.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  const afterStageBox = await stageCol.boundingBox();
+  expect(Math.abs(afterStageBox.y - beforeStageBox.y)).toBeLessThanOrEqual(1);
+  expect(afterStageBox.y).toBeGreaterThanOrEqual(0);
+  expect(afterStageBox.y + afterStageBox.height).toBeLessThanOrEqual(800);
+
+  // Non-square 8x12 check across `并排对照` (compare) and `只看豆稿` (grid) on desktop:
+  // `.scan-compare .scan-grid` must never collapse to 0x0 and must keep exact 8/12 aspect ratio
+  await dialog.getByLabel("行数").fill("12");
+  await dialog.getByLabel("行数").press("Enter");
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 12 格");
+
+  for (const modeLabel of ["并排对照", "只看豆稿"]) {
+    await btn(dialog, modeLabel).click();
+    const gBox = await dialog.locator(".scan-compare .scan-grid").boundingBox();
+    expect(gBox).not.toBeNull();
+    expect(gBox.width).toBeGreaterThan(80);
+    expect(gBox.height).toBeGreaterThan(80);
+    expect(Math.abs(gBox.width / gBox.height - 8 / 12)).toBeLessThan(0.05);
+  }
+  await btn(dialog, "叠图透视").click();
+
+  // Narrow 390x844 segmented quick-switch tabs (`全部展开` default -> `①` / `②` / `③`)
+  // plus `并排对照` / `只看豆稿` non-collapse & aspect verification at 390x844
+  await p.setViewportSize({ width: 390, height: 844 });
+  for (const modeLabel of ["并排对照", "只看豆稿"]) {
+    await btn(dialog, modeLabel).click();
+    const gBox = await dialog.locator(".scan-compare .scan-grid").boundingBox();
+    expect(gBox).not.toBeNull();
+    expect(gBox.width).toBeGreaterThan(80);
+    expect(gBox.height).toBeGreaterThan(80);
+    expect(Math.abs(gBox.width / gBox.height - 8 / 12)).toBeLessThan(0.05);
+    const overMode = await overflowOf(dialog);
+    expect(overMode.doc).toBeLessThanOrEqual(1);
+    expect(overMode.inner).toBeLessThanOrEqual(1);
+  }
+  await btn(dialog, "叠图透视").click();
+
+  const tabs = dialog.getByRole("group", { name: "精修工具分组" });
+  await expect(tabs).toBeVisible();
+  await expect(
+    tabs.getByRole("button", { name: "全部展开", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  await tabs.getByRole("button", { name: "③ 智能精修", exact: true }).click();
+  await expect(btn(dialog, "AI 补丁精修")).toBeVisible();
+  await expect(dialog.getByLabel("列数")).toBeHidden();
+  await expect(dialog.getByLabel("限定色号池")).toBeHidden();
+  let over = await overflowOf(dialog);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+
+  await tabs.getByRole("button", { name: "① 网格尺寸", exact: true }).click();
+  await expect(dialog.getByLabel("列数")).toBeVisible();
+  await expect(btn(dialog, "AI 补丁精修")).toBeHidden();
+  over = await overflowOf(dialog);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+
+  await tabs.getByRole("button", { name: "全部展开", exact: true }).click();
+  await expect(dialog.getByLabel("列数")).toBeVisible();
+  await expect(btn(dialog, "AI 补丁精修")).toBeVisible();
+});
+
+test("AC-01, AC-03, AC-04 & AC-05: pure-vision VLM Grid Patch locks high-confidence & manual anchors, enforces confirmed palette, and supports before/after diff highlight", async ({
+  page: p,
+}) => {
+  const patchBodies = [];
+  await mockAI(p, flatChart(REPAIR_CHART), [], {
+    providers: [DEEPSEEK_PROVIDER],
+    caps: VISION_ONLY_CAPS,
+    visionModel: "deepseek-flash",
+    patchBodies,
+    patches: [
+      { col: 3, row: 2, mardCode: "F5" }, // index 10: interior hole -> suspect, should apply!
+      { col: 1, row: 1, mardCode: "F5" }, // index 0: manual emptySeed -> locked, must skip!
+      { col: 2, row: 1, mardCode: "A4" }, // index 1: manual H7 anchor -> locked, must skip!
+    ],
+  });
+
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  let dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await connectInConfig(config, "sk-deepseek-patch-test-123456");
+  await btn(config, "关闭").click();
+  await btn(dialog, "关闭").click();
+
+  dialog = await scanBoard(p);
+
+  // Pure-vision session disables image redraw `AI 修图`, but enables `AI 补丁精修`!
+  await expect(btn(dialog, "AI 修图")).toBeDisabled();
+  await expect(btn(dialog, "AI 补丁精修")).toBeEnabled();
+  await expect(
+    dialog.getByRole("button", { name: "局部受控精修", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  // Lock confirmed palette to `H7 F5 A4`
+  await dialog.getByLabel("限定色号池").fill("H7 F5 A4");
+  await btn(dialog, "锁定色号串").click();
+
+  // Calibrate cell 0 as emptySeed and cell 1 as H7 anchor -> must never be overwritten!
+  const cells = dialog.locator(".scan-grid > span");
+  await dialog.getByRole("button", { name: /吸取空钉位/ }).click();
+  await cells.nth(0).click();
+  await dialog.getByRole("button", { name: "指认黑豆 H7", exact: true }).click();
+  await cells.nth(1).click();
+  await dialog.getByRole("button", { name: "指认黑豆 H7", exact: true }).click();
+
+  // Dismiss confirmation -> sends zero patch requests
+  p.once("dialog", (d) => d.dismiss());
+  await btn(dialog, "AI 补丁精修").click();
+  await p.waitForTimeout(80);
+  expect(patchBodies).toHaveLength(0);
+
+  // Accept confirmation -> applies suspect cell (3,2) while protecting manual anchors (1,1) & (2,1)
+  p.once("dialog", (d) => d.accept());
+  await btn(dialog, "AI 补丁精修").click();
+
+  await expect(dialog.locator(".scan-stats")).toContainText("AI 补丁精修后");
+  expect(patchBodies).toHaveLength(1);
+  expect(patchBodies[0].cols).toBe(8);
+  expect(patchBodies[0].rows).toBe(8);
+  expect(patchBodies[0].warpedImage).toMatch(/^data:image\//);
+  expect(patchBodies[0].draftImage).toMatch(/^data:image\//);
+  expect(patchBodies[0].allowedPalette.map((x) => x.code).sort()).toEqual([
+    "A4",
+    "F5",
+    "H7",
+  ]);
+
+  // Stage diff bar shows exact 1 changed cell with `.diff-hit` highlight
+  const diffToggle = dialog.getByRole("button", {
+    name: "高亮改动格（1 格）",
+    exact: true,
+  });
+  await expect(diffToggle).toBeVisible();
+  await expect(dialog.locator(".scan-grid > span.diff-hit")).toHaveCount(1);
+
+  // Toggle `对比修前`: stage previews before state, yet `进入像素编辑` still commits the patched draft!
+  await btn(dialog, "对比修前").click();
+  await expect(dialog.locator(".scan-grid > span.diff-hit")).toHaveCount(0);
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid[10]).toBe(F5_ID);
+  expect(work.grid[0]).toBe(-1);
+  expect(work.grid[1]).toBe(BLACK_ID);
+  const allowedIds = ["H7", "F5", "A4"].map((c) =>
+    Object.keys(palette).indexOf(c),
+  );
+  for (const v of work.grid) {
+    if (v >= 0) expect(allowedIds).toContain(v);
+  }
+});
+
+test("AC-07: libraries.dev PixelMosaicStageLoader, ThinkingOrb & BorderBeam mount during work, never double-glow, respect reducedMotion, and degrade without WebGL", async ({
+  page: p,
+}) => {
+  // Disable WebGL on the page to verify graceful fallback + zero pageerror
+  await p.addInitScript(() => {
+    const orig = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+      if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") {
+        return null;
+      }
+      return orig.call(this, type, ...rest);
+    };
+  });
+
+  let releasePatch;
+  const waitForPatch = new Promise((r) => {
+    releasePatch = r;
+  });
+
+  await p.route("**/api/studio/*", async (r) => {
+    const name = r.request().url().split("/").at(-1);
+    if (name === "options") {
+      return r.fulfill({ json: { services: ["OpenAI"], providers: [DEEPSEEK_PROVIDER] } });
+    }
+    if (name === "test") {
+      return r.fulfill({
+        json: {
+          token: "mock-token",
+          capabilities: VISION_ONLY_CAPS,
+          visionModel: "deepseek-flash",
+          model: "",
+        },
+      });
+    }
+    if (name === "patch") {
+      await waitForPatch;
+      return r.fulfill({
+        json: { patches: [{ col: 3, row: 2, mardCode: "F5" }], note: "" },
+      });
+    }
+    return r.fulfill({ json: { ok: true } });
+  });
+
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  let dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await connectInConfig(config, "sk-fx-test-123456");
+  await btn(config, "关闭").click();
+  await btn(dialog, "关闭").click();
+
+  dialog = await scanBoard(p);
+
+  // Idle state: primary CTA (`AI 补丁精修`) has active pulse-inner beam, outer panel is idle
+  const panelBeam = dialog.locator(".scan-repair-panel-wrap");
+  const actionBeam = panelBeam.locator('[data-fx-beam-action]');
+  await expect(panelBeam).toHaveAttribute("data-fx-beam-panel", "idle");
+  await expect(actionBeam).toHaveAttribute("data-fx-beam-action", "active");
+  await expect(dialog.locator('[data-fx-loader="active"]')).toHaveCount(0);
+
+  // Start slow patch: stage loader mounts with fallback, panel beam activates, button beam turns idle!
+  acceptDialogs(p);
+  await btn(dialog, "AI 补丁精修").click();
+  const loader = dialog.locator('[data-fx-loader="active"]');
+  await expect(loader).toBeVisible();
+  await expect(loader.locator('[data-fx-fallback="true"]')).toBeVisible();
+  const loaderBox = await loader.boundingBox();
+  expect(loaderBox.width).toBeGreaterThan(50);
+  expect(loaderBox.height).toBeGreaterThan(50);
+  await expect(panelBeam).toHaveAttribute("data-fx-beam-panel", "active");
+  await expect(actionBeam).toHaveAttribute("data-fx-beam-action", "idle");
+
+  // Finish patch: loader unmounts immediately and panel returns to idle
+  releasePatch();
+  await expect(dialog.locator('[data-fx-loader="active"]')).toHaveCount(0);
+  await expect(panelBeam).toHaveAttribute("data-fx-beam-panel", "idle");
+
+  // Reduced motion & high contrast silences decorative beams
+  await p.emulateMedia({ reducedMotion: "reduce", contrast: "more" });
+  await expect(actionBeam).toHaveAttribute("data-fx-beam-action", "idle");
 });

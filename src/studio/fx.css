@@ -1,0 +1,149 @@
+/* Shared wrapper styles for libraries.dev interactive motion components
+ * (img-fx, thinking-orbs, border-beam). */
+
+.fxStageLoader5 {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.fxStageLoader5 .fxMosaicRoot5,
+.fxStageLoader5 .fxMosaicRoot5 > .image-gen-child {
+  width: 100%;
+  height: 100%;
+  display: block;
+  border-radius: inherit;
+}
+
+.fxMosaicSizer5 {
+  width: 100%;
+  height: 100%;
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: inherit;
+}
+
+.fxMosaicFallback5 {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background:
+    repeating-linear-gradient(
+      0deg,
+      rgba(34, 92, 204, 0.06) 0 1px,
+      transparent 1px 12px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(34, 92, 204, 0.06) 0 1px,
+      transparent 1px 12px
+    ),
+    rgba(232, 237, 245, 0.76);
+}
+
+.fxStagePill5 {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  z-index: 6;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 20px);
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 48, 71, 0.14);
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 6px 18px rgba(20, 32, 56, 0.14);
+  color: var(--ink, #253047);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.fxStageLabel5 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fxOrbWrap5 {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  line-height: 0;
+}
+
+.fxOrbFallbackDot5 {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--green, #225ccc);
+  opacity: 0.78;
+}
+
+.fxInlineStatus5 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink, #253047);
+}
+
+.fxBeamPanel5 {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fxBeamInnerPanel5 {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.fxBeamAction5 {
+  display: inline-grid;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+  border-radius: 13px;
+}
+
+.fxBeamAction5.is-full {
+  display: grid;
+  width: 100%;
+}
+
+.fxBeamInnerAction5 {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+}
+
+.fxBeamInnerAction5 > button {
+  width: 100%;
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  .fxBeamInnerPanel5::before,
+  .fxBeamInnerPanel5::after,
+  .fxBeamInnerPanel5 [data-beam-bloom],
+  .fxBeamInnerAction5::before,
+  .fxBeamInnerAction5::after,
+  .fxBeamInnerAction5 [data-beam-bloom] {
+    display: none !important;
+    opacity: 0 !important;
+  }
+}

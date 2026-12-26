@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { Popup } from "./common";
+import { AiOrbBadge, BeamPanel } from "./fx";
 
 export type ProviderModelOption = {
   id: string;
@@ -120,7 +121,7 @@ export async function callAI(
     body: JSON.stringify(body),
     signal,
   });
-  if (res.status === 401 && (action === "analyze" || action === "generate") &&
+  if (res.status === 401 && (action === "analyze" || action === "generate" || action === "patch") &&
       !signal?.aborted && token && session.token === token && sessionEpoch === epoch) {
     session.token = "";
     sessionChanged(true);
@@ -448,42 +449,52 @@ export function AI({ close }: { close: () => void }) {
                     currentCaps.referenceImage ? "支持参考图改绘" : "仅文字生图"
                   }${currentCaps.transparentBg ? " · 支持原生透明底" : ""}`}
             </small>
-            <input
-              ref={key}
-              disabled={busy}
-              aria-label="API Key"
-              type={reveal ? "text" : "password"}
-              autoComplete="off"
-              placeholder="API Key"
-            />
-            <div className="flow5">
-              <button onClick={() => R(!reveal)}>
-                {reveal ? "隐藏" : "显示"}密钥
-              </button>
-              <button
-                disabled={busy}
-                className="solid5"
-                onClick={() => run("test")}
-              >
-                测试连接
-              </button>
-              <button disabled={busy} onClick={() => run("clear")}>
-                清除配置
-              </button>
-            </div>
+            <BeamPanel size="line" active={busy} borderRadius={12}>
+              <div className="stack5">
+                <input
+                  ref={key}
+                  disabled={busy}
+                  aria-label="API Key"
+                  type={reveal ? "text" : "password"}
+                  autoComplete="off"
+                  placeholder="API Key"
+                />
+                <div className="flow5">
+                  <button onClick={() => R(!reveal)}>
+                    {reveal ? "隐藏" : "显示"}密钥
+                  </button>
+                  <button
+                    disabled={busy}
+                    className="solid5"
+                    onClick={() => run("test")}
+                  >
+                    测试连接
+                  </button>
+                  <button disabled={busy} onClick={() => run("clear")}>
+                    清除配置
+                  </button>
+                </div>
+              </div>
+            </BeamPanel>
           </>
         ) : (
           <p>本机服务未就绪，可稍后重试或使用离线识别。</p>
         )}
         {busy && (
-          <button
-            onClick={() => {
-              stop();
-              N("已停止等待。已发送的请求仍可能计费。");
-            }}
-          >
-            取消请求
-          </button>
+          <div className="flow5">
+            <span className="fxInlineStatus5" aria-live="polite">
+              <AiOrbBadge state="connecting" size={20} />
+              <span>正在验证服务与模型权限…</span>
+            </span>
+            <button
+              onClick={() => {
+                stop();
+                N("已停止等待。已发送的请求仍可能计费。");
+              }}
+            >
+              取消请求
+            </button>
+          </div>
         )}
         {msg && <p role="status">{msg}</p>}
       </div>

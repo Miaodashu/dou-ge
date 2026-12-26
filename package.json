@@ -24,16 +24,21 @@
     "@playwright/test": "^1.66.0",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "border-beam": "^1.4.1",
+    "img-fx": "^0.5.1",
     "lucide-react": "^1.91.0",
     "pg": "^8.23.1",
     "prettier": "^3.10.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "thinking-orbs": "^0.3.2",
+    "three": "^0.188.0",
     "typescript": "^5.9.3",
     "vite": "^6.4.6"
   },
   "devDependencies": {
     "@napi-rs/canvas": "^1.2.1",
+    "@types/three": "^0.188.0",
     "fake-indexeddb": "^6.2.9",
     "jsdom": "^26.1.0"
   }

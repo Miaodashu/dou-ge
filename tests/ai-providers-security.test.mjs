@@ -3,12 +3,16 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
 import { buildSync } from "esbuild";
-import { aiService, buildVisionPrompt } from "../server/ai.mjs";
+import { aiService, buildVisionPrompt, buildPatchPrompt } from "../server/ai.mjs";
 import { deriveProxyEnv, matchesNoProxy } from "../server/proxy.mjs";
 import { gzipSync } from "node:zlib";
 import { Readable } from "node:stream";
 import { EventEmitter, getEventListeners } from "node:events";
-import { createProviderRegistry, sanitizeVisionAnalysis } from "../server/providers.mjs";
+import {
+  createProviderRegistry,
+  sanitizeVisionAnalysis,
+  sanitizeVisionPatch,
+} from "../server/providers.mjs";
 import {
   SlidingRateGuard,
   assertSafeHttpsUrl,
@@ -1943,4 +1947,218 @@ test("AC-07: sanitizeVisionAnalysis cleans estimatedColorCount, accepts up to 24
     sanitizeVisionAnalysis({ estimatedColorCount: "none" }).estimatedColorCount,
     null,
   );
+});
+
+test("AC-04 & AC-06: sanitizeVisionPatch and POST /api/studio/patch enforce 1-based bounds, allowed MARD whitelist, dual-image security, and pure-vision routing", async (t) => {
+  // 1. Unit verification of sanitizeVisionPatch against markdown fences, OOB coords, fake/disallowed codes
+  const fenced = [
+    "```json",
+    JSON.stringify({
+      patches: [
+        { col: 1, row: 1, mardCode: "h7" },
+        { col: 8, row: 8, mardCode: "EMPTY" },
+        { col: 0, row: 3, mardCode: "H7" }, // OOB col < 1
+        { col: 9, row: 3, mardCode: "H7" }, // OOB col > 8
+        { col: 2, row: -1, mardCode: "H7" }, // OOB row < 1
+        { col: 3, row: 3, mardCode: "ZZ99" }, // fake MARD code
+        { col: 4, row: 4, mardCode: "C3" }, // valid MARD, but outside allowedCodes {H7, F5}
+        { col: 1, row: 1, mardCode: "F5" }, // duplicate coordinate -> latest valid wins
+      ],
+      note: "fixed <script>eyes",
+    }),
+    "```",
+  ].join("\n");
+
+  const cleaned = sanitizeVisionPatch(fenced, {
+    cols: 8,
+    rows: 8,
+    allowedCodes: ["H7", "F5"],
+  });
+  assert.deepEqual(cleaned.patches, [
+    { col: 1, row: 1, mardCode: "F5" },
+    { col: 8, row: 8, mardCode: null },
+  ]);
+  assert.equal(cleaned.note, "fixed scripteyes");
+
+  // Top-level JSON array input returns all valid patches without first-object truncation,
+  // and an explicit all-invalid allowedCodes list rejects non-empty colours strictly.
+  const topArrayOut = sanitizeVisionPatch(
+    '[{"col":1,"row":1,"mardCode":"H7"},{"col":2,"row":2,"mardCode":"F5"}]',
+    { cols: 8, rows: 8 },
+  );
+  assert.deepEqual(topArrayOut.patches, [
+    { col: 1, row: 1, mardCode: "H7" },
+    { col: 2, row: 2, mardCode: "F5" },
+  ]);
+  const emptyValidWhitelist = sanitizeVisionPatch(
+    '{"patches":[{"col":1,"row":1,"mardCode":"H7"},{"col":2,"row":2,"mardCode":"EMPTY"}]}',
+    { cols: 8, rows: 8, allowedCodes: ["INVALID_999"] },
+  );
+  assert.deepEqual(emptyValidWhitelist.patches, [
+    { col: 2, row: 2, mardCode: null },
+  ]);
+
+  // 2. End-to-end gateway test on pure-vision DeepSeek & Gemini + security negative checks
+  const pngBytes = makeRealPng(20, 20);
+  const warpedImage = "data:image/png;base64," + pngBytes.toString("base64");
+  const draftImage = "data:image/jpeg;base64," + makeRealJpeg(20, 20).toString("base64");
+  const captured = [];
+  let failSecret = "";
+
+  const args = await startStudio(async (url, init = {}) => {
+    if (init.method === "GET") return Response.json({ data: [{ id: "ok" }], name: "models/ok" });
+    if (failSecret) throw new Error(`upstream leaked ${failSecret}`);
+    const body = JSON.parse(init.body);
+    captured.push({ url, body });
+    if (url.includes("generativelanguage.googleapis.com")) {
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    patches: [
+                      { col: 2, row: 3, mardCode: "H7" },
+                      { col: 99, row: 1, mardCode: "H7" },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    return Response.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              patches: [
+                { col: 4, row: 5, mardCode: "F5" },
+                { col: 5, row: 5, mardCode: "EMPTY" },
+                { col: 6, row: 5, mardCode: "C3" }, // filtered by allowedPalette
+              ],
+            }),
+          },
+        },
+      ],
+    });
+  });
+  t.after(() => args.server.close());
+
+  // Pure-vision DeepSeek session succeeds on /api/studio/patch with 2 images
+  const ds = await args.call("test", {
+    service: "DeepSeek",
+    model: "",
+    visionModel: "deepseek-flash",
+    key: "sk-patch-deepseek-123456",
+  });
+  assert.equal(ds.status, 200);
+
+  const patchRes = await args.call(
+    "patch",
+    {
+      confirm: true,
+      scanKind: "pegboard_wip",
+      cols: 8,
+      rows: 8,
+      warpedImage,
+      draftImage,
+      allowedPalette: [
+        { code: "H7", hex: "#000000" },
+        { code: "F5", hex: "#E10328" },
+      ],
+      suspectCells: [{ col: 4, row: 5, currentCode: "EMPTY" }],
+    },
+    ds.doc.token,
+  );
+  assert.equal(patchRes.status, 200, patchRes.doc.error);
+  assert.deepEqual(patchRes.doc.patches, [
+    { col: 4, row: 5, mardCode: "F5" },
+    { col: 5, row: 5, mardCode: null },
+  ]);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].body.messages[0].content.length, 3, "text + 2 images");
+
+  // Gemini multi-part inlineData check
+  const gm = await args.call("test", {
+    service: "Gemini",
+    model: "",
+    visionModel: "gemini-2.5-flash",
+    key: "AIzaSyPatchGeminiSecret999",
+  });
+  assert.equal(gm.status, 200);
+  captured.length = 0;
+  const gmPatch = await args.call(
+    "patch",
+    {
+      confirm: true,
+      cols: 8,
+      rows: 8,
+      warpedImage,
+      draftImage,
+    },
+    gm.doc.token,
+  );
+  assert.equal(gmPatch.status, 200);
+  assert.deepEqual(gmPatch.doc.patches, [{ col: 2, row: 3, mardCode: "H7" }]);
+  assert.equal(captured[0].body.contents[0].parts.length, 3, "text + 2 inlineData parts");
+
+  // Security negative checks on /api/studio/patch
+  const unconfirmed = await args.call(
+    "patch",
+    { cols: 8, rows: 8, warpedImage, draftImage },
+    ds.doc.token,
+  );
+  assert.equal(unconfirmed.status, 400);
+
+  const svgSmuggle = await args.call(
+    "patch",
+    {
+      confirm: true,
+      cols: 8,
+      rows: 8,
+      warpedImage,
+      draftImage:
+        "data:image/png;base64," +
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString("base64"),
+    },
+    ds.doc.token,
+  );
+  assert.equal(svgSmuggle.status, 400);
+
+  const crossOrigin = await fetch(args.origin + "/api/studio/patch", {
+    method: "POST",
+    headers: {
+      Origin: "https://evil.example.org",
+      "X-Douge": "studio",
+      "Content-Type": "application/json",
+      "X-Studio-Session": ds.doc.token,
+    },
+    body: JSON.stringify({ confirm: true, cols: 8, rows: 8, warpedImage, draftImage }),
+  });
+  assert.equal(crossOrigin.status, 403);
+
+  failSecret = "sk-patch-deepseek-123456";
+  const redacted = await args.call(
+    "patch",
+    { confirm: true, cols: 8, rows: 8, warpedImage, draftImage },
+    ds.doc.token,
+  );
+  failSecret = "";
+  assert.equal(redacted.status, 502);
+  assert.ok(!JSON.stringify(redacted.doc).includes("sk-patch-deepseek-123456"));
+
+  const promptText = buildPatchPrompt({
+    scanKind: "ironed_piece",
+    cols: 12,
+    rows: 16,
+    allowedPalette: [{ code: "H7", hex: "#000000" }],
+    suspectCells: [{ col: 3, row: 4, currentCode: "H1" }],
+  });
+  assert.match(promptText, /12 列 × 16 行/);
+  assert.match(promptText, /H7 #000000/);
+  assert.match(promptText, /\(3,4=H1\)/);
 });

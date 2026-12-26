@@ -32,6 +32,7 @@ import {
   recallRefWarp,
   rememberRefWarp,
 } from "./RefQuadWarp";
+import { BeamAction, PixelMosaicStageLoader } from "./fx";
 import "./workbench-ux.css";
 
 export function frameEquals(a: Config["frame"], b: Config["frame"]) {
@@ -443,6 +444,11 @@ export function NewWork({
                 {showLive ? "查看上次豆稿" : "查看实时取景"}
               </button>
             )}
+            <PixelMosaicStageLoader
+              active={running && valid && !blank}
+              label="正在生成豆稿…"
+              orbState="weaving"
+            />
           </div>
           {g && (
             <p>
@@ -792,18 +798,23 @@ export function NewWork({
           )}
           {convert && (
             <>
-              <button
-                type="button"
-                className={canRegenerate ? "solid5" : "line5"}
-                disabled={!canRegenerate}
-                onClick={() => {
-                  if (!canRegenerate) return;
-                  setFrameView("live");
-                  bumpRunToken((x) => x + 1);
-                }}
+              <BeamAction
+                active={Boolean(canRegenerate && dirty && !running)}
+                fullWidth
               >
-                {running ? "正在重新生成…" : "重新生成图纸"}
-              </button>
+                <button
+                  type="button"
+                  className={canRegenerate ? "solid5" : "line5"}
+                  disabled={!canRegenerate}
+                  onClick={() => {
+                    if (!canRegenerate) return;
+                    setFrameView("live");
+                    bumpRunToken((x) => x + 1);
+                  }}
+                >
+                  {running ? "正在重新生成…" : "重新生成图纸"}
+                </button>
+              </BeamAction>
               {!canRegenerate && !running && !!current && !dirty && (
                 <small className="uxFieldHint5">图纸已是最新</small>
               )}

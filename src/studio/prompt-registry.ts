@@ -39,6 +39,9 @@ export type RepairFacts = {
   // Intrinsic colours reported by the VLM (semantic names, hex, or MARD codes).
   // These describe the real subject, not a possibly broken local draft.
   dominantColors?: readonly string[];
+  // User-confirmed MARD palette entries (e.g. "H7 #000000"), strictly enforced
+  // when `useConfirmedPalette` or `stockOnly` is active.
+  confirmedColors?: readonly string[];
 };
 
 export type CraftPrompt = {
@@ -114,14 +117,22 @@ export function orthographicCleanPromptFor(facts: RepairFacts): CraftPrompt {
       ? "拼豆钉板半成品实拍照片（能看到钉板与空钉）"
       : "已熨烫成型的拼豆成品照片（表面平整、无钉板、无钉孔）";
 
+  const confirmed = (facts.confirmedColors ?? [])
+    .map((c) => c.trim())
+    .filter(Boolean)
+    .slice(0, 20);
   const colors = [
     ...(facts.colorNames ?? []),
     ...(facts.dominantColors ?? []),
   ]
     .map((c) => c.trim())
     .filter(Boolean)
-    .slice(0, 12);
-  const colorHint = colors.length ? `主色参考：${colors.join("、")}。` : "";
+    .slice(0, 16);
+  const colorHint = confirmed.length
+    ? `严格限定仅使用以下已确认拼豆色号平涂（严禁混入色表外的杂色）：${confirmed.join("、")}。`
+    : colors.length
+      ? `主色参考：${colors.join("、")}。`
+      : "";
 
   const affirmative = fit(
     [
@@ -217,8 +228,16 @@ export function externalSpell(
   target: SpellTarget,
   cols: number,
   rows: number,
+  confirmedColors?: readonly string[],
 ): string {
   const grid = `${cols} 列 × ${rows} 行`;
+  const confirmed = (confirmedColors ?? [])
+    .map((c) => c.trim())
+    .filter(Boolean)
+    .slice(0, 24);
+  const paletteClause = confirmed.length
+    ? `限定仅用以下已确认 MARD 色号平涂（不要混入其他过渡杂色）：${confirmed.join("、")}。`
+    : "";
   const scale =
     cols * rows <= 900
       ? "小尺寸图纸，主体要占满画面、轮廓粗、色块大、五官极简，不要细碎装饰。"
@@ -231,9 +250,12 @@ export function externalSpell(
       `把这张照片里的主体改画成 Q 版拼豆风格：圆头、大眼、比例夸张可爱，但必须保留原照片的五官特征、发型、服装颜色和标志性配饰，让人一眼认出是同一个人/同一只宠物。`,
       scale,
       `画面按 ${grid} 的规则网格来构思，每个格子一颗圆豆，色块平整、边界清晰。`,
+      paletteClause,
       "扁平正视角，无透视、无阴影、无反光。纯白色背景，主体完整在画面内。",
       "不要文字、水印、边框、网格线，不要写实照片感，不要 3D 渲染。",
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   if (target === "clean-lines") {
@@ -242,9 +264,12 @@ export function externalSpell(
       "保持原图主体的姿态、构图和颜色关系不变，只做结构清理，不要重画成别的角色、不要改风格。",
       scale,
       `画面按 ${grid} 的规则网格来构思，每个格子一颗圆豆。`,
+      paletteClause,
       "扁平正视角，无透视、无阴影、无反光。纯白色背景，主体完整在画面内。",
       "不要文字、水印、边框、网格线，不要写实照片感。",
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   return [
@@ -252,9 +277,12 @@ export function externalSpell(
     `按 ${grid} 的规则网格来画，每一格一颗圆豆，豆子之间留清晰缝隙，空白格留纯白色。`,
     "严格保持原图的人物轮廓、姿态、构图和每一块颜色分布，把断开的外轮廓接上、把漏掉的格子补齐、把噪点碎色并成整块平涂。不要美化、不要换风格、不要重绘成插画、不要添加或删除元素。",
     scale,
+    paletteClause,
     "扁平正视角，完全无透视、无阴影、无反光。纯白色背景，主体完整在画面内，四周留一格空白边。",
     "不要文字、字母、数字、水印、边框、标尺或网格线。",
-  ].join("\n");
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 // How a vendor wants to receive the negative terms. Vendors with a native

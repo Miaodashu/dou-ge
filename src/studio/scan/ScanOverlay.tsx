@@ -1,6 +1,7 @@
 import {
   useMemo,
   useRef,
+  type CSSProperties,
   type Dispatch,
   type SetStateAction,
   type ReactNode,
@@ -108,7 +109,13 @@ export function ScanOverlay({
     <div className="scan-overlay">
       <div
         className="scan-overlay-stack"
-        style={{ aspectRatio: `${cols} / ${rows}` }}
+        style={
+          {
+            aspectRatio: `${cols} / ${rows}`,
+            "--scan-cols": cols,
+            "--scan-rows": rows,
+          } as CSSProperties
+        }
       >
         <img src={warpedUrl} alt="正交拉直后的实拍图" />
         <div

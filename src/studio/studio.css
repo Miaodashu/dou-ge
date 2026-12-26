@@ -414,6 +414,11 @@ body {
 .wide5 {
   width: min(95vw, 960px);
 }
+@media (min-width: 860px) {
+  .sheet5.wide5:has(.scan5) {
+    width: min(96vw, 1160px);
+  }
+}
 .new5 {
   grid-template-columns: minmax(0, 1fr) minmax(290px, 36%);
   gap: 26px;

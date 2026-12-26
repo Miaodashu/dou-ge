@@ -47,6 +47,7 @@ import { Canvas } from "./Canvas";
 import { Output, Follow, Prepare, Store } from "./Make";
 import { AI, canConfigureAI } from "./AI";
 import { Lab } from "./Lab";
+import { BeamAction } from "./fx";
 import orbitExample from "../assets/workbench-orbit.png?inline";
 import "./studio.css";
 import "./reference-neo.css";
@@ -436,39 +437,55 @@ export function Studio() {
                       role="group"
                       aria-label="创作方式"
                     >
-                      {actions.map(([name, Icon, hint], index) => (
-                        <button
-                          key={name}
-                          className={
-                            home && name === "图片转图"
-                              ? "solid5 benchPrimary5"
-                              : undefined
-                          }
-                          aria-label={home ? name : undefined}
-                          aria-describedby={
-                            home ? "bench-action-" + index : undefined
-                          }
-                          onClick={() => start(name)}
-                        >
-                          <i>
-                            <Icon />
-                          </i>
-                          <span className="actionCopy5">
-                            <b>{name}</b>
-                            <small
-                              id={home ? "bench-action-" + index : undefined}
-                            >
-                              {hint}
-                            </small>
-                          </span>
-                          {home && name === "图片转图" && (
-                            <ArrowRight
-                              className="benchArrow5"
-                              aria-hidden="true"
-                            />
-                          )}
-                        </button>
-                      ))}
+                      {actions.map(([name, Icon, hint], index) => {
+                        const isHomePrimary = home && name === "图片转图";
+                        const btnNode = (
+                          <button
+                            key={name}
+                            className={
+                              isHomePrimary
+                                ? "solid5 benchPrimary5"
+                                : undefined
+                            }
+                            aria-label={home ? name : undefined}
+                            aria-describedby={
+                              home ? "bench-action-" + index : undefined
+                            }
+                            onClick={() => start(name)}
+                          >
+                            <i>
+                              <Icon />
+                            </i>
+                            <span className="actionCopy5">
+                              <b>{name}</b>
+                              <small
+                                id={home ? "bench-action-" + index : undefined}
+                              >
+                                {hint}
+                              </small>
+                            </span>
+                            {isHomePrimary && (
+                              <ArrowRight
+                                className="benchArrow5"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </button>
+                        );
+                        return isHomePrimary ? (
+                          <BeamAction
+                            key={name}
+                            active
+                            strength={0.55}
+                            fullWidth
+                            className="benchPrimaryWrap5"
+                          >
+                            {btnNode}
+                          </BeamAction>
+                        ) : (
+                          btnNode
+                        );
+                      })}
                       {!home && (
                         <button className="mobileUpload5" onClick={importFile}>
                           <i>
