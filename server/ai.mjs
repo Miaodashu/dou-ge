@@ -14,27 +14,29 @@ import {
 const MAX_SESSIONS = 32;
 const SESSION_TTL_MS = 30 * 60 * 1000;
 
-function buildVisionPrompt({ scanKind, hintCols, hintRows }) {
+export function buildVisionPrompt({ scanKind, hintCols, hintRows } = {}) {
   const kindText =
     scanKind === "ironed_piece"
-      ? "这张照片是已经熨烫成型的拼豆成品（无钉板、豆孔已融化或半闭合，可能放在桌面/切割垫方格纸上，可能有手影、暖光和平台水印）。"
-      : "这张照片是放在带钉板上的未熨烫半成品（能看到钉板与空钉柱）。";
+      ? "这张照片是已经熨烫成型的拼豆成品（无钉板、豆孔已融化或半闭合，可能放在桌面/带粗刻度线的定位纸/切割垫方格纸上，可能有手影、暖光和平台半透明水印）。"
+      : "这张照片是放在带钉板或拼接板上的未熨烫半成品（能看到钉板与空钉柱，背面可能垫有辅助刻度纸）。";
   const hint =
     hintCols && hintRows
-      ? `用户给出的粗略格数先验约为 ${hintCols} 列 × ${hintRows} 行（可能不准，请按画面实测修正）。`
+      ? `用户给出的粗略格数先验约为 ${hintCols} 列 × ${hintRows} 行（可能只是粗方格误读或粗略估值，常偏小 2～5 倍；若画面实测单颗拼豆颗粒更密集，必须以实测单豆颗粒数为准，切勿向先验妥协）。`
       : "";
   return [
-    "你是拼豆图纸反推助手。请分析这张实拍照片，只输出一个严格合法的 JSON 对象，不要输出 Markdown 代码块或解释文字。",
+    "你是拼豆图纸反推助手。请仔细放大观察这张实拍照片，只输出一个严格合法的 JSON 对象，不要输出 Markdown 代码块或解释文字。",
     kindText,
     hint,
     "JSON 字段要求：",
     '{"subjectBox":[xmin,ymin,xmax,ymax]（0~1 归一化，主体外接框，可为 null）,',
-    '"estimatedCols": 整数（主体横向豆格数，4~128）, "estimatedRows": 整数（主体纵向豆格数，4~128）,',
+    '"estimatedCols": 整数（主体横向单颗拼豆总列数，4~128）, "estimatedRows": 整数（主体纵向单颗拼豆总行数，4~128）,',
+    '"estimatedColorCount": 整数（作品实际使用的拼豆塑料本征色总数，2~48，通常 6~20）,',
     '"backgroundType": "pegboard"|"grid_mat"|"plain"|"unknown",',
     '"lightingCast": {"kind":"neutral"|"warm"|"cool"|"shadow", "aOffset": 数字, "bOffset": 数字, "note": "简述偏色"},',
-    '"dominantColors": [{"name":"颜色语义", "hex":"#rrggbb", "mardCode":"MARD 色号如 H1/A5", "weight":0~1}],',
+    '"dominantColors": [{"name":"部位与颜色语义", "hex":"#rrggbb", "mardCode":"MARD 色号如 H1/A5/F5", "weight":0~1}],',
     '"watermarkRegions": [[xmin,ymin,xmax,ymax]], "confidence": 0~1}',
-    "要求 estimatedCols/estimatedRows 尽量准确数清主体最宽与最高的豆子列数/行数，不要被外侧切割垫方格线干扰。dominantColors 最多 12 个，优先给最准确的 MARD 色号。",
+    "关键计数铁律：拼豆常垫在每 5×5、10×10 格或按厘米印有粗方格刻度线的定位纸/切割垫/拼接板上（1 个底纸粗方格内往往容纳 2×2 至 5×5 颗真实小拼豆）。必须放大辨认最细小的单颗圆形或圆角方形拼豆颗粒（观察单豆外壁接缝与中心微孔）来统计 estimatedCols/estimatedRows；2.6mm 迷你豆作品常达 50～110 列/行（如 78×78、78×56、104×104），严禁把底纸粗方格当成 1 格！若可见底纸方格线，请先数清 1 个粗方格内横纵各含几颗小圆豆，再乘以主体跨越的粗方格数交叉核验。",
+    "水印与本征色盘要求：watermarkRegions 必须完整框出画面所有平台水印、作者署名文字或角标（包括压在拼豆主体或盘面内部的半透明白字/黑字水印，如小红书/抖音角标）。dominantColors 最多 20 个，按各语义部位完整列出扣除暖光和阴影偏色后的本征塑料色 hex 与最准确的 MARD 色号，切勿漏掉面积虽小但关键的五官/点睛色（如纯黑眼珠 H7、纯白高光 H1 等）。",
   ]
     .filter(Boolean)
     .join("\n");

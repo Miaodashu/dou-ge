@@ -3,9 +3,11 @@ import { Popup } from "./common";
 import {
   alignLatticePhase,
   assertBoardSize,
+  buildPreselectedPalette,
   validBoardSize,
   computeHomography,
   extractBoardFeatures,
+  reconcileVlmAndLatticeDims,
   resolveBoardGrid,
   warpBoardImage,
   isConvexClockwiseQuad,
@@ -19,6 +21,17 @@ import {
 import { paletteCodes, paletteHex } from "../algorithm/color";
 import { rotateRgba90Clockwise } from "../algorithm/image-rotate";
 import { AI, callAI, canConfigureAI, currentAIService, onAIServiceChange } from "./AI";
+import { GridSizeBar } from "./GridSizeBar";
+import {
+  OrthoGridCalibrator,
+  ZERO_CALIBRATION,
+  buildDualHierarchyGridPaths,
+  calibrationCropPixels,
+  isZeroCalibration,
+  latticeToCalibration,
+  type OrthoCalibration,
+} from "./OrthoGridCalibrator";
+import { PreselectedPaletteBar } from "./PreselectedPaletteBar";
 import {
   gridFromRepairedImages,
   localRepair,
@@ -54,11 +67,14 @@ const SIZE_PRESETS: { label: string; w: number; h: number }[] = [
 const SPEC_26 = "MARD · 2.6 mm";
 const SPEC_5 = "MARD · 5 mm";
 
-// 29×29 and 28×28 are the standard 5 mm pegboards; the denser 52×52/50×50
-// presets are 2.6 mm. Presets update the bead spec automatically, and the user
-// can still override it explicitly.
+// 29×29, 28×28 and 58×58 (2×2 5mm spliced boards) are 5 mm pegboards;
+// denser 52×52/50×50/78×78/104×104 presets are 2.6 mm.
 function specForSize(w: number, h: number): string {
-  return (w === 29 && h === 29) || (w === 28 && h === 28) ? SPEC_5 : SPEC_26;
+  return (w === 29 && h === 29) ||
+    (w === 28 && h === 28) ||
+    (w === 58 && h === 58)
+    ? SPEC_5
+    : SPEC_26;
 }
 
 // Downscale a data URL so the request body stays under the gateway's image
@@ -97,6 +113,7 @@ type VisionAnalysis = {
   subjectBox?: number[] | null;
   estimatedCols?: number | null;
   estimatedRows?: number | null;
+  estimatedColorCount?: number | null;
   backgroundType?: string;
   lightingCast?: {
     kind?: string;
@@ -293,6 +310,7 @@ export function BoardScan({
 
   const [cols, setCols] = useState(initialSize?.w ?? 29);
   const [rows, setRows] = useState(initialSize?.h ?? 29);
+  const [sizeTouched, setSizeTouched] = useState(() => Boolean(initialSize));
   const sizeValid = validBoardSize(cols, rows);
   const [projectionFailed, setProjectionFailed] = useState(false);
   const [specChoice, setSpecChoice] = useState(
@@ -305,6 +323,9 @@ export function BoardScan({
   const aligned = validQuad && !projectionFailed && sizeValid;
   const [dragging, setDragging] = useState<number | null>(null);
   const [loupe, setLoupe] = useState<{ x: number; y: number } | null>(null);
+  const [step2View, setStep2View] = useState<"quad" | "ortho">("quad");
+  const [calibration, setCalibration] =
+    useState<OrthoCalibration>(ZERO_CALIBRATION);
 
   const [sensitivity, setSensitivity] = useState(50);
   const [shading, setShading] = useState(true);
@@ -312,13 +333,51 @@ export function BoardScan({
   const [limitColors, setLimitColors] = useState(false);
   const [emptySeeds, setEmptySeeds] = useState<number[]>([]);
   const [anchors, setAnchors] = useState<AnchorCalibration[]>([]);
-  const [pickMode, setPickMode] = useState<"none" | "empty" | "color">("none");
+  const [pickMode, setPickMode] = useState<
+    "none" | "empty" | "color" | "inpaint"
+  >("none");
   const [anchorColor, setAnchorColor] = useState("H1");
   const [repairKind, setRepairKind] = useState<"ai" | "local" | null>(null);
+  const [showGridLines, setShowGridLines] = useState(true);
+  const [confirmedPaletteIds, setConfirmedPaletteIds] = useState<number[]>([]);
+  const [aiDefaultPaletteIds, setAiDefaultPaletteIds] = useState<number[]>([]);
+  const [useConfirmedPalette, setUseConfirmedPalette] = useState(false);
+  const [spotlightId, setSpotlightId] = useState<number | null>(null);
+  const [manualInpaintRegions, setManualInpaintRegions] = useState<
+    (readonly [number, number, number, number])[]
+  >([]);
+  const [draftInpaintBox, setDraftInpaintBox] = useState<
+    readonly [number, number, number, number] | null
+  >(null);
+  const inpaintDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+  } | null>(null);
+  const [watermarkRepair, setWatermarkRepair] = useState(true);
+  const [vlmReconcile, setVlmReconcile] = useState<{
+    vlmCols: number;
+    vlmRows: number;
+    fineCols: number;
+    fineRows: number;
+    factor: number;
+    usingFine: boolean;
+  } | null>(null);
   const [cachedScan, setCachedScan] = useState<{
+    rgba: Uint8ClampedArray;
+    width: number;
+    height: number;
     features: CellFeature[];
     cols: number;
     rows: number;
+  } | null>(null);
+  const orthoCacheRef = useRef<{
+    pixels: typeof pixels;
+    corners: QuadCorners;
+    rgba: Uint8ClampedArray;
+    width: number;
+    height: number;
+    url: string;
   } | null>(null);
   const activeTask = useRef<AbortController | null>(null);
   const scanGenRef = useRef(0);
@@ -379,13 +438,53 @@ export function BoardScan({
   const [result, setResult] = useState<BoardScanResult | null>(null);
   const [warpedUrl, setWarpedUrl] = useState("");
   const [overlay, setOverlay] = useState<
-    "overlay" | "compare" | "warped" | "grid"
+    "overlay" | "calibrate" | "compare" | "warped" | "grid"
   >("overlay");
   const [overlayOpacity, setOverlayOpacity] = useState(65);
   const [holdOriginal, setHoldOriginal] = useState(false);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const getOrthoBase = useCallback(() => {
+    if (!pixels || !corners || !isConvexClockwiseQuad(corners)) return null;
+    const cached = orthoCacheRef.current;
+    if (cached && cached.pixels === pixels && cached.corners === corners) {
+      return cached;
+    }
+    const spanX = Math.max(
+      Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y),
+      Math.hypot(corners[2].x - corners[3].x, corners[2].y - corners[3].y),
+    );
+    const spanY = Math.max(
+      Math.hypot(corners[3].x - corners[0].x, corners[3].y - corners[0].y),
+      Math.hypot(corners[2].x - corners[1].x, corners[2].y - corners[1].y),
+    );
+    const scale = Math.min(1, 1280 / Math.max(1, spanX, spanY));
+    const workW = Math.max(64, Math.round(spanX * scale));
+    const workH = Math.max(64, Math.round(spanY * scale));
+    const H = computeHomography(workW, workH, corners);
+    const warped = warpBoardImage(
+      pixels.rgba,
+      pixels.width,
+      pixels.height,
+      workW,
+      workH,
+      H,
+      1,
+    );
+    const url = pixelsToDataUrl(warped);
+    const entry = {
+      pixels,
+      corners,
+      rgba: warped.rgba,
+      width: warped.width,
+      height: warped.height,
+      url,
+    };
+    orthoCacheRef.current = entry;
+    return entry;
+  }, [pixels, corners]);
 
   // --- step 1: pick a photo ------------------------------------------------
   async function pick(file: File | undefined) {
@@ -396,12 +495,22 @@ export function BoardScan({
     try {
       const px = await loadImageFile(file, task.signal);
       if (!task.live()) return;
+      orthoCacheRef.current = null;
       setPixels({ rgba: px.rgba, width: px.width, height: px.height });
       setCorners(defaultCorners(px.width, px.height));
+      setStep2View("quad");
+      setCalibration(ZERO_CALIBRATION);
       setResult(null);
       setCachedScan(null);
       setWarpedUrl("");
       setVisionAnalysis(null);
+      setVlmReconcile(null);
+      setConfirmedPaletteIds([]);
+      setAiDefaultPaletteIds([]);
+      setUseConfirmedPalette(false);
+      setSpotlightId(null);
+      setManualInpaintRegions([]);
+      setDraftInpaintBox(null);
       setOverlay("overlay");
       if (sizeValid) setStep(2);
     } catch (err) {
@@ -414,7 +523,7 @@ export function BoardScan({
   // --- step 2: draw the photo, the quad and the magnifier ------------------
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (step !== 2 || !canvas || !pixels) return;
+    if (step !== 2 || step2View !== "quad" || !canvas || !pixels) return;
     const { width, height, rgba } = pixels;
     canvas.width = width;
     canvas.height = height;
@@ -441,13 +550,12 @@ export function BoardScan({
     };
     if (!validQuad || !sizeValid) return drawHandles();
 
-    // Perspective grid preview: draw the bead lattice in the distorted plane so
-    // the user can see immediately whether the corners match the board's edges.
+    // Perspective grid preview: draw every cell line + 5-cell major lines +
+    // batched sampling centres up to 128×128 so 78×78 spliced boards align
+    // per-bead in real time without vanishing above 4000 cells.
     ctx.save();
     try {
       const H = computeHomography(cols, rows, corners);
-      ctx.strokeStyle = "rgba(0, 255, 214, 0.28)";
-      ctx.lineWidth = Math.max(1, Math.round(width / 1400));
       const project = (u: number, v: number) => {
         const den = H[6] * u + H[7] * v + H[8];
         const x = (H[0] * u + H[1] * v + H[2]) / den;
@@ -455,38 +563,80 @@ export function BoardScan({
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw Error("投影无效");
         return { x, y };
       };
-      // Every Nth line, so a 52x52 board does not become a solid block of grid.
-      const stepX = Math.max(1, Math.round(cols / 26));
-      const stepY = Math.max(1, Math.round(rows / 26));
+      const u0 = (calibration.left / 100) * cols;
+      const u1 = ((100 - calibration.right) / 100) * cols;
+      const v0 = (calibration.top / 100) * rows;
+      const v1 = ((100 - calibration.bottom) / 100) * rows;
+      const spanU = Math.max(0.01, u1 - u0);
+      const spanV = Math.max(0.01, v1 - v0);
+
+      const quadSpanX = Math.max(
+        Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y),
+        Math.hypot(corners[2].x - corners[3].x, corners[2].y - corners[3].y),
+      );
+      const quadSpanY = Math.max(
+        Math.hypot(corners[3].x - corners[0].x, corners[3].y - corners[0].y),
+        Math.hypot(corners[2].x - corners[1].x, corners[2].y - corners[1].y),
+      );
+      const cellPxX = quadSpanX / Math.max(1, cols);
+      const cellPxY = quadSpanY / Math.max(1, rows);
+      const stepX = cellPxX >= 4 ? 1 : Math.max(1, Math.ceil(cols / 64));
+      const stepY = cellPxY >= 4 ? 1 : Math.max(1, Math.ceil(rows / 64));
+
+      ctx.strokeStyle = "rgba(0, 255, 214, 0.24)";
+      ctx.lineWidth = Math.max(1, Math.round(width / 1500));
       ctx.beginPath();
       for (let i = 0; i <= cols; i += stepX) {
-        const a = project(i, 0);
-        const b = project(i, rows);
+        if (i % 5 === 0) continue;
+        const u = u0 + (spanU * i) / cols;
+        const a = project(u, v0);
+        const b = project(u, v1);
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
       }
       for (let j = 0; j <= rows; j += stepY) {
-        const a = project(0, j);
-        const b = project(cols, j);
+        if (j % 5 === 0) continue;
+        const v = v0 + (spanV * j) / rows;
+        const a = project(u0, v);
+        const b = project(u1, v);
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
       }
       ctx.stroke();
-      // Sampling centres: a dot in the middle of every cell. When the handles
-      // and grid count are right the dots sit dead-centre on each bead; a
-      // periodic zig-zag of dots across bead edges is the moiré pattern that
-      // means the count is off by one, fixable with the +/- steppers below.
-      if (cols * rows <= 4000) {
-        ctx.fillStyle = "rgba(0, 255, 214, 0.75)";
-        const dotR = Math.max(1, Math.round(width / 900));
+
+      ctx.strokeStyle = "rgba(0, 255, 214, 0.56)";
+      ctx.lineWidth = Math.max(1.2, Math.round(width / 1000));
+      ctx.beginPath();
+      for (let i = 0; i <= cols; i += 5) {
+        const u = u0 + (spanU * i) / cols;
+        const a = project(u, v0);
+        const b = project(u, v1);
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+      }
+      for (let j = 0; j <= rows; j += 5) {
+        const v = v0 + (spanV * j) / rows;
+        const a = project(u0, v);
+        const b = project(u1, v);
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+      }
+      ctx.stroke();
+
+      if (cols * rows <= 16384 && Math.min(cellPxX, cellPxY) >= 4.2) {
+        ctx.fillStyle = "rgba(0, 255, 214, 0.78)";
+        const dotR = Math.max(1, Math.round(width / 960));
+        const dotD = dotR * 2;
+        ctx.beginPath();
         for (let j = 0; j < rows; j++) {
+          const v = v0 + (spanV * (j + 0.5)) / rows;
           for (let i = 0; i < cols; i++) {
-            const c = project(i + 0.5, j + 0.5);
-            ctx.beginPath();
-            ctx.arc(c.x, c.y, dotR, 0, Math.PI * 2);
-            ctx.fill();
+            const u = u0 + (spanU * (i + 0.5)) / cols;
+            const c = project(u, v);
+            ctx.rect(c.x - dotR, c.y - dotR, dotD, dotD);
           }
         }
+        ctx.fill();
       }
     } catch {
       ctx.putImageData(image, 0, 0);
@@ -507,7 +657,17 @@ export function BoardScan({
     ctx.stroke();
     ctx.restore();
     drawHandles();
-  }, [step, pixels, corners, cols, rows, validQuad, sizeValid]);
+  }, [
+    step,
+    step2View,
+    pixels,
+    corners,
+    cols,
+    rows,
+    calibration,
+    validQuad,
+    sizeValid,
+  ]);
 
   // Hero art: bead centred on the hole ring, so the magnifier shows the same
   // structure the classifier keys on.
@@ -607,6 +767,8 @@ export function BoardScan({
     invalidate();
     setError("");
     setVisionAnalysis(null);
+    setVlmReconcile(null);
+    setCalibration(ZERO_CALIBRATION);
     setLoupe(p);
     setCorners((prev) => {
       if (!prev) return prev;
@@ -628,6 +790,7 @@ export function BoardScan({
   function rotatePhoto() {
     if (!pixels) return;
     invalidate();
+    orthoCacheRef.current = null;
     const next = rotateRgba90Clockwise(
       pixels.rgba,
       pixels.width,
@@ -635,10 +798,19 @@ export function BoardScan({
     );
     setPixels(next);
     setCorners(defaultCorners(next.width, next.height));
+    setStep2View("quad");
+    setCalibration(ZERO_CALIBRATION);
     setResult(null);
     setWarpedUrl("");
     setCachedScan(null);
     setVisionAnalysis(null);
+    setVlmReconcile(null);
+    setConfirmedPaletteIds([]);
+    setAiDefaultPaletteIds([]);
+    setUseConfirmedPalette(false);
+    setSpotlightId(null);
+    setManualInpaintRegions([]);
+    setDraftInpaintBox(null);
     setEmptySeeds([]);
     setAnchors([]);
     setPickMode("none");
@@ -648,7 +820,31 @@ export function BoardScan({
   }
 
   // --- step 3: rectified preview -------------------------------------------
-  function scanOptions(vision: VisionAnalysis | null) {
+  const featureExtractKeyRef = useRef("");
+  const mergedWatermarkRegions = useMemo(
+    () => [
+      ...(visionAnalysis?.watermarkRegions ?? []),
+      ...manualInpaintRegions,
+    ],
+    [visionAnalysis, manualInpaintRegions],
+  );
+
+  function watermarkFeatureKey(
+    regions: readonly (readonly [number, number, number, number])[],
+    repairOn: boolean,
+  ): string {
+    if (!repairOn || !regions.length) return "none";
+    return regions.map((r) => r.map((v) => v.toFixed(4)).join(",")).join("|");
+  }
+
+  function scanOptions(
+    vision: VisionAnalysis | null,
+    extra: {
+      preselectedIds?: readonly number[];
+      regions?: readonly (readonly [number, number, number, number])[];
+      inpaint?: boolean;
+    } = {},
+  ) {
     const bg = vision?.backgroundType;
     const backgroundType: BoardScanBackgroundType | undefined =
       bg === "pegboard" || bg === "grid_mat" || bg === "plain"
@@ -665,16 +861,20 @@ export function BoardScan({
           ])
         : undefined;
     const cast = vision?.lightingCast;
+    const regions =
+      extra.regions ??
+      (vision?.watermarkRegions?.length ? vision.watermarkRegions : undefined);
     return {
       scanKind: kind,
       emptySensitivity: sensitivity,
       shadingCompensation: shading,
       allowedPaletteIds: allowed,
+      preselectedPaletteIds: extra.preselectedIds,
+      estimatedColorCount: vision?.estimatedColorCount ?? undefined,
+      watermarkInpaint: extra.inpaint ?? watermarkRepair,
       maxColors,
       backgroundType,
-      watermarkRegions: vision?.watermarkRegions?.length
-        ? vision.watermarkRegions
-        : undefined,
+      watermarkRegions: regions?.length ? regions : undefined,
       dominantColors: vision?.dominantColors?.length
         ? vision.dominantColors.map((c) => ({
             hex: c.hex,
@@ -699,6 +899,9 @@ export function BoardScan({
     targetCols: number,
     targetRows: number,
     vision: VisionAnalysis | null,
+    cal: OrthoCalibration = calibration,
+    regionsOverride?: readonly (readonly [number, number, number, number])[],
+    preselectedOverride?: readonly number[],
   ) {
     assertBoardSize(targetCols, targetRows);
     if (!pixels || !corners) throw new Error("请先上传照片");
@@ -707,94 +910,147 @@ export function BoardScan({
         "四角顺序不对或四边形自交，请按左上、右上、右下、左下重放。",
       );
     }
-    const H = computeHomography(targetCols, targetRows, corners);
-    const warped = warpBoardImage(
-      pixels.rgba,
-      pixels.width,
-      pixels.height,
-      targetCols,
-      targetRows,
-      H,
-      CELL_PX,
-    );
-    const box = vision?.subjectBox;
-    const subjectBox =
-      box && box.length === 4
-        ? ([box[0], box[1], box[2], box[3]] as [
-            number,
-            number,
-            number,
-            number,
-          ])
+    const activeRegions =
+      regionsOverride ??
+      [...(vision?.watermarkRegions ?? []), ...manualInpaintRegions];
+    const extractOpts =
+      watermarkRepair && activeRegions.length
+        ? { watermarkRegions: activeRegions }
         : undefined;
-    let render = {
-      rgba: warped.rgba,
-      width: warped.width,
-      height: warped.height,
-    };
+
+    let render: { rgba: Uint8ClampedArray; width: number; height: number };
     let features: CellFeature[];
-    if (kind === "ironed_piece") {
-      // Ironed pieces can drift by up to half a cell over the photo. Sub-pixel
-      // phase-lock the lattice when it agrees with the requested grid; otherwise
-      // fall back to nominal sampling so regular pegboards keep exact pitch.
-      const aligned = alignLatticePhase(
-        warped.rgba,
-        warped.width,
-        warped.height,
-        {
-          expectedCols: targetCols,
-          expectedRows: targetRows,
-          scanKind: kind,
-          subjectBox,
-          ignoreRegions: vision?.watermarkRegions,
-        },
+
+    if (!isZeroCalibration(cal)) {
+      const ortho = getOrthoBase();
+      if (!ortho) throw new Error("无法生成正视角底图");
+      const crop = calibrationCropPixels(cal, ortho.width, ortho.height);
+      const outW = targetCols * CELL_PX;
+      const outH = targetRows * CELL_PX;
+      const rgba = resampleRectRgba(
+        ortho.rgba,
+        ortho.width,
+        ortho.height,
+        crop.x0,
+        crop.y0,
+        crop.rw,
+        crop.rh,
+        outW,
+        outH,
       );
-      if (
-        aligned.cols === targetCols &&
-        aligned.rows === targetRows &&
-        aligned.confidence > 0.15
-      ) {
-        const sx = aligned.phaseX;
-        const sy = aligned.phaseY;
-        const rw = targetCols * aligned.pitchX;
-        const rh = targetRows * aligned.pitchY;
-        const needsResample =
-          Math.abs(sx) > 0.5 ||
-          Math.abs(sy) > 0.5 ||
-          Math.abs(rw - warped.width) > 0.5 ||
-          Math.abs(rh - warped.height) > 0.5 ||
-          Math.abs(aligned.pitchX - CELL_PX) > 0.5 ||
-          Math.abs(aligned.pitchY - CELL_PX) > 0.5;
-        if (needsResample) {
-          const outW = targetCols * CELL_PX;
-          const outH = targetRows * CELL_PX;
-          const rgba = resampleRectRgba(
-            warped.rgba,
-            warped.width,
-            warped.height,
-            sx,
-            sy,
-            rw,
-            rh,
-            outW,
-            outH,
-          );
-          render = { rgba, width: outW, height: outH };
-          features = extractBoardFeatures(
-            render.rgba,
-            targetCols,
-            targetRows,
-            CELL_PX,
-          );
+      render = { rgba, width: outW, height: outH };
+      features = extractBoardFeatures(
+        render.rgba,
+        targetCols,
+        targetRows,
+        CELL_PX,
+        undefined,
+        undefined,
+        undefined,
+        extractOpts,
+      );
+    } else {
+      const H = computeHomography(targetCols, targetRows, corners);
+      const warped = warpBoardImage(
+        pixels.rgba,
+        pixels.width,
+        pixels.height,
+        targetCols,
+        targetRows,
+        H,
+        CELL_PX,
+      );
+      const box = vision?.subjectBox;
+      const subjectBox =
+        box && box.length === 4
+          ? ([box[0], box[1], box[2], box[3]] as [
+              number,
+              number,
+              number,
+              number,
+            ])
+          : undefined;
+      render = {
+        rgba: warped.rgba,
+        width: warped.width,
+        height: warped.height,
+      };
+      if (kind === "ironed_piece") {
+        const locked = alignLatticePhase(
+          warped.rgba,
+          warped.width,
+          warped.height,
+          {
+            expectedCols: targetCols,
+            expectedRows: targetRows,
+            scanKind: kind,
+            subjectBox,
+            ignoreRegions: activeRegions.length ? activeRegions : undefined,
+          },
+        );
+        if (
+          locked.cols === targetCols &&
+          locked.rows === targetRows &&
+          locked.confidence > 0.15
+        ) {
+          const sx = locked.phaseX;
+          const sy = locked.phaseY;
+          const rw = targetCols * locked.pitchX;
+          const rh = targetRows * locked.pitchY;
+          const needsResample =
+            Math.abs(sx) > 0.5 ||
+            Math.abs(sy) > 0.5 ||
+            Math.abs(rw - warped.width) > 0.5 ||
+            Math.abs(rh - warped.height) > 0.5 ||
+            Math.abs(locked.pitchX - CELL_PX) > 0.5 ||
+            Math.abs(locked.pitchY - CELL_PX) > 0.5;
+          if (needsResample) {
+            const outW = targetCols * CELL_PX;
+            const outH = targetRows * CELL_PX;
+            const rgba = resampleRectRgba(
+              warped.rgba,
+              warped.width,
+              warped.height,
+              sx,
+              sy,
+              rw,
+              rh,
+              outW,
+              outH,
+            );
+            render = { rgba, width: outW, height: outH };
+            features = extractBoardFeatures(
+              render.rgba,
+              targetCols,
+              targetRows,
+              CELL_PX,
+              undefined,
+              undefined,
+              undefined,
+              extractOpts,
+            );
+          } else {
+            features = extractBoardFeatures(
+              warped.rgba,
+              targetCols,
+              targetRows,
+              CELL_PX,
+              locked,
+              warped.width,
+              warped.height,
+              extractOpts,
+            );
+          }
         } else {
           features = extractBoardFeatures(
             warped.rgba,
             targetCols,
             targetRows,
             CELL_PX,
-            aligned,
-            warped.width,
-            warped.height,
+            undefined,
+            undefined,
+            undefined,
+            extractOpts,
           );
         }
       } else {
@@ -803,24 +1059,19 @@ export function BoardScan({
           targetCols,
           targetRows,
           CELL_PX,
+          undefined,
+          undefined,
+          undefined,
+          extractOpts,
         );
       }
-    } else {
-      features = extractBoardFeatures(
-        warped.rgba,
-        targetCols,
-        targetRows,
-        CELL_PX,
-      );
     }
-    const res = resolveBoardGrid(
-      features,
-      targetCols,
-      targetRows,
-      scanOptions(vision),
-    );
-    // Render the rectified (and lattice-aligned) photo to a PNG for the canvas
-    // reference layer and the 1:1 overlay in step 3.
+
+    const baseOpts = scanOptions(vision, {
+      regions: activeRegions,
+      preselectedIds: preselectedOverride,
+    });
+    const res = resolveBoardGrid(features, targetCols, targetRows, baseOpts);
     const canvas = document.createElement("canvas");
     canvas.width = render.width;
     canvas.height = render.height;
@@ -832,7 +1083,7 @@ export function BoardScan({
       ctx.putImageData(img, 0, 0);
       url = canvas.toDataURL("image/png");
     }
-    return { features, result: res, warpedUrl: url };
+    return { render, features, result: res, warpedUrl: url };
   }
 
   function applyScan(
@@ -840,23 +1091,82 @@ export function BoardScan({
     targetRows: number,
     vision: VisionAnalysis | null,
     goStep3: boolean,
+    opts: {
+      cal?: OrthoCalibration;
+      autoPreselectPalette?: boolean;
+      keepManualRegions?: boolean;
+    } = {},
   ) {
     try {
-      const next = computeScan(targetCols, targetRows, vision);
+      const cal = opts.cal ?? calibration;
+      const keptRegions = opts.keepManualRegions ? manualInpaintRegions : [];
+      const activeRegions = [
+        ...(vision?.watermarkRegions ?? []),
+        ...keptRegions,
+      ];
+      let nextPreselected =
+        useConfirmedPalette && confirmedPaletteIds.length
+          ? confirmedPaletteIds
+          : undefined;
+      const next = computeScan(
+        targetCols,
+        targetRows,
+        vision,
+        cal,
+        activeRegions,
+        opts.autoPreselectPalette ? undefined : nextPreselected,
+      );
+      let finalResult = next.result;
+      if (opts.autoPreselectPalette) {
+        const autoIds = buildPreselectedPalette(
+          next.features,
+          targetCols,
+          targetRows,
+          scanOptions(vision, { regions: activeRegions }),
+        );
+        setAiDefaultPaletteIds(autoIds);
+        setConfirmedPaletteIds(autoIds);
+        const enableAuto = autoIds.length > 0;
+        setUseConfirmedPalette(enableAuto);
+        if (enableAuto) {
+          nextPreselected = autoIds;
+          finalResult = resolveBoardGrid(
+            next.features,
+            targetCols,
+            targetRows,
+            scanOptions(vision, {
+              regions: activeRegions,
+              preselectedIds: autoIds,
+            }),
+          );
+        }
+      }
       setCols(targetCols);
       setRows(targetRows);
       setEmptySeeds([]);
       setAnchors([]);
+      setSpotlightId(null);
+      if (!opts.keepManualRegions) {
+        setManualInpaintRegions([]);
+        setDraftInpaintBox(null);
+      }
       setPickMode("none");
       setRepaired(null);
       setRepairKind(null);
       setRepairError("");
+      featureExtractKeyRef.current = watermarkFeatureKey(
+        activeRegions,
+        watermarkRepair,
+      );
       setCachedScan({
+        rgba: next.render.rgba,
+        width: next.render.width,
+        height: next.render.height,
         features: next.features,
         cols: targetCols,
         rows: targetRows,
       });
-      setResult(next.result);
+      setResult(finalResult);
       setWarpedUrl(next.warpedUrl);
       if (goStep3) setStep(3);
     } catch (err) {
@@ -876,22 +1186,46 @@ export function BoardScan({
     }
   }
 
-  // Nudge the lattice by one row/column. Re-warping and re-sampling locally is
-  // milliseconds, so a periodic moiré can be fixed without another paid call.
-  function resizeGrid(dCols: number, dRows: number) {
-    const nextCols = Math.max(4, Math.min(128, cols + dCols));
-    const nextRows = Math.max(4, Math.min(128, rows + dRows));
-    if (nextCols === cols && nextRows === rows) return;
+  function commitGridSize(
+    nextCols: number,
+    nextRows: number,
+    options?: { fromPreset?: boolean },
+  ) {
+    const clampedCols = Math.max(4, Math.min(128, Math.round(nextCols)));
+    const clampedRows = Math.max(4, Math.min(128, Math.round(nextRows)));
+    setSizeTouched(true);
+    if (options?.fromPreset && !specLocked) {
+      setSpecChoice(specForSize(clampedCols, clampedRows));
+    }
+    if (clampedCols === cols && clampedRows === rows) return;
     invalidate();
     if (step !== 3) {
-      setCols(nextCols);
-      setRows(nextRows);
+      setCols(clampedCols);
+      setRows(clampedRows);
       return;
     }
     setError("");
     setBusy(true);
     try {
-      applyScan(nextCols, nextRows, visionAnalysis, true);
+      applyScan(clampedCols, clampedRows, visionAnalysis, true, {
+        keepManualRegions: true,
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function commitOrthoCalibration(nextCal: OrthoCalibration) {
+    setCalibration(nextCal);
+    if (step !== 3) return;
+    invalidate();
+    setError("");
+    setBusy(true);
+    try {
+      applyScan(cols, rows, visionAnalysis, true, {
+        cal: nextCal,
+        keepManualRegions: true,
+      });
     } finally {
       setBusy(false);
     }
@@ -899,71 +1233,76 @@ export function BoardScan({
 
   // Estimate the true lattice count from the current rectified quad using the
   // phase-locking solver, so a wrong initial guess can be corrected offline.
-  function autoLockSize() {
+  function autoLockSize(snapCalibration = false) {
     if (!pixels || !corners) return;
     invalidate();
     setError("");
     setBusy(true);
     try {
-      if (!isConvexClockwiseQuad(corners)) {
+      const ortho = getOrthoBase();
+      if (!ortho) {
         throw new Error(
           "四角顺序不对或四边形自交，请按左上、右上、右下、左下重放。",
         );
       }
-      const spanX = Math.max(
-        Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y),
-        Math.hypot(corners[2].x - corners[3].x, corners[2].y - corners[3].y),
-      );
-      const spanY = Math.max(
-        Math.hypot(corners[3].x - corners[0].x, corners[3].y - corners[0].y),
-        Math.hypot(corners[2].x - corners[1].x, corners[2].y - corners[1].y),
-      );
-      // Keep the probe's aspect ratio equal to the quad's real edge spans so a
-      // 44x24 rectangular ironed piece is never squeezed into a square probe
-      // (which would make its pitch differ between axes and derail locking).
-      const scale = 960 / Math.max(1e-6, Math.max(spanX, spanY));
-      const workW = Math.max(64, Math.round(spanX * scale));
-      const workH = Math.max(64, Math.round(spanY * scale));
-      const H = computeHomography(workW, workH, corners);
-      const warped = warpBoardImage(
-        pixels.rgba,
-        pixels.width,
-        pixels.height,
-        workW,
-        workH,
-        H,
-        1,
-      );
+      const crop = isZeroCalibration(calibration)
+        ? { x0: 0, y0: 0, rw: ortho.width, rh: ortho.height }
+        : calibrationCropPixels(calibration, ortho.width, ortho.height);
+      const probeW = Math.max(32, Math.round(crop.rw));
+      const probeH = Math.max(32, Math.round(crop.rh));
+      const probeRgba = isZeroCalibration(calibration)
+        ? ortho.rgba
+        : resampleRectRgba(
+            ortho.rgba,
+            ortho.width,
+            ortho.height,
+            crop.x0,
+            crop.y0,
+            crop.rw,
+            crop.rh,
+            probeW,
+            probeH,
+          );
       const box = visionAnalysis?.subjectBox;
-      const lattice = alignLatticePhase(
-        warped.rgba,
-        warped.width,
-        warped.height,
-        {
-          minCols: 4,
-          maxCols: 128,
-          scanKind: kind,
-          subjectBox:
-            box && box.length === 4
-              ? ([box[0], box[1], box[2], box[3]] as [
-                  number,
-                  number,
-                  number,
-                  number,
-                ])
-              : undefined,
-          ignoreRegions: visionAnalysis?.watermarkRegions,
-        },
-      );
+      const lattice = alignLatticePhase(probeRgba, probeW, probeH, {
+        minCols: 4,
+        maxCols: 128,
+        scanKind: kind,
+        subjectBox:
+          box && box.length === 4
+            ? ([box[0], box[1], box[2], box[3]] as [
+                number,
+                number,
+                number,
+                number,
+              ])
+            : undefined,
+        ignoreRegions: mergedWatermarkRegions.length
+          ? mergedWatermarkRegions
+          : undefined,
+      });
       if (
         lattice.confidence > 0.05 &&
         validBoardSize(lattice.cols, lattice.rows)
       ) {
-        setCols(lattice.cols);
-        setRows(lattice.rows);
+        setSizeTouched(true);
+        const nextCal =
+          snapCalibration && isZeroCalibration(calibration)
+            ? latticeToCalibration(lattice, probeW, probeH)
+            : calibration;
+        if (nextCal !== calibration) setCalibration(nextCal);
+        if (step === 3) {
+          applyScan(lattice.cols, lattice.rows, visionAnalysis, true, {
+            cal: nextCal,
+            keepManualRegions: true,
+          });
+        } else {
+          setCols(lattice.cols);
+          setRows(lattice.rows);
+        }
       } else {
         setError(
-          "自动锁相未找到清晰周期，请用列/行 ±1 微调，或连接 AI 后点击「AI 智能识别」。",
+          "自动锁相未找到清晰周期，请直接输入或拖动网格微调，或连接 AI 后点击「AI 智能识别」。",
         );
       }
     } catch (err) {
@@ -987,7 +1326,7 @@ export function BoardScan({
       !confirm(
         "将向 " +
           svc.name +
-          " 发送当前实拍照片进行视觉分析（识别行列格数、背景类型与主色），可能产生费用。确认调用？",
+          " 发送当前实拍照片进行视觉分析（识别行列格数、水印区域与本征色盘），可能产生费用。确认调用？",
       )
     )
       return;
@@ -996,25 +1335,44 @@ export function BoardScan({
     setError("");
     try {
       let image = "";
+      let probeRgba: Uint8ClampedArray | null = null;
+      let probeW = 0;
+      let probeH = 0;
       if (corners && isConvexClockwiseQuad(corners)) {
-        // Send the rectified quad so the VLM's normalised boxes line up with the
-        // same [0,1]x[0,1] space used by the downstream scan.
         try {
-          const cellPx = Math.max(
-            1,
-            Math.min(24, Math.floor(1024 / Math.max(cols, rows))),
-          );
-          const H = computeHomography(cols, rows, corners);
-          const warped = warpBoardImage(
-            pixels.rgba,
-            pixels.width,
-            pixels.height,
-            cols,
-            rows,
-            H,
-            cellPx,
-          );
-          image = pixelsToDataUrl(warped);
+          const ortho = getOrthoBase();
+          if (ortho) {
+            if (!isZeroCalibration(calibration)) {
+              const crop = calibrationCropPixels(
+                calibration,
+                ortho.width,
+                ortho.height,
+              );
+              probeW = Math.max(64, Math.round(crop.rw));
+              probeH = Math.max(64, Math.round(crop.rh));
+              probeRgba = resampleRectRgba(
+                ortho.rgba,
+                ortho.width,
+                ortho.height,
+                crop.x0,
+                crop.y0,
+                crop.rw,
+                crop.rh,
+                probeW,
+                probeH,
+              );
+              image = pixelsToDataUrl({
+                rgba: probeRgba,
+                width: probeW,
+                height: probeH,
+              });
+            } else {
+              probeRgba = ortho.rgba;
+              probeW = ortho.width;
+              probeH = ortho.height;
+              image = ortho.url;
+            }
+          }
         } catch {
           image = "";
         }
@@ -1032,8 +1390,7 @@ export function BoardScan({
         {
           image,
           scanKind: kind,
-          hintCols: cols,
-          hintRows: rows,
+          ...(sizeTouched ? { hintCols: cols, hintRows: rows } : {}),
           confirm: true,
         },
         task.signal,
@@ -1043,21 +1400,68 @@ export function BoardScan({
       const analysis = (out as { analysis?: VisionAnalysis }).analysis ?? null;
       if (!analysis) throw Error("AI 未返回有效的分析结果");
       setVisionAnalysis(analysis);
-      const nextCols =
+      const rawVlmCols =
         analysis.estimatedCols &&
         Number.isInteger(analysis.estimatedCols) &&
         analysis.estimatedCols >= 4 &&
         analysis.estimatedCols <= 128
           ? analysis.estimatedCols
           : cols;
-      const nextRows =
+      const rawVlmRows =
         analysis.estimatedRows &&
         Number.isInteger(analysis.estimatedRows) &&
         analysis.estimatedRows >= 4 &&
         analysis.estimatedRows <= 128
           ? analysis.estimatedRows
           : rows;
-      applyScan(nextCols, nextRows, analysis, true);
+
+      let nextCols = rawVlmCols;
+      let nextRows = rawVlmRows;
+      if (probeRgba && probeW >= 32 && probeH >= 32) {
+        const box = analysis.subjectBox;
+        const reconciled = reconcileVlmAndLatticeDims({
+          vlmCols: rawVlmCols,
+          vlmRows: rawVlmRows,
+          rgba: probeRgba,
+          width: probeW,
+          height: probeH,
+          scanKind: kind,
+          subjectBox:
+            box && box.length === 4
+              ? ([box[0], box[1], box[2], box[3]] as [
+                  number,
+                  number,
+                  number,
+                  number,
+                ])
+              : undefined,
+          ignoreRegions: analysis.watermarkRegions,
+        });
+        if (reconciled.subdivFactor !== null) {
+          nextCols = reconciled.cols;
+          nextRows = reconciled.rows;
+          setVlmReconcile({
+            vlmCols: rawVlmCols,
+            vlmRows: rawVlmRows,
+            fineCols: reconciled.cols,
+            fineRows: reconciled.rows,
+            factor: reconciled.subdivFactor,
+            usingFine: true,
+          });
+        } else {
+          setVlmReconcile(null);
+        }
+      } else {
+        setVlmReconcile(null);
+      }
+
+      const shouldAutoPreselect = Boolean(
+        analysis.dominantColors?.length || analysis.estimatedColorCount,
+      );
+      applyScan(nextCols, nextRows, analysis, true, {
+        autoPreselectPalette: shouldAutoPreselect,
+        keepManualRegions: step === 3,
+      });
     } catch (e) {
       if (task.live()) setRepairError(e instanceof Error ? e.message : "AI 视觉分析失败");
     } finally {
@@ -1071,6 +1475,17 @@ export function BoardScan({
     setRepairKind(null);
   }, [invalidate]);
   const allowed = stockOnly ? stockedIds : undefined;
+  const activePoolIds =
+    useConfirmedPalette && confirmedPaletteIds.length
+      ? confirmedPaletteIds
+      : undefined;
+  const effectiveRepairAllowed = useMemo(() => {
+    if (allowed && activePoolIds) {
+      const inter = activePoolIds.filter((id) => allowed.includes(id));
+      return inter.length ? inter : allowed;
+    }
+    return allowed ?? (activePoolIds ? [...activePoolIds] : undefined);
+  }, [allowed, activePoolIds]);
   const stockKey = allowed?.join(",");
   const latestAllowed = useRef(allowed);
   useLayoutEffect(() => {
@@ -1089,9 +1504,34 @@ export function BoardScan({
     )
       return;
     try {
+      let features = cachedScan.features;
+      const wmKey = watermarkFeatureKey(
+        mergedWatermarkRegions,
+        watermarkRepair,
+      );
+      if (wmKey !== featureExtractKeyRef.current) {
+        featureExtractKeyRef.current = wmKey;
+        features = extractBoardFeatures(
+          cachedScan.rgba,
+          cols,
+          rows,
+          CELL_PX,
+          undefined,
+          cachedScan.width,
+          cachedScan.height,
+          watermarkRepair && mergedWatermarkRegions.length
+            ? { watermarkRegions: mergedWatermarkRegions }
+            : undefined,
+        );
+        cachedScan.features = features;
+      }
       setResult(
-        resolveBoardGrid(cachedScan.features, cols, rows, {
-          ...scanOptions(visionAnalysis),
+        resolveBoardGrid(features, cols, rows, {
+          ...scanOptions(visionAnalysis, {
+            preselectedIds: activePoolIds,
+            regions: mergedWatermarkRegions,
+            inpaint: watermarkRepair,
+          }),
           emptySeedCells: emptySeeds.length ? emptySeeds : undefined,
           anchors: anchors.length ? anchors : undefined,
         }),
@@ -1113,14 +1553,30 @@ export function BoardScan({
     stockedIds,
     limitColors,
     visionAnalysis,
+    useConfirmedPalette,
+    confirmedPaletteIds,
+    mergedWatermarkRegions,
+    watermarkRepair,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   ]);
-
-  const mark = Math.max(1, Math.ceil(Math.max(cols, rows) / 40));
 
   // Only explicit tuning changes discard a repaired candidate.
   const previewGrid = repaired?.grid ?? result?.grid ?? null;
   const previewCells = sizeValid && previewGrid?.length === cols * rows ? previewGrid : null;
+
+  const countsByColor = useMemo(() => {
+    const m = new Map<number, number>();
+    if (!previewCells) return m;
+    for (const v of previewCells) {
+      if (v >= 0) m.set(v, (m.get(v) ?? 0) + 1);
+    }
+    return m;
+  }, [previewCells]);
+
+  const overlayGridPaths = useMemo(
+    () => buildDualHierarchyGridPaths(cols, rows),
+    [cols, rows],
+  );
 
   const occupied = useMemo(() => {
     if (repaired) {
@@ -1232,7 +1688,7 @@ export function BoardScan({
       }
       const outcome = await gridFromRepairedImages(images, {
         warped: sendUrl, cols, rows, grid: result.grid,
-        allowedPaletteIds: allowed, maxColors,
+        allowedPaletteIds: effectiveRepairAllowed, maxColors,
         failureReason: failure || undefined,
       });
       if (!task.live()) return;
@@ -1266,7 +1722,7 @@ export function BoardScan({
     invalidate();
     acceptCandidate(localRepair({
       warped: warpedUrl, cols, rows, grid: result.grid,
-      allowedPaletteIds: allowed, maxColors,
+      allowedPaletteIds: effectiveRepairAllowed, maxColors,
     }), "local");
   }
 
@@ -1301,7 +1757,7 @@ export function BoardScan({
         cols,
         rows,
         grid: result.grid,
-        allowedPaletteIds: allowed,
+        allowedPaletteIds: effectiveRepairAllowed,
         maxColors,
         baselineScore: 0,
       });
@@ -1334,8 +1790,70 @@ export function BoardScan({
     setConfigOpen(false);
   }
 
+  function beginInpaintDrag(e: React.PointerEvent<SVGSVGElement>) {
+    if (pickMode !== "inpaint") return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    inpaintDragRef.current = { pointerId: e.pointerId, startX: nx, startY: ny };
+    setDraftInpaintBox([nx, ny, nx, ny]);
+  }
+
+  function moveInpaintDrag(e: React.PointerEvent<SVGSVGElement>) {
+    const dragState = inpaintDragRef.current;
+    if (!dragState || dragState.pointerId !== e.pointerId) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    setDraftInpaintBox([
+      Math.min(dragState.startX, nx),
+      Math.min(dragState.startY, ny),
+      Math.max(dragState.startX, nx),
+      Math.max(dragState.startY, ny),
+    ]);
+  }
+
+  function endInpaintDrag(e: React.PointerEvent<SVGSVGElement>) {
+    const dragState = inpaintDragRef.current;
+    if (!dragState || dragState.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = rect.width
+      ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+      : dragState.startX;
+    const ny = rect.height
+      ? Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+      : dragState.startY;
+    const box: readonly [number, number, number, number] = [
+      Math.min(dragState.startX, nx),
+      Math.min(dragState.startY, ny),
+      Math.max(dragState.startX, nx),
+      Math.max(dragState.startY, ny),
+    ];
+    inpaintDragRef.current = null;
+    setDraftInpaintBox(null);
+    if (box[2] - box[0] >= 0.01 && box[3] - box[1] >= 0.01) {
+      retune();
+      setWatermarkRepair(true);
+      setManualInpaintRegions((prev) => [...prev, box]);
+    }
+  }
+
   // --- render --------------------------------------------------------------
   const svc = currentAIService();
+  const orthoStageData =
+    validQuad &&
+    pixels &&
+    ((step === 2 && step2View === "ortho") ||
+      (step === 3 && overlay === "calibrate"))
+      ? getOrthoBase()
+      : null;
   const visionOnlySession =
     svc.connected && svc.capabilities.referenceImage !== true &&
     (svc.capabilities.imageGenerate === false || !svc.model);
@@ -1344,10 +1862,12 @@ export function BoardScan({
     : svc.capabilities.referenceImage !== true
       ? "当前模型不支持参考图修图，请切换支持改绘的模型"
       : "";
+  const cellPickActive = pickMode === "empty" || pickMode === "color";
   const gridNode = (
     <div
       className="scan-grid"
-      data-picking={pickMode !== "none" ? "true" : "false"}
+      data-picking={cellPickActive ? "true" : "false"}
+      data-spotlight={spotlightId !== null ? "true" : undefined}
       style={{
         gridTemplateColumns: `repeat(${cols}, 1fr)`,
         aspectRatio: `${cols} / ${rows}`,
@@ -1358,11 +1878,15 @@ export function BoardScan({
         const seed = emptySeeds.includes(i);
         const anchor = anchors.some((a) => a.cellIndex === i);
         const pale = v >= 0 && isPaleColor(v);
+        const spotHit = spotlightId !== null && v === spotlightId;
+        const spotDim = spotlightId !== null && v >= 0 && v !== spotlightId;
         const cls = [
           low ? "low" : "",
           seed ? "seed" : "",
           anchor ? "anchor" : "",
           pale ? "pale" : "",
+          spotHit ? "spot-hit" : "",
+          spotDim ? "spot-dim" : "",
         ]
           .filter(Boolean)
           .join(" ");
@@ -1372,12 +1896,13 @@ export function BoardScan({
             className={cls || undefined}
             data-seed={seed ? "true" : undefined}
             data-anchor={anchor ? "true" : undefined}
+            data-spot={spotHit ? "hit" : spotDim ? "dim" : undefined}
             style={{
               ...(v >= 0 ? { background: colorOf(v) } : {}),
-              ...(pickMode !== "none" ? { cursor: "crosshair" } : {}),
+              ...(cellPickActive ? { cursor: "crosshair" } : {}),
             }}
             onClick={() => {
-              if (pickMode === "none") return;
+              if (!cellPickActive) return;
               retune();
               if (pickMode === "empty") {
                 setEmptySeeds((prev) =>
@@ -1492,6 +2017,7 @@ export function BoardScan({
                     aria-pressed={cols === p.w && rows === p.h}
                     onClick={() => {
                       invalidate();
+                      setSizeTouched(true);
                       setCols(p.w);
                       setRows(p.h);
                       setSpecChoice(specForSize(p.w, p.h));
@@ -1527,6 +2053,7 @@ export function BoardScan({
                 value={Number.isNaN(cols) ? "" : cols}
                 onChange={(e) => {
                   invalidate();
+                  setSizeTouched(true);
                   const w = e.target.valueAsNumber;
                   setCols(w);
                   setSpecChoice(specForSize(w, rows));
@@ -1541,6 +2068,7 @@ export function BoardScan({
                 value={Number.isNaN(rows) ? "" : rows}
                 onChange={(e) => {
                   invalidate();
+                  setSizeTouched(true);
                   const h = e.target.valueAsNumber;
                   setRows(h);
                   setSpecChoice(specForSize(cols, h));
@@ -1571,29 +2099,63 @@ export function BoardScan({
                   已熨烫成品图
                 </button>
               </div>
+              <div className="scan-chips" role="group" aria-label="对齐视图">
+                <button
+                  type="button"
+                  aria-pressed={step2View === "quad"}
+                  onClick={() => setStep2View("quad")}
+                >
+                  四角透视框选
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={step2View === "ortho"}
+                  disabled={!validQuad}
+                  onClick={() => validQuad && setStep2View("ortho")}
+                >
+                  正视角调网格
+                </button>
+              </div>
             </div>
             <p className="scan-hint">
-              把四个控制点拖到板子的四个角上（按左上、右上、右下、左下）。网格线贴合板面就说明对准了。
+              {step2View === "quad"
+                ? "把四个控制点拖到板子的四个角上（按左上、右上、右下、左下），再切「正视角调网格」可像平面图纸一样直接拖四边与查看首尾 5×5 放大镜。"
+                : "照片已按四角拉成正视角平面：拖动蓝色四边或框内平移网格，观察左上/右下双联放大镜使首尾圆豆同时居中。"}
             </p>
-            <div className="scan-stage" ref={stageRef}>
-              <canvas
-                ref={canvasRef}
-                className="scan-photo"
-                onPointerDown={onPointerDown}
-                onPointerMove={onPointerMove}
-                onPointerUp={onPointerUp}
-                onPointerCancel={onPointerUp}
-              />
-              {loupe && dragging !== null && (
+            {step2View === "quad" ? (
+              <div className="scan-stage" ref={stageRef}>
                 <canvas
-                  ref={loupeRef}
-                  className="scan-loupe"
-                  width={112}
-                  height={112}
-                  aria-hidden="true"
+                  ref={canvasRef}
+                  className="scan-photo"
+                  onPointerDown={onPointerDown}
+                  onPointerMove={onPointerMove}
+                  onPointerUp={onPointerUp}
+                  onPointerCancel={onPointerUp}
                 />
-              )}
-            </div>
+                {loupe && dragging !== null && (
+                  <canvas
+                    ref={loupeRef}
+                    className="scan-loupe"
+                    width={112}
+                    height={112}
+                    aria-hidden="true"
+                  />
+                )}
+              </div>
+            ) : (
+              orthoStageData && (
+                <OrthoGridCalibrator
+                  orthoUrl={orthoStageData.url}
+                  orthoPixels={orthoStageData}
+                  cols={cols}
+                  rows={rows}
+                  calibration={calibration}
+                  onChange={setCalibration}
+                  onCommit={commitOrthoCalibration}
+                  onSnapLattice={() => autoLockSize(true)}
+                />
+              )
+            )}
             {!aligned && (
               <p className="scan-error" role="alert">请调整四角，按顺时针围成有足够面积的凸四边形，避免重叠或交叉。</p>
             )}
@@ -1607,50 +2169,13 @@ export function BoardScan({
                     .join("　")
                 : ""}
             </p>
-            <div className="scan-row">
-              <span>格数微调</span>
-              <div className="scan-chips" role="group" aria-label="格数微调">
-                <button
-                  type="button"
-                  onClick={() => resizeGrid(-1, 0)}
-                >
-                  列 -1
-                </button>
-                <button
-                  type="button"
-                  onClick={() => resizeGrid(1, 0)}
-                >
-                  列 +1
-                </button>
-                <button
-                  type="button"
-                  onClick={() => resizeGrid(0, -1)}
-                >
-                  行 -1
-                </button>
-                <button
-                  type="button"
-                  onClick={() => resizeGrid(0, 1)}
-                >
-                  行 +1
-                </button>
-                <button
-                  type="button"
-                  onClick={autoLockSize}
-                  disabled={busy || analyzing || !aligned}
-                >
-                  自动锁相格数
-                </button>
-                <button
-                  type="button"
-                  className="solid5"
-                  onClick={runAnalyze}
-                  disabled={busy || analyzing || !aligned}
-                >
-                  {analyzing ? "视觉分析中…" : "AI 智能识别"}
-                </button>
-              </div>
-            </div>
+            <GridSizeBar
+              cols={cols}
+              rows={rows}
+              onCommit={commitGridSize}
+              onAutoLock={() => autoLockSize(false)}
+              autoLockDisabled={busy || analyzing || !aligned}
+            />
             {repairError && <p className="scan-error" role="alert">{repairError}</p>}
             {analyzing && (
               <div className="scan-repair">
@@ -1658,7 +2183,7 @@ export function BoardScan({
                   取消分析
                 </button>
                 <span className="scan-hint">
-                  正在识别主体框、行列格数与主色，可取消等待。
+                  正在识别主体框、行列格数、水印与本征色盘，可取消等待。
                 </span>
               </div>
             )}
@@ -1698,14 +2223,45 @@ export function BoardScan({
               >
                 顺时针旋转 90°
               </button>
-              <button
-                type="button"
-                className="solid5"
-                onClick={runScan}
-                disabled={busy || !aligned}
-              >
-                {busy ? "识别中…" : "开始识别"}
-              </button>
+              {svc.connected ? (
+                <>
+                  <button
+                    type="button"
+                    className="line5"
+                    onClick={runScan}
+                    disabled={busy || !aligned}
+                  >
+                    {busy ? "识别中…" : "开始识别"}
+                  </button>
+                  <button
+                    type="button"
+                    className="solid5"
+                    onClick={runAnalyze}
+                    disabled={busy || analyzing || !aligned}
+                  >
+                    {analyzing ? "视觉分析中…" : "AI 智能识别"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="line5"
+                    onClick={runAnalyze}
+                    disabled={busy || analyzing || !aligned}
+                  >
+                    {analyzing ? "视觉分析中…" : "AI 智能识别"}
+                  </button>
+                  <button
+                    type="button"
+                    className="solid5"
+                    onClick={runScan}
+                    disabled={busy || !aligned}
+                  >
+                    {busy ? "识别中…" : "开始识别"}
+                  </button>
+                </>
+              )}
             </div>
           </section>
         )}
@@ -1717,6 +2273,7 @@ export function BoardScan({
               {(
                 [
                   ["overlay", "叠图透视"],
+                  ["calibrate", "正视角调网格"],
                   ["compare", "并排对照"],
                   ["warped", "只看拉直图"],
                   ["grid", "只看豆稿"],
@@ -1732,37 +2289,54 @@ export function BoardScan({
                 </button>
               ))}
             </div>
-            <div className="scan-row">
-              <span>格数微调</span>
-              <div className="scan-chips" role="group" aria-label="格数微调">
+            <GridSizeBar
+              cols={cols}
+              rows={rows}
+              onCommit={commitGridSize}
+              onAutoLock={() => autoLockSize(false)}
+              autoLockDisabled={busy || analyzing || !aligned}
+              hint="改格数或拖网格边界均立即本机重采样，不会重新调用 AI"
+            />
+            {vlmReconcile && (
+              <div className="scan-reconcile-bar" role="status">
+                <span>
+                  {vlmReconcile.usingFine
+                    ? `检测到约 ${vlmReconcile.factor}×${vlmReconcile.factor} 底纸粗格，已自动细分为 ${vlmReconcile.fineCols}×${vlmReconcile.fineRows} 单豆格`
+                    : `当前使用 AI 原始估值 ${vlmReconcile.vlmCols}×${vlmReconcile.vlmRows} 格`}
+                </span>
                 <button
                   type="button"
-                  onClick={() => resizeGrid(-1, 0)}
+                  className="line5"
+                  onClick={() => {
+                    const nextFine = !vlmReconcile.usingFine;
+                    const targetC = nextFine
+                      ? vlmReconcile.fineCols
+                      : vlmReconcile.vlmCols;
+                    const targetR = nextFine
+                      ? vlmReconcile.fineRows
+                      : vlmReconcile.vlmRows;
+                    setVlmReconcile({ ...vlmReconcile, usingFine: nextFine });
+                    commitGridSize(targetC, targetR);
+                  }}
                 >
-                  列 -1
-                </button>
-                <button
-                  type="button"
-                  onClick={() => resizeGrid(1, 0)}
-                >
-                  列 +1
-                </button>
-                <button
-                  type="button"
-                  onClick={() => resizeGrid(0, -1)}
-                >
-                  行 -1
-                </button>
-                <button
-                  type="button"
-                  onClick={() => resizeGrid(0, 1)}
-                >
-                  行 +1
+                  {vlmReconcile.usingFine
+                    ? `切回 AI 原始估值 ${vlmReconcile.vlmCols}×${vlmReconcile.vlmRows}`
+                    : `细分为高频单豆 ${vlmReconcile.fineCols}×${vlmReconcile.fineRows}`}
                 </button>
               </div>
-              <span className="scan-hint">改格数会立即本机重采样，不会重新调用 AI</span>
-            </div>
-            {overlay === "overlay" && warpedUrl ? (
+            )}
+            {overlay === "calibrate" && orthoStageData ? (
+              <OrthoGridCalibrator
+                orthoUrl={orthoStageData.url}
+                orthoPixels={orthoStageData}
+                cols={cols}
+                rows={rows}
+                calibration={calibration}
+                onChange={setCalibration}
+                onCommit={commitOrthoCalibration}
+                onSnapLattice={() => autoLockSize(true)}
+              />
+            ) : overlay === "overlay" && warpedUrl ? (
               <div className="scan-overlay">
                 <div
                   className="scan-overlay-stack"
@@ -1775,6 +2349,92 @@ export function BoardScan({
                   >
                     {gridNode}
                   </div>
+                  {showGridLines && !holdOriginal && (
+                    <svg
+                      className="scan-overlay-gridlines"
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      aria-hidden="true"
+                    >
+                      {overlayGridPaths.minorPath && (
+                        <>
+                          <path
+                            d={overlayGridPaths.minorPath}
+                            className="grid-line-halo"
+                          />
+                          <path
+                            d={overlayGridPaths.minorPath}
+                            className="grid-line-minor"
+                          />
+                        </>
+                      )}
+                      {overlayGridPaths.major5Path && (
+                        <>
+                          <path
+                            d={overlayGridPaths.major5Path}
+                            className="grid-line-halo"
+                          />
+                          <path
+                            d={overlayGridPaths.major5Path}
+                            className="grid-line-major5"
+                          />
+                        </>
+                      )}
+                      {overlayGridPaths.major10Path && (
+                        <>
+                          <path
+                            d={overlayGridPaths.major10Path}
+                            className="grid-line-halo-strong"
+                          />
+                          <path
+                            d={overlayGridPaths.major10Path}
+                            className="grid-line-major10"
+                          />
+                        </>
+                      )}
+                    </svg>
+                  )}
+                  {(pickMode === "inpaint" ||
+                    manualInpaintRegions.length > 0 ||
+                    draftInpaintBox) && (
+                    <svg
+                      className="scan-inpaint-layer"
+                      data-active={pickMode === "inpaint" ? "true" : "false"}
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      aria-label="手动去水印反光选区层"
+                      onPointerDown={beginInpaintDrag}
+                      onPointerMove={moveInpaintDrag}
+                      onPointerUp={endInpaintDrag}
+                      onPointerCancel={endInpaintDrag}
+                    >
+                      {manualInpaintRegions.map((r, idx) => (
+                        <rect
+                          key={idx}
+                          x={r[0] * 100}
+                          y={r[1] * 100}
+                          width={Math.max(0.5, (r[2] - r[0]) * 100)}
+                          height={Math.max(0.5, (r[3] - r[1]) * 100)}
+                          className="scan-inpaint-box"
+                        />
+                      ))}
+                      {draftInpaintBox && (
+                        <rect
+                          x={draftInpaintBox[0] * 100}
+                          y={draftInpaintBox[1] * 100}
+                          width={Math.max(
+                            0.2,
+                            (draftInpaintBox[2] - draftInpaintBox[0]) * 100,
+                          )}
+                          height={Math.max(
+                            0.2,
+                            (draftInpaintBox[3] - draftInpaintBox[1]) * 100,
+                          )}
+                          className="scan-inpaint-draft"
+                        />
+                      )}
+                    </svg>
+                  )}
                 </div>
                 <div className="scan-row scan-overlay-controls">
                   <span>叠图透明度</span>
@@ -1787,6 +2447,14 @@ export function BoardScan({
                     onChange={(e) => setOverlayOpacity(Number(e.target.value))}
                   />
                   <span>{overlayOpacity}%</span>
+                  <button
+                    type="button"
+                    className="line5"
+                    aria-pressed={showGridLines}
+                    onClick={() => setShowGridLines((v) => !v)}
+                  >
+                    网格线
+                  </button>
                   <button
                     type="button"
                     className="line5"
@@ -1816,6 +2484,67 @@ export function BoardScan({
                 )}
               </div>
             )}
+            <PreselectedPaletteBar
+              enabled={useConfirmedPalette}
+              onToggleEnabled={(next) => {
+                retune();
+                setUseConfirmedPalette(next);
+              }}
+              poolIds={confirmedPaletteIds}
+              countsByColor={countsByColor}
+              spotlightId={spotlightId}
+              onSpotlightChange={setSpotlightId}
+              onRemoveColor={(id) => {
+                retune();
+                setConfirmedPaletteIds((prev) =>
+                  prev.length <= 1 ? prev : prev.filter((x) => x !== id),
+                );
+                setUseConfirmedPalette(true);
+              }}
+              onAddColor={(id) => {
+                retune();
+                setConfirmedPaletteIds((prev) =>
+                  prev.includes(id) ? prev : [...prev, id],
+                );
+              }}
+              onReplacePool={(ids) => {
+                retune();
+                setConfirmedPaletteIds(ids);
+              }}
+              onAutoExtractFromDraft={() => {
+                if (!cachedScan) return;
+                retune();
+                const extracted = buildPreselectedPalette(
+                  cachedScan.features,
+                  cols,
+                  rows,
+                  scanOptions(visionAnalysis, {
+                    regions: mergedWatermarkRegions,
+                  }),
+                );
+                setConfirmedPaletteIds(extracted);
+                setUseConfirmedPalette(extracted.length > 0);
+              }}
+              onResetAiPool={
+                aiDefaultPaletteIds.length > 0
+                  ? () => {
+                      retune();
+                      setConfirmedPaletteIds(aiDefaultPaletteIds);
+                      setUseConfirmedPalette(true);
+                    }
+                  : undefined
+              }
+              hasAiPool={aiDefaultPaletteIds.length > 0}
+              hasWatermarkRegions={mergedWatermarkRegions.length > 0}
+              watermarkRepair={watermarkRepair}
+              onToggleWatermarkRepair={(next) => {
+                retune();
+                setWatermarkRepair(next);
+              }}
+              inpaintedCount={
+                repaired ? 0 : (result?.inpaintedWatermarkCells.length ?? 0)
+              }
+            />
             <div className="scan-row">
               <span>点格标定</span>
               <div className="scan-chips" role="group" aria-label="点格标定">
@@ -1883,6 +2612,44 @@ export function BoardScan({
                 >
                   指认所选色 {anchorColor}
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={pickMode === "inpaint"}
+                  onClick={() => {
+                    if (pickMode !== "inpaint" && overlay !== "overlay") {
+                      setOverlay("overlay");
+                    }
+                    setPickMode(pickMode === "inpaint" ? "none" : "inpaint");
+                  }}
+                >
+                  框选去水印/反光
+                  {manualInpaintRegions.length
+                    ? `（${manualInpaintRegions.length}）`
+                    : ""}
+                </button>
+                {manualInpaintRegions.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        retune();
+                        setManualInpaintRegions((prev) => prev.slice(0, -1));
+                      }}
+                    >
+                      撤销选框
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        retune();
+                        setManualInpaintRegions([]);
+                        if (pickMode === "inpaint") setPickMode("none");
+                      }}
+                    >
+                      清空去污框
+                    </button>
+                  </>
+                )}
                 {(emptySeeds.length > 0 || anchors.length > 0) && (
                   <button
                     type="button"
@@ -1890,7 +2657,9 @@ export function BoardScan({
                       retune();
                       setEmptySeeds([]);
                       setAnchors([]);
-                      setPickMode("none");
+                      if (pickMode === "empty" || pickMode === "color") {
+                        setPickMode("none");
+                      }
                     }}
                   >
                     清除标定

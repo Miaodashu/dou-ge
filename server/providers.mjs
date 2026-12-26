@@ -101,6 +101,11 @@ export function sanitizeVisionAnalysis(raw) {
     return Math.max(4, Math.min(128, Math.round(value)));
   };
 
+  const cleanColorCount = (value) => {
+    if (!finite(value)) return null;
+    return Math.max(2, Math.min(48, Math.round(value)));
+  };
+
   const backgroundRaw =
     typeof obj.backgroundType === "string" ? obj.backgroundType : "";
   const backgroundType = [
@@ -133,7 +138,7 @@ export function sanitizeVisionAnalysis(raw) {
 
   const colorsRaw = Array.isArray(obj.dominantColors) ? obj.dominantColors : [];
   const dominantColors = [];
-  for (const item of colorsRaw.slice(0, 16)) {
+  for (const item of colorsRaw.slice(0, 24)) {
     if (!item) continue;
     if (typeof item === "string") {
       const hex = /^#[0-9a-fA-F]{6}$/.test(item.trim())
@@ -168,7 +173,7 @@ export function sanitizeVisionAnalysis(raw) {
     ? obj.watermarkRegions
     : [];
   const watermarkRegions = [];
-  for (const item of waterRaw.slice(0, 8)) {
+  for (const item of waterRaw.slice(0, 16)) {
     const box = cleanBox(item);
     if (box) watermarkRegions.push(box);
   }
@@ -177,6 +182,9 @@ export function sanitizeVisionAnalysis(raw) {
     subjectBox: cleanBox(obj.subjectBox),
     estimatedCols: cleanDims(obj.estimatedCols ?? obj.cols),
     estimatedRows: cleanDims(obj.estimatedRows ?? obj.rows),
+    estimatedColorCount: cleanColorCount(
+      obj.estimatedColorCount ?? obj.colorCount,
+    ),
     backgroundType,
     lightingCast,
     dominantColors,

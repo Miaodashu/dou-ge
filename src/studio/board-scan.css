@@ -420,8 +420,9 @@
 .scan-overlay-stack {
   position: relative;
   display: grid;
-  width: 100%;
+  width: min(100%, 480px);
   max-width: 100%;
+  margin-inline: auto;
   border-radius: 8px;
   overflow: hidden;
   background: #10131a;
@@ -450,6 +451,529 @@
   height: 100%;
   aspect-ratio: auto;
   border-radius: 8px;
+  background: transparent;
+}
+
+.studio5 .scan5 svg.scan-overlay-gridlines,
+.studio5 .scan5 svg.scan-inpaint-layer,
+.scan-overlay-gridlines,
+.scan-inpaint-layer {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  min-width: 0;
+  pointer-events: none;
+}
+
+.studio5 .scan5 svg.scan-inpaint-layer[data-active="true"],
+.scan-inpaint-layer[data-active="true"] {
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.scan-inpaint-box {
+  fill: rgba(0, 255, 214, 0.16);
+  stroke: #00ffd6;
+  stroke-width: 1.8;
+  stroke-dasharray: 4 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.scan-inpaint-draft {
+  fill: rgba(255, 180, 0, 0.2);
+  stroke: #ffb400;
+  stroke-width: 2;
+  stroke-dasharray: 3 2;
+  vector-effect: non-scaling-stroke;
+}
+
+/* Spotlight highlighting on the preview grid */
+.scan-grid[data-spotlight="true"] > span.spot-dim {
+  opacity: 0.22;
+}
+
+.scan-grid[data-spotlight="true"] > span.spot-hit {
+  outline: 2px solid #00ffd6;
+  outline-offset: -1px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.72);
+  z-index: 1;
+}
+
+/* --- GridSizeBar (shared Step 2 & Step 3 quick bar) --------------------- */
+
+.scan-quick-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--paper, #f8f7f4) 55%, #fff);
+  min-width: 0;
+}
+
+.scan-quick-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.scan-axis-stepper {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.scan-axis-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-right: 2px;
+}
+
+.scan-axis-mul {
+  font-size: 14px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--ink) 62%, transparent);
+}
+
+.scan-axis-stepper button {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 3px 7px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.scan-axis-stepper input {
+  width: 52px;
+  min-height: 30px;
+  padding: 3px 6px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.scan-apply-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.scan-quick-sub button {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.scan-reconcile-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(14, 138, 214, 0.28);
+  background: rgba(14, 138, 214, 0.07);
+  font-size: 12px;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.scan-reconcile-bar button {
+  min-height: 28px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* --- OrthoGridCalibrator (pindou-style flat-view drag + split loupe) ---- */
+
+.ortho-calibrator {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.calibration-dock {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(0, 0, 0, 0.11);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  min-width: 0;
+}
+
+.calibration-dock-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.calibration-help {
+  font-size: 12px;
+  line-height: 1.5;
+  color: color-mix(in srgb, var(--ink) 75%, transparent);
+}
+
+.calibration-help strong {
+  color: var(--ink);
+}
+
+.boundary-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.boundary-controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.boundary-controls input[type="range"] {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  accent-color: var(--green);
+}
+
+.calibration-loupe-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.calibration-loupe-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 9px;
+  background: #141821;
+  color: #e9eef5;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.calibration-loupe-card span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.calibration-loupe-card canvas {
+  display: block;
+  width: 100%;
+  max-width: 168px;
+  height: auto;
+  aspect-ratio: 1;
+  border-radius: 6px;
+  border: 1px solid rgba(0, 255, 214, 0.45);
+}
+
+.calibration-stage {
+  position: relative;
+  width: min(100%, 520px);
+  max-width: 100%;
+  margin-inline: auto;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  background: #10131a;
+  min-width: 0;
+}
+
+.calibration-stage img {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.studio5 .scan5 .calibration-stage svg,
+.calibration-stage svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+}
+
+.calibration-stage.is-dragging,
+.calibration-stage.is-dragging * {
+  user-select: none;
+}
+
+.grid-line-halo {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.56);
+  stroke-width: 2.2;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.grid-line-halo-strong {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.78);
+  stroke-width: 3.1;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.grid-line-minor {
+  fill: none;
+  stroke: rgba(14, 138, 214, 0.82);
+  stroke-width: 1.05;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.grid-line-major5 {
+  fill: none;
+  stroke: rgba(217, 72, 15, 0.85);
+  stroke-width: 1.55;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.grid-line-major10 {
+  fill: none;
+  stroke: rgba(201, 42, 42, 0.94);
+  stroke-width: 2.1;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.grid-pan-surface {
+  fill: rgba(23, 108, 167, 0.04);
+  cursor: grab;
+  pointer-events: all;
+  touch-action: none;
+}
+
+.calibration-stage.is-dragging .grid-pan-surface {
+  cursor: grabbing;
+}
+
+.boundary-hit {
+  stroke: transparent;
+  stroke-width: 16;
+  vector-effect: non-scaling-stroke;
+  pointer-events: stroke;
+  touch-action: none;
+}
+
+.boundary-hit.vertical {
+  cursor: col-resize;
+}
+
+.boundary-hit.horizontal {
+  cursor: row-resize;
+}
+
+.draggable-outline {
+  fill: none;
+  stroke: #176ca7;
+  stroke-width: 2.2;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+  filter: drop-shadow(0 0 1.2px rgba(255, 255, 255, 0.92));
+}
+
+/* --- PreselectedPaletteBar (confirmed MARD pool + spotlight) ------------ */
+
+.scan-palette-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.018);
+  min-width: 0;
+}
+
+.scan-palette-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  font-size: 13px;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.scan-palette-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.scan-palette-pill {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: #fff;
+  overflow: hidden;
+  min-height: 28px;
+}
+
+.scan-palette-pill.is-spot {
+  border-color: var(--green);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--green) 30%, transparent);
+}
+
+.scan-palette-swatch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px 3px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.scan-palette-swatch-btn small {
+  color: color-mix(in srgb, var(--ink) 58%, transparent);
+  font-size: 11px;
+}
+
+.scan-palette-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  flex: 0 0 auto;
+}
+
+.scan-palette-remove {
+  padding: 3px 7px 3px 5px;
+  border: 0;
+  border-left: 1px solid rgba(0, 0, 0, 0.08);
+  background: transparent;
+  color: color-mix(in srgb, var(--ink) 64%, transparent);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.scan-palette-remove:hover:not([disabled]) {
+  color: #b42318;
+  background: rgba(180, 35, 24, 0.08);
+}
+
+.scan-palette-remove[disabled] {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.scan-palette-add {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.scan-palette-add select,
+.scan-palette-add button {
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
+
+.scan-palette-add button {
+  cursor: pointer;
+}
+
+.scan-palette-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.scan-palette-code-row input {
+  flex: 1 1 180px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.scan-palette-code-row button {
+  min-height: 32px;
+  white-space: nowrap;
+}
+
+@media (max-width: 680px) {
+  .calibration-dock {
+    position: relative;
+  }
+  .boundary-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .scan-overlay-controls {

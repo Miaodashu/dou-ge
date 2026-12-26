@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
 import { buildSync } from "esbuild";
-import { aiService } from "../server/ai.mjs";
+import { aiService, buildVisionPrompt } from "../server/ai.mjs";
 import { deriveProxyEnv, matchesNoProxy } from "../server/proxy.mjs";
 import { gzipSync } from "node:zlib";
 import { Readable } from "node:stream";
@@ -457,6 +457,7 @@ test("sanitizeVisionAnalysis cleans fenced, out-of-range and injected vision pay
     subjectBox: null,
     estimatedCols: null,
     estimatedRows: null,
+    estimatedColorCount: null,
     backgroundType: "unknown",
     lightingCast: null,
     dominantColors: [],
@@ -1669,4 +1670,73 @@ test("gateway probe limits the expanded body even with a short compressed length
     },
   }).get("本机指定服务");
   await assert.rejects(provider.probe({ model: "demo", request: fetch }), /超出安全上限/);
+});
+
+test("AC-07: buildVisionPrompt warns against 5x5/10x10 coarse mats, requests watermarks & estimatedColorCount, and omits default hints", () => {
+  const withoutHint = buildVisionPrompt({ scanKind: "ironed_piece" });
+  assert.match(withoutHint, /5×5/);
+  assert.match(withoutHint, /10×10/);
+  assert.match(withoutHint, /单颗圆形|单颗拼豆/);
+  assert.match(withoutHint, /50～110/);
+  assert.match(withoutHint, /watermarkRegions/);
+  assert.match(withoutHint, /estimatedColorCount/);
+  assert.match(withoutHint, /H7/);
+  assert.match(withoutHint, /H1/);
+  assert.ok(
+    !/粗略格数先验/.test(withoutHint),
+    "untouched default dimensions must not inject a numeric hint",
+  );
+
+  const withHint = buildVisionPrompt({
+    scanKind: "pegboard_wip",
+    hintCols: 29,
+    hintRows: 29,
+  });
+  assert.match(withHint, /29 列 × 29 行/);
+  assert.match(withHint, /切勿向先验妥协/);
+});
+
+test("AC-07: sanitizeVisionAnalysis cleans estimatedColorCount, accepts up to 24 dominantColors, and strips fake MARD codes", () => {
+  const twentyColors = Array.from({ length: 20 }, (_, i) => ({
+    name: `色${i + 1}`,
+    hex: `#${String((i * 7 + 16).toString(16)).padStart(2, "0")}4488`,
+    mardCode: i === 0 ? "F5" : i === 1 ? "ZZ99" : "H7",
+    weight: 0.05,
+  }));
+  const cleaned = sanitizeVisionAnalysis({
+    estimatedCols: 78,
+    estimatedRows: 78,
+    estimatedColorCount: 14,
+    backgroundType: "grid_mat",
+    dominantColors: [
+      ...twentyColors,
+      { name: "纯假色号无hex", mardCode: "FAKE999" },
+    ],
+    watermarkRegions: [[0.12, 0.72, 0.48, 0.9]],
+    confidence: 0.92,
+  });
+  assert.equal(cleaned.estimatedCols, 78);
+  assert.equal(cleaned.estimatedRows, 78);
+  assert.equal(cleaned.estimatedColorCount, 14);
+  assert.equal(cleaned.dominantColors.length, 20);
+  assert.equal(cleaned.dominantColors[0].mardCode, "F5");
+  assert.equal(
+    cleaned.dominantColors[1].mardCode,
+    null,
+    "invented MARD code ZZ99 must be stripped to null while preserving valid hex",
+  );
+  assert.deepEqual(cleaned.watermarkRegions, [[0.12, 0.72, 0.48, 0.9]]);
+
+  assert.equal(
+    sanitizeVisionAnalysis({ estimatedColorCount: 1 }).estimatedColorCount,
+    2,
+  );
+  assert.equal(
+    sanitizeVisionAnalysis({ estimatedColorCount: 500 }).estimatedColorCount,
+    48,
+  );
+  assert.equal(
+    sanitizeVisionAnalysis({ estimatedColorCount: "none" }).estimatedColorCount,
+    null,
+  );
 });

@@ -7,12 +7,13 @@ import { fileURLToPath } from "node:url";
 const { outputFiles } = buildSync({
   stdin: {
     contents:
-      "export * from './board-scan';export * from './color';export * from './image-rotate';export * from '../studio/scan-repair-ai'",
+      "export * from './board-scan';export * from './color';export * from './image-rotate';export * from '../studio/scan-repair-ai';export * from '../studio/GridSizeBar';export * from '../studio/OrthoGridCalibrator'",
     resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
   },
   bundle: true,
   write: false,
   format: "esm",
+  jsx: "automatic",
 });
 const {
   isConvexClockwiseQuad,
@@ -21,6 +22,9 @@ const {
   extractBoardFeatures,
   resolveBoardGrid,
   alignLatticePhase,
+  reconcileVlmAndLatticeDims,
+  parsePaletteCodePool,
+  buildPreselectedPalette,
   detectBoardLattice,
   paletteCodes,
   paletteRgb,
@@ -30,6 +34,17 @@ const {
   sampleModelImageWithAutoLattice,
   gridFromRepairedImages,
   localRepair,
+  clampGridCount,
+  parseDraftGridCount,
+  stepGridSize,
+  scaleGridSize,
+  BOARD_SIZE_PRESETS,
+  ZERO_CALIBRATION,
+  clampBoundary,
+  panCalibration,
+  calibrationCropPixels,
+  latticeToCalibration,
+  cornerLoupeWindow,
 } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
@@ -1391,5 +1406,494 @@ test("explicit twelve-colour cap applies to local repair and imported/model cand
   for (const outcome of [localRepair(input), imported]) {
     const count = new Set(outcome.grid.filter(id => id >= 0)).size;
     assert.equal(count, 12);
+  }
+});
+
+// --- grid-quick-edit v4 unit suite (AC-01 .. AC-06) -----------------------
+
+test("AC-01 & AC-02: GridSizeBar and OrthoGridCalibrator pure helpers clamp, preserve aspect ratio, pan without drift, and guard small corner loupes", () => {
+  assert.equal(clampGridCount(1), 4);
+  assert.equal(clampGridCount(999), 128);
+  assert.equal(clampGridCount(78), 78);
+  assert.equal(parseDraftGridCount("", 30), 30);
+  assert.equal(parseDraftGridCount("   ", 52), 52);
+  assert.equal(parseDraftGridCount("1", 30), 4);
+  assert.equal(parseDraftGridCount("999", 30), 128);
+  assert.equal(parseDraftGridCount("78", 30), 78);
+
+  assert.deepEqual(scaleGridSize(39, 28, 2), [78, 56]);
+  assert.deepEqual(scaleGridSize(78, 56, 0.5), [39, 28]);
+  assert.deepEqual(scaleGridSize(100, 80, 2), [128, 128]);
+  assert.deepEqual(scaleGridSize(5, 5, 0.5), [4, 4]);
+
+  assert.deepEqual(stepGridSize(29, 29, 5, 0, "square"), [34, 34]);
+  // Frozen float ratio avoids cumulative rounding drift across repeated +1 steps.
+  const lockedRatio = 28 / 39;
+  let c = 39;
+  let r = 28;
+  for (let s = 0; s < 39; s++) {
+    [c, r] = stepGridSize(c, r, 1, 0, "ratio", lockedRatio);
+  }
+  assert.equal(c, 78);
+  assert.equal(r, 56);
+
+  assert.ok(BOARD_SIZE_PRESETS.some((p) => p.w === 78 && p.h === 78));
+  assert.ok(BOARD_SIZE_PRESETS.some((p) => p.w === 78 && p.h === 99));
+  assert.ok(BOARD_SIZE_PRESETS.some((p) => p.w === 104 && p.h === 104));
+
+  // Boundary clamping & constant-span phase panning (inset box + full-span clamp)
+  let cal = clampBoundary(ZERO_CALIBRATION, "left", 12.34);
+  assert.equal(cal.left, 12.3);
+  cal = clampBoundary(cal, "right", 8.66);
+  assert.equal(cal.right, 8.7);
+  cal = clampBoundary(cal, "top", 5);
+  cal = clampBoundary(cal, "bottom", 10);
+  const spanWBefore = 100 - cal.left - cal.right;
+  const spanHBefore = 100 - cal.top - cal.bottom;
+  const panned = panCalibration(cal, 4.5, 3.2);
+  assert.ok(
+    Math.abs(100 - panned.left - panned.right - spanWBefore) < 1e-6,
+    "panCalibration must keep active width invariant",
+  );
+  assert.ok(
+    Math.abs(100 - panned.top - panned.bottom - spanHBefore) < 1e-6,
+    "panCalibration must keep active height invariant",
+  );
+  assert.equal(panned.left, 16.8);
+  assert.equal(panned.top, 8.2);
+  assert.deepEqual(panCalibration(ZERO_CALIBRATION, 4.5, 3.2), ZERO_CALIBRATION);
+  const crop = calibrationCropPixels(
+    { left: 10, right: 10, top: 5, bottom: 15 },
+    1000,
+    800,
+  );
+  assert.deepEqual(crop, { x0: 100, y0: 40, rw: 800, rh: 640 });
+
+  const mapped = latticeToCalibration(
+    {
+      cols: 10,
+      rows: 10,
+      pitchX: 80,
+      pitchY: 70,
+      phaseX: 50,
+      phaseY: 60,
+      confidence: 0.9,
+    },
+    1000,
+    1000,
+  );
+  assert.equal(mapped.left, 5);
+  assert.equal(mapped.right, 15);
+  assert.equal(mapped.top, 6);
+  assert.equal(mapped.bottom, 24);
+
+  // Corner-pair loupe windows: normal 78x78 and small 4x4 negative case
+  assert.deepEqual(cornerLoupeWindow(78, 78, "tl", 5), {
+    startCol: 0,
+    startRow: 0,
+    countCols: 5,
+    countRows: 5,
+  });
+  assert.deepEqual(cornerLoupeWindow(78, 78, "br", 5), {
+    startCol: 73,
+    startRow: 73,
+    countCols: 5,
+    countRows: 5,
+  });
+  assert.deepEqual(cornerLoupeWindow(4, 4, "br", 5), {
+    startCol: 0,
+    startRow: 0,
+    countCols: 4,
+    countRows: 4,
+  });
+});
+
+function renderCoarseMatBeadFixture({
+  cols,
+  rows,
+  cellPx = 12,
+  coarseStep = 5,
+  marginCells = 3,
+}) {
+  const codes = ["F5", "A6", "D2", "C5", "H7", "A4"];
+  const ids = codes.map(idx);
+  const totalCols = cols + marginCells * 2;
+  const totalRows = rows + marginCells * 2;
+  const width = totalCols * cellPx;
+  const height = totalRows * cellPx;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const ox = marginCells * cellPx;
+  const oy = marginCells * cellPx;
+  const coarsePx = coarseStep * cellPx;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      // Backing positioning sheet with bold coarse grid lines every coarseStep beads
+      let r = 224;
+      let g = 228;
+      let b = 222;
+      if (x % coarsePx < 2 || y % coarsePx < 2) {
+        r = 72;
+        g = 94;
+        b = 84;
+      }
+      const bi = Math.floor((x - ox) / cellPx);
+      const bj = Math.floor((y - oy) / cellPx);
+      const inShape =
+        bi >= 0 &&
+        bi < cols &&
+        bj >= 0 &&
+        bj < rows &&
+        !(
+          (bi < 2 && bj < 2) ||
+          (bi >= cols - 2 && bj < 2) ||
+          (bi < 2 && bj >= rows - 2) ||
+          (bi >= cols - 2 && bj >= rows - 2)
+        );
+      if (inShape) {
+        const cid = ids[(bi * 7 + bj * 13) % ids.length];
+        const [pr, pg, pb] = paletteRgb[cid];
+        const fx = (x + 0.5 - ox) / cellPx - bi - 0.5;
+        const fy = (y + 0.5 - oy) / cellPx - bj - 0.5;
+        const d = Math.hypot(fx, fy);
+        if (d < 0.47) {
+          const k =
+            d < 0.14
+              ? 0.52
+              : d > 0.38
+                ? 1 - 0.35 * ((d - 0.38) / 0.09)
+                : 1;
+          r = pr * k;
+          g = pg * k;
+          b = pb * k;
+        }
+      }
+      const o = (y * width + x) * 4;
+      rgba[o] = Math.round(r);
+      rgba[o + 1] = Math.round(g);
+      rgba[o + 2] = Math.round(b);
+      rgba[o + 3] = 255;
+    }
+  }
+  return { rgba, width, height, ox, oy };
+}
+
+test("AC-03 & AC-04: alignLatticePhase and reconcileVlmAndLatticeDims lock true mini-beads over 5x5 and 2x2 coarse mats without over-subdividing 16x16 close-ups", () => {
+  // Positive 1: 60x45 mini-beads (12px) on a 5x5 coarse printed mat (12x9 coarse squares)
+  const fx5 = renderCoarseMatBeadFixture({
+    cols: 60,
+    rows: 45,
+    cellPx: 12,
+    coarseStep: 5,
+    marginCells: 3,
+  });
+  const lat5 = alignLatticePhase(fx5.rgba, fx5.width, fx5.height, {});
+  assert.equal(lat5.cols, 60, `5x5 mat cols got ${lat5.cols}`);
+  assert.equal(lat5.rows, 45, `5x5 mat rows got ${lat5.rows}`);
+  assert.ok(lat5.confidence > 0.15, `confidence ${lat5.confidence}`);
+  assert.ok(
+    Math.abs(lat5.phaseX - fx5.ox) / lat5.pitchX < 0.18,
+    `phaseX error ${((lat5.phaseX - fx5.ox) / lat5.pitchX).toFixed(3)}`,
+  );
+
+  // AC-04 positive: VLM fooled by 5x5 mat into reporting 12x9 -> auto-reconciled to 60x45 (k=5)
+  const rec5 = reconcileVlmAndLatticeDims({
+    vlmCols: 12,
+    vlmRows: 9,
+    rgba: fx5.rgba,
+    width: fx5.width,
+    height: fx5.height,
+    scanKind: "ironed_piece",
+  });
+  assert.equal(rec5.subdivFactor, 5);
+  assert.equal(rec5.cols, 60);
+  assert.equal(rec5.rows, 45);
+
+  // Positive 2: 48x36 mini-beads (12px) on a 2x2 coarse grid
+  const fx2 = renderCoarseMatBeadFixture({
+    cols: 48,
+    rows: 36,
+    cellPx: 12,
+    coarseStep: 2,
+    marginCells: 3,
+  });
+  const lat2 = alignLatticePhase(fx2.rgba, fx2.width, fx2.height, {});
+  assert.equal(lat2.cols, 48, `2x2 mat cols got ${lat2.cols}`);
+  assert.equal(lat2.rows, 36, `2x2 mat rows got ${lat2.rows}`);
+
+  // Negative (AC-03 & AC-04): 16x16 large-bead close-up (40px per bead, with melted patch)
+  const codes = ["A5", "C3", "E1", "F5", "H7"].map(idx);
+  const fxClose = renderLatticeFixture({
+    cols: 16,
+    rows: 16,
+    cellPx: 40,
+    margins: { left: 0.8, top: 0.8, right: 0.8, bottom: 0.8 },
+    shape: () => true,
+    melt: (i, j) => i >= 2 && i < 7 && j >= 2 && j < 7,
+    colorAt: (i, j) =>
+      i >= 2 && i < 7 && j >= 2 && j < 7
+        ? idx("F5")
+        : codes[(i * 3 + j * 7) % codes.length],
+  });
+  const latClose = alignLatticePhase(
+    fxClose.rgba,
+    fxClose.width,
+    fxClose.height,
+    {},
+  );
+  assert.equal(latClose.cols, 16, `16x16 close-up must stay 16, got ${latClose.cols}`);
+  assert.equal(latClose.rows, 16, `16x16 close-up must stay 16, got ${latClose.rows}`);
+
+  // Non-harmonic VLM estimate (e.g. 20x20 on 16x16) must not trigger false subdivision
+  const recNonHarmonic = reconcileVlmAndLatticeDims({
+    vlmCols: 20,
+    vlmRows: 20,
+    rgba: fxClose.rgba,
+    width: fxClose.width,
+    height: fxClose.height,
+  });
+  assert.equal(recNonHarmonic.subdivFactor, null);
+  assert.equal(recNonHarmonic.cols, 20);
+  assert.equal(recNonHarmonic.rows, 20);
+});
+
+test("AC-05: foreground watermark on celadon plate is de-blended and inpainted with zero holes, while exterior mat badge is cleared", () => {
+  const w = 24;
+  const h = 24;
+  const cellPx = 24;
+  const width = w * cellPx;
+  const height = h * cellPx;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const plateId = idx("D2");
+  const cx = (w - 1) / 2;
+  const cy = (h - 1) / 2;
+  const isPlate = (i, j) => Math.hypot(i - cx, j - cy) <= 8.2;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = Math.floor(x / cellPx);
+      const j = Math.floor(y / cellPx);
+      let r = 216;
+      let g = 220;
+      let b = 214;
+      if (x % cellPx < 2 || y % cellPx < 2) {
+        r = 160;
+        g = 170;
+        b = 162;
+      }
+      if (isPlate(i, j)) {
+        const [pr, pg, pb] = paletteRgb[plateId];
+        const fx = x - (i + 0.5) * cellPx;
+        const fy = y - (j + 0.5) * cellPx;
+        const d = Math.hypot(fx, fy);
+        if (d < cellPx * 0.45) {
+          const k = d < cellPx * 0.16 ? 0.6 : 1;
+          r = pr * k;
+          g = pg * k;
+          b = pb * k;
+        }
+      }
+      const o = (y * width + x) * 4;
+      rgba[o] = Math.round(r);
+      rgba[o + 1] = Math.round(g);
+      rgba[o + 2] = Math.round(b);
+      rgba[o + 3] = 255;
+    }
+  }
+
+  // 1) Semi-transparent white platform watermark right across the interior celadon plate
+  const fgBox = [0.36, 0.44, 0.64, 0.58];
+  for (let y = Math.floor(height * fgBox[1]); y < Math.floor(height * fgBox[3]); y++) {
+    for (let x = Math.floor(width * fgBox[0]); x < Math.floor(width * fgBox[2]); x++) {
+      const o = (y * width + x) * 4;
+      const alpha = 0.72;
+      rgba[o] = Math.round(rgba[o] * (1 - alpha) + 255 * alpha);
+      rgba[o + 1] = Math.round(rgba[o + 1] * (1 - alpha) + 255 * alpha);
+      rgba[o + 2] = Math.round(rgba[o + 2] * (1 - alpha) + 255 * alpha);
+    }
+  }
+
+  // 2) Dark badge on the exterior bottom-right empty mat corner
+  const bgBox = [0.83, 0.83, 0.98, 0.98];
+  for (let y = Math.floor(height * bgBox[1]); y < Math.floor(height * bgBox[3]); y++) {
+    for (let x = Math.floor(width * bgBox[0]); x < Math.floor(width * bgBox[2]); x++) {
+      const o = (y * width + x) * 4;
+      rgba[o] = 45;
+      rgba[o + 1] = 45;
+      rgba[o + 2] = 45;
+    }
+  }
+
+  // Without watermarkRegions, the white overlay washes the celadon cells into white/grey
+  const rawFeatures = extractBoardFeatures(rgba, w, h, cellPx);
+  const rawRes = resolveBoardGrid(rawFeatures, w, h, {
+    scanKind: "ironed_piece",
+    backgroundType: "grid_mat",
+    emptySensitivity: 50,
+  });
+
+  // With watermarkRegions + foreground inpainting enabled:
+  const regions = [fgBox, bgBox];
+  const cleanFeatures = extractBoardFeatures(
+    rgba,
+    w,
+    h,
+    cellPx,
+    undefined,
+    undefined,
+    undefined,
+    { watermarkRegions: regions },
+  );
+  const cleanRes = resolveBoardGrid(cleanFeatures, w, h, {
+    scanKind: "ironed_piece",
+    backgroundType: "grid_mat",
+    emptySensitivity: 50,
+    watermarkRegions: regions,
+    watermarkInpaint: true,
+  });
+
+  // Check interior plate cells inside fgBox: zero holes & restored to plate colour!
+  let checkedFg = 0;
+  let rawCorrupted = 0;
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      const nx = (i + 0.5) / w;
+      const ny = (j + 0.5) / h;
+      const idxCell = j * w + i;
+      if (
+        nx >= fgBox[0] &&
+        nx <= fgBox[2] &&
+        ny >= fgBox[1] &&
+        ny <= fgBox[3] &&
+        isPlate(i, j)
+      ) {
+        checkedFg++;
+        if (rawRes.grid[idxCell] !== plateId) rawCorrupted++;
+        assert.equal(
+          cleanRes.occupied[idxCell],
+          1,
+          `interior plate cell (${i},${j}) must NOT be punched into a hole`,
+        );
+        assert.equal(
+          cleanRes.grid[idxCell],
+          plateId,
+          `interior watermarked plate cell (${i},${j}) must restore to D2`,
+        );
+      }
+      if (
+        nx >= bgBox[0] &&
+        nx <= bgBox[2] &&
+        ny >= bgBox[1] &&
+        ny <= bgBox[3]
+      ) {
+        assert.equal(
+          cleanRes.occupied[idxCell],
+          0,
+          `exterior mat watermark cell (${i},${j}) must be cleared to empty`,
+        );
+      }
+    }
+  }
+  assert.ok(checkedFg >= 6, "fixture must cover interior plate cells");
+  assert.ok(rawCorrupted > 0, "unrepaired white overlay should corrupt plate colour");
+  assert.ok(
+    cleanRes.inpaintedWatermarkCells.length > 0,
+    "inpaintedWatermarkCells should record repaired foreground cells",
+  );
+});
+
+test("AC-06: parsePaletteCodePool and buildPreselectedPalette collapse lighting noise while preserving 2-bead H7 and A4 accents", () => {
+  const parsed = parsePaletteCodePool(" a6, F5；d2  ZZ99  f5 | H7 ");
+  assert.deepEqual(parsed.codes, ["A6", "F5", "D2", "H7"]);
+  assert.deepEqual(parsed.unknown, ["ZZ99"]);
+
+  const w = 22;
+  const h = 22;
+  const cellPx = 24;
+  const mainCodes = ["F5", "D2", "A6", "C5", "G8", "H2"];
+  const eyeId = idx("H7");
+  const accentId = idx("A4");
+  const grid = new Array(w * h).fill(-1);
+  for (let j = 2; j < h - 2; j++) {
+    for (let i = 2; i < w - 2; i++) {
+      const band = Math.floor(((i - 2) / (w - 4)) * mainCodes.length);
+      grid[j * w + i] = idx(mainCodes[Math.min(mainCodes.length - 1, band)]);
+    }
+  }
+  // Only 2 black eye beads and 2 bright yellow accent beads!
+  const eyeCells = [6 * w + 6, 6 * w + 15];
+  const yellowCells = [14 * w + 10, 14 * w + 11];
+  for (const c of eyeCells) grid[c] = eyeId;
+  for (const c of yellowCells) grid[c] = accentId;
+
+  const flat = renderBoard({
+    grid,
+    w,
+    h,
+    cellPx,
+    shading: true,
+    warm: true,
+    highlight: true,
+  });
+  // Add subtle per-cell lighting/glare jitter on non-accent cells so unconstrained
+  // 221-colour lookup scatters into many adjacent shades.
+  const rand = rng(9090);
+  for (let j = 2; j < h - 2; j++) {
+    for (let i = 2; i < w - 2; i++) {
+      const cIdx = j * w + i;
+      if (eyeCells.includes(cIdx) || yellowCells.includes(cIdx)) continue;
+      const gain = 0.86 + rand() * 0.28;
+      for (let py = j * cellPx; py < (j + 1) * cellPx; py++) {
+        for (let px = i * cellPx; px < (i + 1) * cellPx; px++) {
+          const o = (py * flat.width + px) * 4;
+          flat.rgba[o] = Math.min(255, Math.round(flat.rgba[o] * gain));
+          flat.rgba[o + 1] = Math.min(255, Math.round(flat.rgba[o + 1] * gain));
+          flat.rgba[o + 2] = Math.min(255, Math.round(flat.rgba[o + 2] * gain));
+        }
+      }
+    }
+  }
+
+  const features = extractBoardFeatures(flat.rgba, w, h, cellPx);
+  const baseOpts = {
+    scanKind: "ironed_piece",
+    emptySensitivity: 50,
+    shadingCompensation: true,
+    autoWhiteBalance: true,
+    estimatedColorCount: 8,
+    dominantColors: mainCodes.map((mardCode) => ({ mardCode })),
+  };
+  const unconstrained = resolveBoardGrid(features, w, h, baseOpts);
+  const rawUsed = new Set(unconstrained.grid.filter((v) => v >= 0));
+  assert.ok(
+    rawUsed.size >= 12,
+    `expected noisy unconstrained colours >= 12, got ${rawUsed.size}`,
+  );
+
+  const preselected = buildPreselectedPalette(features, w, h, baseOpts);
+  assert.ok(
+    preselected.includes(eyeId),
+    "2-bead H7 black eye accent must be protected in preselected palette",
+  );
+  assert.ok(
+    preselected.includes(accentId),
+    "2-bead A4 bright yellow accent must be protected in preselected palette",
+  );
+
+  const constrained = resolveBoardGrid(features, w, h, {
+    ...baseOpts,
+    preselectedPaletteIds: preselected,
+    spatialCoherence: true,
+  });
+  const cleanUsed = new Set(constrained.grid.filter((v) => v >= 0));
+  assert.ok(
+    cleanUsed.size < rawUsed.size && cleanUsed.size <= 11,
+    `preselected palette should collapse ${rawUsed.size} noisy colours down to <= 11, got ${cleanUsed.size}`,
+  );
+  for (const c of eyeCells) {
+    assert.equal(constrained.grid[c], eyeId, "H7 eye bead must survive");
+  }
+  for (const c of yellowCells) {
+    assert.equal(constrained.grid[c], accentId, "A4 accent bead must survive");
   }
 });

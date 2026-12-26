@@ -1897,3 +1897,207 @@ test("外部导图等待期间调参不会覆盖新的本机修补", async ({ pa
   await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
   await expect(dialog.getByText("正在落格…")).toHaveCount(0);
 });
+
+// --- grid-quick-edit v4 acceptance suite (AC-01 .. AC-07) ------------------
+
+test("AC-01 & AC-02: shared GridSizeBar, safe mid-typing draft, OrthoGridCalibrator drag/pan/loupes, and 390px zero overflow", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.locator("input[type=file]").setInputFiles(boardFile);
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+
+  // Step 2 mounts shared GridSizeBar: switch to 78×78 and verify dense canvas + zero overflow
+  await btn(dialog, "78×78").click();
+  await expect(dialog.getByLabel("列数")).toHaveValue("78");
+  await expect(dialog.getByLabel("行数")).toHaveValue("78");
+  let over = await overflowOf(dialog);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+
+  // Switch Step 2 into flat orthographic calibration view with corner-pair 5×5 split loupes
+  await btn(dialog, "正视角调网格").click();
+  const stage = dialog.getByRole("group", { name: "正视角网格校准预览" });
+  await expect(stage).toBeVisible();
+  await expect(dialog.getByLabel("左上角校格放大镜")).toBeVisible();
+  await expect(dialog.getByLabel("右下角校格放大镜")).toBeVisible();
+  over = await overflowOf(dialog);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+
+  // Drag left boundary line directly on the ortho stage and verify two-way slider sync
+  await stage.scrollIntoViewIfNeeded();
+  const sbox = await stage.boundingBox();
+  await p.mouse.move(sbox.x + 2, sbox.y + sbox.height * 0.65);
+  await p.mouse.down();
+  await p.mouse.move(sbox.x + sbox.width * 0.1, sbox.y + sbox.height * 0.65, {
+    steps: 5,
+  });
+  await p.mouse.up();
+  const leftAfterEdge = Number(
+    await dialog.getByLabel("左边界").inputValue(),
+  );
+  expect(leftAfterEdge).toBeGreaterThan(5);
+
+  // Drag inside the grid to pan phase while keeping span constant
+  await p.mouse.move(sbox.x + sbox.width * 0.5, sbox.y + sbox.height * 0.5);
+  await p.mouse.down();
+  await p.mouse.move(sbox.x + sbox.width * 0.55, sbox.y + sbox.height * 0.55, {
+    steps: 4,
+  });
+  await p.mouse.up();
+  const leftAfterPan = Number(await dialog.getByLabel("左边界").inputValue());
+  expect(leftAfterPan).toBeGreaterThan(leftAfterEdge);
+
+  await btn(dialog, "重置边界").click();
+  await expect(dialog.getByLabel("左边界")).toHaveValue("0");
+
+  // Type 8×8 via GridSizeBar and enter Step 3
+  await dialog.getByLabel("列数").fill("8");
+  await dialog.getByLabel("列数").press("Enter");
+  await dialog.getByLabel("行数").fill("8");
+  await dialog.getByLabel("行数").press("Enter");
+  await btn(dialog, "开始识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
+
+  // Negative typing guard: clearing to "" or typing single digit "7" mid-way must not jump to 4 or crash
+  const colInput = dialog.getByLabel("列数");
+  await colInput.focus();
+  await colInput.fill("");
+  await expect(colInput).toHaveValue("");
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
+  await colInput.fill("7");
+  await expect(colInput).toHaveValue("7");
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
+  await colInput.fill("");
+  await colInput.blur();
+  await expect(colInput).toHaveValue("8");
+
+  // Out-of-range clamping, ×2 / ÷2 harmonic buttons, and 宽高同步
+  await colInput.fill("999");
+  await colInput.press("Enter");
+  await expect(dialog.locator(".scan-stats")).toContainText("128 × 8 格");
+  await colInput.fill("1");
+  await colInput.press("Enter");
+  await expect(dialog.locator(".scan-stats")).toContainText("4 × 8 格");
+  await btn(dialog, "×2 细分").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 16 格");
+  await btn(dialog, "÷2").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("4 × 8 格");
+
+  await btn(dialog, "宽高同步").click();
+  await colInput.fill("8");
+  await colInput.press("Enter");
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
+
+  // Overlay gridlines visible by default and toggleable without blocking 390px layout
+  await expect(dialog.locator(".scan-overlay-gridlines")).toBeVisible();
+  await btn(dialog, "网格线").click();
+  await expect(dialog.locator(".scan-overlay-gridlines")).toHaveCount(0);
+  await btn(dialog, "网格线").click();
+  await expect(dialog.locator(".scan-overlay-gridlines")).toBeVisible();
+
+  over = await overflowOf(dialog);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+});
+
+test("AC-04, AC-05, AC-06 & AC-07: AI primary CTA, untouched hint omission, harmonic coarse-grid reconcile, palette spotlight/remove/legendCodes, and manual inpaint box", async ({
+  page: p,
+}) => {
+  const analyzeBodies = [];
+  await mockAI(p, flatChart(REPAIR_CHART), [], {
+    analyzeBodies,
+    analysis: {
+      // Simulate VLM fooled by a 2x2 coarse grid on the 8x8 board -> returns 4x4
+      estimatedCols: 4,
+      estimatedRows: 4,
+      estimatedColorCount: 6,
+      backgroundType: "grid_mat",
+      dominantColors: [
+        { name: "黑", hex: "#111111", mardCode: "H7", weight: 0.4 },
+        { name: "红", hex: "#e10328", mardCode: "F5", weight: 0.4 },
+      ],
+      watermarkRegions: [],
+    },
+  });
+  await p.goto("/");
+  await connectAI(p);
+  acceptDialogs(p);
+
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  // Upload directly WITHOUT touching Step 1 default 29×29
+  await dialog.locator("input[type=file]").setInputFiles(boardFile);
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+
+  // When AI is connected, AI 智能识别 is promoted to primary solid5 CTA
+  await expect(btn(dialog, "AI 智能识别")).toHaveClass(/solid5/);
+  await btn(dialog, "AI 智能识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+
+  // Untouched default 29×29 must NOT be sent as anchoring hintCols/hintRows
+  expect(analyzeBodies).toHaveLength(1);
+  expect(analyzeBodies[0].hintCols).toBeUndefined();
+  expect(analyzeBodies[0].hintRows).toBeUndefined();
+
+  // Harmonic 2x2 coarse estimate (4x4) is auto-reconciled to 8x8 with one-click revert
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
+  await expect(dialog.locator(".scan-reconcile-bar")).toContainText(
+    "已自动细分为 8×8 单豆格",
+  );
+  await btn(dialog, "切回 AI 原始估值 4×4").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("4 × 4 格");
+  await btn(dialog, "细分为高频单豆 8×8").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
+  expect(analyzeBodies).toHaveLength(1);
+
+  // Lock confirmed MARD code pool via pindou-style legendCodes input (with unknown code ZZ99)
+  await dialog.getByLabel("限定色号池").fill("H7 F5 A4 ZZ99");
+  await btn(dialog, "锁定色号串").click();
+  await expect(dialog.getByText(/已忽略未识别色号：ZZ99/)).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).toContainText("3 色");
+
+  // Spotlight pin highlights target colour cells and dims others; removing clears spotlight & remaps
+  await btn(dialog, "定位色号 A4").click();
+  await expect(dialog.locator(".scan-grid")).toHaveAttribute(
+    "data-spotlight",
+    "true",
+  );
+  expect(
+    await dialog.locator(".scan-grid > span.spot-hit").count(),
+  ).toBeGreaterThan(0);
+  expect(
+    await dialog.locator(".scan-grid > span.spot-dim").count(),
+  ).toBeGreaterThan(0);
+
+  await btn(dialog, "剔除色号 A4").click();
+  await expect(dialog.locator(".scan-grid")).not.toHaveAttribute(
+    "data-spotlight",
+    "true",
+  );
+  await expect(dialog.locator(".scan-stats")).toContainText("2 色");
+
+  // Manual offline inpaint box selection, undo and clear
+  await dialog.getByRole("button", { name: /框选去水印\/反光/ }).click();
+  const inpaintSvg = dialog.locator(".scan-inpaint-layer");
+  await inpaintSvg.scrollIntoViewIfNeeded();
+  const ibox = await inpaintSvg.boundingBox();
+  await p.mouse.move(ibox.x + ibox.width * 0.2, ibox.y + ibox.height * 0.2);
+  await p.mouse.down();
+  await p.mouse.move(ibox.x + ibox.width * 0.55, ibox.y + ibox.height * 0.5, {
+    steps: 4,
+  });
+  await p.mouse.up();
+  await expect(
+    dialog.getByRole("button", { name: "框选去水印/反光（1）" }),
+  ).toBeVisible();
+  await expect(btn(dialog, "撤销选框")).toBeVisible();
+  await btn(dialog, "清空去污框").click();
+  await expect(btn(dialog, "撤销选框")).toHaveCount(0);
+  expect(analyzeBodies).toHaveLength(1);
+});

@@ -57,6 +57,10 @@ export type BoardScanOptions = {
   shadingCompensation?: boolean;
   maxColors?: number;
   allowedPaletteIds?: number[];
+  preselectedPaletteIds?: readonly number[];
+  estimatedColorCount?: number;
+  watermarkInpaint?: boolean;
+  spatialCoherence?: boolean;
   scanKind?: BoardScanKind;
   backgroundType?: BoardScanBackgroundType;
   // Watermark boxes in normalised [xmin, ymin, xmax, ymax] (0..1) coordinates.
@@ -73,6 +77,28 @@ export type BoardScanOptions = {
     bOffset?: number;
     note?: string;
   } | null;
+};
+
+export type ExtractFeaturesOptions = {
+  watermarkRegions?: readonly (readonly [number, number, number, number])[];
+};
+
+export type VlmLatticeReconcileInput = {
+  vlmCols: number;
+  vlmRows: number;
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  scanKind?: BoardScanKind;
+  subjectBox?: readonly [number, number, number, number];
+  ignoreRegions?: readonly (readonly [number, number, number, number])[];
+};
+
+export type VlmLatticeReconcileResult = {
+  cols: number;
+  rows: number;
+  subdivFactor: number | null;
+  lattice: AlignedLattice;
 };
 
 // A lattice recovered from an already-rectified buffer by `alignLatticePhase`.
@@ -102,6 +128,7 @@ export type BoardScanResult = {
   grid: number[];
   occupied: Uint8Array;
   lowConfidenceCells: number[];
+  inpaintedWatermarkCells: number[];
   estimatedBoardLab: [number, number, number];
 };
 
@@ -271,6 +298,8 @@ const RIM_INNER = 0.73;
 const RIM_OUTER = 0.95;
 const TRIM_BRIGHT = 0.22;
 const TRIM_DARK = 0.15;
+const TRIM_BRIGHT_WATERMARK = 0.48;
+const TRIM_DARK_WATERMARK = 0.25;
 // How far a cell's centre must sit in the *peg* direction before its signed
 // contrast is allowed to override colour evidence. Bare pegs on the real boards
 // measure well past this (about -0.02), and beads land on the other side.
@@ -409,8 +438,13 @@ function refineCentre(
 }
 
 // Sort by L and average the middle band, dropping specular highlights on the
-// bright end and self-shadow on the dark end.
-function trimmedWallLab(samples: Samples): {
+// bright end and self-shadow on the dark end. Inside watermark / flash-glare
+// boxes a stronger upper-tail trim strips white strokes before colour matching.
+function trimmedWallLab(
+  samples: Samples,
+  trimDark = TRIM_DARK,
+  trimBright = TRIM_BRIGHT,
+): {
   lab: [number, number, number];
   variance: number;
 } {
@@ -419,8 +453,8 @@ function trimmedWallLab(samples: Samples): {
   const order = Array.from({ length: n }, (_, i) => i).sort(
     (i, j) => samples.l[i] - samples.l[j],
   );
-  const lo = Math.floor(n * TRIM_DARK);
-  const hi = Math.max(lo + 1, Math.ceil(n * (1 - TRIM_BRIGHT)));
+  const lo = Math.min(n - 1, Math.floor(n * trimDark));
+  const hi = Math.max(lo + 1, Math.ceil(n * (1 - trimBright)));
   let sl = 0,
     sa = 0,
     sb = 0;
@@ -653,23 +687,49 @@ function normalizedPeriodicity(
   return Math.max(0, Math.min(1, (2 * energy) / variance));
 }
 
-function periodCandidates(
+function dampCoarseSpikes(
   profile: Float64Array,
   first: number,
   last: number,
-  minCols: number,
-  maxCols: number,
-  expectedCells: number | undefined,
+): Float64Array {
+  if (first < 0 || last <= first + 3) return profile;
+  let sum = 0;
+  for (let i = first; i <= last; i++) sum += profile[i];
+  const mean = sum / (last - first + 1);
+  const minPeak = mean * 0.2;
+  const peaks: number[] = [];
+  let maxVal = 0;
+  for (let i = first; i <= last; i++) {
+    const v = profile[i];
+    if (v > maxVal) maxVal = v;
+    const prev = profile[Math.max(first, i - 1)];
+    const next = profile[Math.min(last, i + 1)];
+    if (v >= prev && v >= next && v > minPeak) peaks.push(v);
+  }
+  if (peaks.length < 4) return profile;
+  peaks.sort((a, b) => a - b);
+  const p45 = peaks[Math.min(peaks.length - 1, Math.floor(peaks.length * 0.45))];
+  const cap = p45 * 2.0;
+  if (!(cap > 0) || maxVal <= cap) return profile;
+  const clipped = new Float64Array(profile.length);
+  for (let i = 0; i < profile.length; i++) {
+    clipped[i] = Math.min(profile[i], cap);
+  }
+  return smoothProfile(clipped);
+}
+
+function collectRefinedPeaks(
+  profile: Float64Array,
+  first: number,
+  last: number,
+  lo: number,
+  hi: number,
+  kMin: number,
+  kMax: number,
+  activeSpan: number,
+  maxPeaks: number,
 ): number[] {
-  if (first < 0 || last < first) return [];
-  const activeSpan = Math.max(1, last - first + 1);
-  const lo = Math.max(2, activeSpan / maxCols);
-  const hi = Math.max(lo + 0.5, activeSpan / Math.max(2, minCols));
-  const kMin = Math.max(2, Math.ceil(activeSpan / hi));
-  const kMax = Math.min(maxCols, Math.floor(activeSpan / lo));
   const raw: { p: number; score: number }[] = [];
-  // Sampling one candidate per integer column/row count automatically matches
-  // the Fourier peak width and keeps the search cheap for 4..128 cells.
   for (let k = kMin; k <= kMax; k++) {
     const p = activeSpan / k;
     if (p < lo * 0.85 || p > hi * 1.15) continue;
@@ -677,7 +737,6 @@ function periodCandidates(
   }
   if (!raw.length) return [];
   raw.sort((a, b) => b.score - a.score);
-  // Local sub-pixel refinement (0.02 px) on the strongest peaks.
   const refined: { p: number; score: number }[] = [];
   for (const s of raw.slice(0, Math.min(6, raw.length))) {
     const span = Math.max(0.12, s.p * 0.02);
@@ -700,8 +759,60 @@ function periodCandidates(
     if (peaks.every((p) => Math.abs(p - r.p) > Math.max(0.3, r.p * 0.02))) {
       peaks.push(r.p);
     }
-    if (peaks.length >= 4) break;
+    if (peaks.length >= maxPeaks) break;
   }
+  return peaks;
+}
+
+function periodCandidates(
+  profile: Float64Array,
+  fineProfile: Float64Array,
+  first: number,
+  last: number,
+  minCols: number,
+  maxCols: number,
+  expectedCells: number | undefined,
+  step = 1,
+): number[] {
+  if (first < 0 || last < first) return [];
+  const activeSpan = Math.max(1, last - first + 1);
+  const lo = Math.max(2, activeSpan / maxCols);
+  const hi = Math.max(lo + 0.5, activeSpan / Math.max(2, minCols));
+  const kMin = Math.max(2, Math.ceil(activeSpan / hi));
+  const kMax = Math.min(maxCols, Math.floor(activeSpan / lo));
+  const finePeaks = collectRefinedPeaks(
+    fineProfile,
+    first,
+    last,
+    lo,
+    hi,
+    kMin,
+    kMax,
+    activeSpan,
+    4,
+  );
+  const rawPeaks =
+    fineProfile === profile
+      ? []
+      : collectRefinedPeaks(
+          profile,
+          first,
+          last,
+          lo,
+          hi,
+          kMin,
+          kMax,
+          activeSpan,
+          3,
+        );
+  const peaks: number[] = [];
+  for (const p of [...finePeaks, ...rawPeaks]) {
+    if (peaks.every((q) => Math.abs(q - p) > Math.max(0.3, p * 0.02))) {
+      peaks.push(p);
+    }
+    if (peaks.length >= 6) break;
+  }
+  if (!peaks.length) return [];
   const out: number[] = [];
   const add = (p: number) => {
     if (!(p >= lo * 0.85 && p <= hi * 1.15)) return;
@@ -710,23 +821,30 @@ function periodCandidates(
   };
   for (const p of peaks) add(p);
   if (expectedCells && expectedCells > 0) add(activeSpan / expectedCells);
+  const minSubPitchPx = 5.6;
   for (const p of peaks) {
-    // The double period is always worth checking (a true sub-period can win
-    // Fourier energy). For harmonic divisions, a Fourier peak normally carries
-    // strong p/2, p/3... overtones that can beat the fundamental when the
-    // sampling ring happens to sit inside a flat bead wall. A genuine
-    // sub-period repeats, so its lag is positively autocorrelated; a false
-    // division lands the seam on the bead centre and goes negative. Keep p/2
-    // unconditional so the hole/ring variance pass can still disambiguate the
-    // classic 1x/2x bead-hole ambiguity.
     add(p * 2);
-    add(p / 2);
+    const half = p / 2;
+    if (half * step >= minSubPitchPx) {
+      const acRaw = fractionalAutocorr(profile, first, last, half);
+      const acFine =
+        fineProfile === profile
+          ? acRaw
+          : fractionalAutocorr(fineProfile, first, last, half);
+      if (half * step >= 10 || Math.max(acRaw, acFine) > 0.16) add(half);
+    }
     for (const m of [3, 4, 5, 6]) {
       const sub = p / m;
-      if (fractionalAutocorr(profile, first, last, sub) > 0.12) add(sub);
+      if (sub * step < minSubPitchPx) continue;
+      const acRaw = fractionalAutocorr(profile, first, last, sub);
+      const acFine =
+        fineProfile === profile
+          ? acRaw
+          : fractionalAutocorr(fineProfile, first, last, sub);
+      if (Math.max(acRaw, acFine) > 0.08) add(sub);
     }
   }
-  return out.slice(0, 12);
+  return out.slice(0, 16);
 }
 
 function solveAxisCandidate(
@@ -734,6 +852,7 @@ function solveAxisCandidate(
   pitch: number,
   expectedCells: number | undefined,
   maxCells: number,
+  spanOverride?: readonly [number, number],
 ): AxisCandidate {
   if (!(pitch > 0) || !Number.isFinite(pitch) || profile.length < 4) {
     return {
@@ -747,7 +866,7 @@ function solveAxisCandidate(
       activeLast: 0,
     };
   }
-  const [first, last] = activeSpanOf(profile);
+  const [first, last] = spanOverride ?? activeSpanOf(profile);
   if (first < 0) {
     return {
       pitch,
@@ -822,11 +941,14 @@ function ringVarianceForLattice(
   cols: number,
   rows: number,
   mask: (nx: number, ny: number) => boolean,
+  borderBgLab?: readonly [number, number, number] | null,
 ): number {
   if (!(pitchX > 0) || !(pitchY > 0) || cols <= 0 || rows <= 0) return 1;
-  const stride = Math.max(1, Math.ceil(Math.sqrt((cols * rows) / 220)));
+  const stride = Math.max(1, Math.ceil(Math.sqrt((cols * rows) / 240)));
   let totalVar = 0;
   let cells = 0;
+  let fgVar = 0;
+  let fgCells = 0;
   for (let j = 0; j < rows; j += stride) {
     for (let i = 0; i < cols; i += stride) {
       const cx = phaseX + (i + 0.5) * pitchX;
@@ -844,9 +966,9 @@ function ringVarianceForLattice(
       let n = 0;
       for (let a = 0; a < 12; a++) {
         const ang = (a / 12) * Math.PI * 2;
-        for (const rf of [0.28, 0.34, 0.4]) {
-          const px = Math.round(cx + Math.cos(ang) * pitchX * rf);
-          const py = Math.round(cy + Math.sin(ang) * pitchY * rf);
+        for (const rf of [0.26, 0.32, 0.37]) {
+          const px = Math.floor(cx + Math.cos(ang) * pitchX * rf);
+          const py = Math.floor(cy + Math.sin(ang) * pitchY * rf);
           if (px < 0 || py < 0 || px >= width || py >= height) continue;
           const o = (py * width + px) * 4;
           if (rgba[o + 3] < 32) continue;
@@ -870,9 +992,101 @@ function ringVarianceForLattice(
       );
       totalVar += variance;
       cells++;
+      if (borderBgLab) {
+        const cpx = Math.min(width - 1, Math.max(0, Math.round(cx)));
+        const cpy = Math.min(height - 1, Math.max(0, Math.round(cy)));
+        const co = (cpy * width + cpx) * 4;
+        const clab = rgbToOklab(rgba[co], rgba[co + 1], rgba[co + 2]);
+        const dRing = Math.hypot(
+          ml - borderBgLab[0],
+          ma - borderBgLab[1],
+          mb - borderBgLab[2],
+        );
+        const dCtr = Math.hypot(
+          clab[0] - borderBgLab[0],
+          clab[1] - borderBgLab[1],
+          clab[2] - borderBgLab[2],
+        );
+        if (dRing > 0.042 || dCtr > 0.042 || variance > 0.0025) {
+          fgVar += variance;
+          fgCells++;
+        }
+      }
     }
   }
+  if (borderBgLab && fgCells >= 12 && fgCells >= cells * 0.15) {
+    return fgVar / fgCells;
+  }
   return cells ? totalVar / cells : 1;
+}
+
+function estimateBorderMatLab(
+  labL: Float32Array,
+  labA: Float32Array,
+  labB: Float32Array,
+  valid: Uint8Array,
+  sw: number,
+  sh: number,
+): [number, number, number] | null {
+  const samples: [number, number, number][] = [];
+  // Sample a 2D border band (up to 24px deep) instead of a 1px outer line so
+  // a coarse printed grid line sitting right on x=0 or y=0 occupies <12% of
+  // samples and never hijacks the background colour cluster.
+  const bandX = Math.max(1, Math.min(24, Math.floor(sw * 0.06)));
+  const bandY = Math.max(1, Math.min(24, Math.floor(sh * 0.06)));
+  const strideX = Math.max(1, Math.floor(sw / 48));
+  const strideY = Math.max(1, Math.floor(sh / 48));
+  const depthStepX = Math.max(1, Math.floor(bandX / 4));
+  const depthStepY = Math.max(1, Math.floor(bandY / 4));
+  const seen = new Set<number>();
+  const push = (ix: number, iy: number) => {
+    if (ix < 0 || iy < 0 || ix >= sw || iy >= sh) return;
+    const idx = iy * sw + ix;
+    if (!valid[idx] || seen.has(idx)) return;
+    seen.add(idx);
+    samples.push([labL[idx], labA[idx], labB[idx]]);
+  };
+  for (let dy = 0; dy < bandY; dy += depthStepY) {
+    for (let ix = 0; ix < sw; ix += strideX) {
+      push(ix, dy);
+      push(ix, sh - 1 - dy);
+    }
+  }
+  for (let dx = 0; dx < bandX; dx += depthStepX) {
+    for (let iy = bandY; iy < sh - bandY; iy += strideY) {
+      push(dx, iy);
+      push(sw - 1 - dx, iy);
+    }
+  }
+  if (samples.length < 16) return null;
+  const radius = 0.045;
+  let bestIdx = 0;
+  let bestCount = 0;
+  for (let i = 0; i < samples.length; i++) {
+    let count = 0;
+    const a = samples[i];
+    for (let j = 0; j < samples.length; j++) {
+      const b = samples[j];
+      if (Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= radius) count++;
+    }
+    if (count > bestCount) {
+      bestCount = count;
+      bestIdx = i;
+    }
+  }
+  if (bestCount < samples.length * 0.35) return null;
+  const center = samples[bestIdx];
+  const members = samples.filter(
+    (s) =>
+      Math.hypot(s[0] - center[0], s[1] - center[1], s[2] - center[2]) <=
+      radius,
+  );
+  if (!members.length) return null;
+  const med = (k: 0 | 1 | 2) => {
+    const sorted = members.map((m) => m[k]).sort((x, y) => x - y);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  return [med(0), med(1), med(2)];
 }
 
 function emptyAlignedLattice(): AlignedLattice {
@@ -953,10 +1167,47 @@ export function alignLatticePhase(
     }
   }
 
+  const borderBgLab = estimateBorderMatLab(labL, labA, labB, valid, sw, sh);
+  const matBg = new Uint8Array(sw * sh);
+  if (borderBgLab) {
+    const diagR = Math.max(2, Math.min(4, Math.round(3 / step)));
+    const nearBg = (idx: number) =>
+      Math.hypot(
+        labL[idx] - borderBgLab[0],
+        labA[idx] - borderBgLab[1],
+        labB[idx] - borderBgLab[2],
+      ) <= 0.045;
+    for (let iy = 0; iy < sh; iy++) {
+      for (let ix = 0; ix < sw; ix++) {
+        const idx = iy * sw + ix;
+        if (!valid[idx]) continue;
+        let checked = 0;
+        let matched = 0;
+        for (const dy of [-diagR, diagR]) {
+          const ny = iy + dy;
+          if (ny < 0 || ny >= sh) continue;
+          for (const dx of [-diagR, diagR]) {
+            const nx = ix + dx;
+            if (nx < 0 || nx >= sw) continue;
+            const nIdx = ny * sw + nx;
+            if (!valid[nIdx]) continue;
+            checked++;
+            if (nearBg(nIdx)) matched++;
+          }
+        }
+        if (checked >= 2 && matched === checked) matBg[idx] = 1;
+      }
+    }
+  }
+
   const colEdge = new Float64Array(sw);
   const rowEdge = new Float64Array(sh);
+  const fgColEdge = new Float64Array(sw);
+  const fgRowEdge = new Float64Array(sh);
   let totalEdge = 0;
   let edgeSamples = 0;
+  let fgTotalEdge = 0;
+  let fgEdgeSamples = 0;
   for (let iy = 0; iy < sh; iy++) {
     for (let ix = 0; ix < sw; ix++) {
       const idx = iy * sw + ix;
@@ -969,6 +1220,11 @@ export function alignLatticePhase(
         colEdge[ix] += d;
         totalEdge += d;
         edgeSamples++;
+        if (!matBg[idx] || !matBg[idx + 1]) {
+          fgColEdge[ix] += d;
+          fgTotalEdge += d;
+          fgEdgeSamples++;
+        }
       }
       if (iy + 1 < sh && valid[idx + sw]) {
         const dl = labL[idx] - labL[idx + sw];
@@ -978,6 +1234,11 @@ export function alignLatticePhase(
         rowEdge[iy] += d;
         totalEdge += d;
         edgeSamples++;
+        if (!matBg[idx] || !matBg[idx + sw]) {
+          fgRowEdge[iy] += d;
+          fgTotalEdge += d;
+          fgEdgeSamples++;
+        }
       }
     }
   }
@@ -985,41 +1246,58 @@ export function alignLatticePhase(
     return emptyAlignedLattice();
   }
 
-  const colEdgeRaw = colEdge;
-  const rowEdgeRaw = rowEdge;
+  const useFgEdges =
+    borderBgLab !== null &&
+    fgEdgeSamples >= 32 &&
+    fgTotalEdge >= totalEdge * 0.12;
+  const colEdgeRaw = useFgEdges ? fgColEdge : colEdge;
+  const rowEdgeRaw = useFgEdges ? fgRowEdge : rowEdge;
   const colEdgeS = smoothProfile(colEdgeRaw);
   const rowEdgeS = smoothProfile(rowEdgeRaw);
   const [colFirst, colLast] = activeSpanOf(colEdgeS);
   const [rowFirst, rowLast] = activeSpanOf(rowEdgeS);
   if (colFirst < 0 || rowFirst < 0) return emptyAlignedLattice();
 
+  const colEdgeFine = dampCoarseSpikes(colEdgeS, colFirst, colLast);
+  const rowEdgeFine = dampCoarseSpikes(rowEdgeS, rowFirst, rowLast);
+
   const pxCandidates = periodCandidates(
     colEdgeS,
+    colEdgeFine,
     colFirst,
     colLast,
     minCols,
     maxCols,
     options.expectedCols,
+    step,
   );
   const pyCandidates = periodCandidates(
     rowEdgeS,
+    rowEdgeFine,
     rowFirst,
     rowLast,
     minCols,
     maxCols,
     options.expectedRows,
+    step,
   );
   if (!pxCandidates.length || !pyCandidates.length)
     return emptyAlignedLattice();
 
   const xCandidates = pxCandidates
     .map((p) =>
-      solveAxisCandidate(colEdgeS, p, options.expectedCols, maxCols),
+      solveAxisCandidate(colEdgeFine, p, options.expectedCols, maxCols, [
+        colFirst,
+        colLast,
+      ]),
     )
     .filter((c) => c.pitch > 0 && c.cols > 0);
   const yCandidates = pyCandidates
     .map((p) =>
-      solveAxisCandidate(rowEdgeS, p, options.expectedRows, maxCols),
+      solveAxisCandidate(rowEdgeFine, p, options.expectedRows, maxCols, [
+        rowFirst,
+        rowLast,
+      ]),
     )
     .filter((c) => c.pitch > 0 && c.cols > 0);
   if (!xCandidates.length || !yCandidates.length)
@@ -1027,7 +1305,7 @@ export function alignLatticePhase(
 
   const maxEdge = Math.max(
     1e-6,
-    Math.max(...colEdgeS, ...rowEdgeS),
+    Math.max(...colEdgeFine, ...rowEdgeFine),
   );
 
   let best: {
@@ -1074,22 +1352,34 @@ export function alignLatticePhase(
           colsX,
           rowsY,
           (nx, ny) => inMask(nx, ny),
+          borderBgLab,
         );
         const boundary =
           (xc.boundary + yc.boundary) / 2 / maxEdge;
-        // Lower wall variance is the stronger signal. Boundary alignment helps
-        // tie-break between the fundamental and its 2x harmonic. The old score
-        // also added log(cols * rows), which blindly rewarded more cells and
-        // let a 3x harmonic (p/3 = 8px, sampling rings inside flat bead walls)
-        // outscore the true fundamental; autocorrelation now carries that
-        // preference honestly (true lattice repeats positively, a false
-        // sub-harmonic does not).
         const acX = xc.autocorr ?? 0;
         const acY = yc.autocorr ?? 0;
+        const hasStrong2xParent =
+          xCandidates.some(
+            (px) =>
+              Math.abs(px.pitch / xc.pitch - 2) < 0.08 &&
+              (px.autocorr ?? 0) > 0.35,
+          ) &&
+          yCandidates.some(
+            (py) =>
+              Math.abs(py.pitch / yc.pitch - 2) < 0.08 &&
+              (py.autocorr ?? 0) > 0.35,
+          );
+        const weakSubHarmonicPenalty =
+          (hasStrong2xParent && Math.min(acX, acY) < 0.22) ||
+          (Math.min(xc.pitch * step, yc.pitch * step) < 9.5 &&
+            Math.min(acX, acY) < 0.18)
+            ? 0.035
+            : 0;
         const score =
-          -ringVar +
+          -ringVar -
+          weakSubHarmonicPenalty +
           boundary * 0.003 +
-          Math.max(0, acX + acY) * 0.004;
+          (Math.max(0, acX) + Math.max(0, acY)) * 0.006;
         if (!best || score > best.score) {
           best = {
             x: {
@@ -1111,6 +1401,116 @@ export function alignLatticePhase(
   }
   if (!best) return emptyAlignedLattice();
 
+  let outPhaseX = best.x.phase * step;
+  let outPhaseY = best.y.phase * step;
+  let outCols = best.x.cols;
+  let outRows = best.y.cols;
+  const outPitchX = best.x.pitch * step;
+  const outPitchY = best.y.pitch * step;
+
+  // When a uniform border mat/table surrounds an irregular piece (and the
+  // caller did not lock expectedCols/Rows), printed coarse mat lines in the
+  // outer margin can widen `activeSpanOf` beyond the true bead footprint.
+  // Trim leading/trailing columns and rows that contain zero bead-like cells.
+  if (
+    borderBgLab &&
+    (!options.expectedCols || !options.expectedRows) &&
+    outCols >= 4 &&
+    outRows >= 4 &&
+    outPitchX >= 4 &&
+    outPitchY >= 4
+  ) {
+    const isBeadCell = (ci: number, cj: number): boolean => {
+      const cx = outPhaseX + (ci + 0.5) * outPitchX;
+      const cy = outPhaseY + (cj + 0.5) * outPitchY;
+      if (cx < 0 || cy < 0 || cx >= width || cy >= height) return false;
+      if (!inMask(cx / width, cy / height)) return false;
+      const rL: number[] = [];
+      const rA: number[] = [];
+      const rB: number[] = [];
+      for (let a = 0; a < 12; a++) {
+        const ang = (a / 12) * Math.PI * 2;
+        const px = Math.floor(cx + Math.cos(ang) * outPitchX * 0.33);
+        const py = Math.floor(cy + Math.sin(ang) * outPitchY * 0.33);
+        if (px < 0 || py < 0 || px >= width || py >= height) continue;
+        const o = (py * width + px) * 4;
+        if (warpedRgba[o + 3] < 32) continue;
+        const lab = rgbToOklab(
+          warpedRgba[o],
+          warpedRgba[o + 1],
+          warpedRgba[o + 2],
+        );
+        rL.push(lab[0]);
+        rA.push(lab[1]);
+        rB.push(lab[2]);
+      }
+      if (rL.length < 6) return false;
+      rL.sort((x, y) => x - y);
+      rA.sort((x, y) => x - y);
+      rB.sort((x, y) => x - y);
+      const mid = Math.floor(rL.length / 2);
+      const medDist = Math.hypot(
+        rL[mid] - borderBgLab[0],
+        rA[mid] - borderBgLab[1],
+        rB[mid] - borderBgLab[2],
+      );
+      if (medDist > 0.048) return true;
+      // Check isotropic hole contrast for white/same-tone beads on a light mat:
+      // a straight printed line crossing (cx, cy) also darkens 2 opposite ring
+      // samples so p20 stays dark, whereas a closed circular bead stays bright.
+      let holeSum = 0;
+      let holeN = 0;
+      for (const [dx, dy] of [
+        [0, 0],
+        [-0.08, 0],
+        [0.08, 0],
+        [0, -0.08],
+        [0, 0.08],
+      ]) {
+        const hx = Math.floor(cx + dx * outPitchX);
+        const hy = Math.floor(cy + dy * outPitchY);
+        if (hx < 0 || hy < 0 || hx >= width || hy >= height) continue;
+        const ho = (hy * width + hx) * 4;
+        if (warpedRgba[ho + 3] < 32) continue;
+        holeSum += rgbToOklab(
+          warpedRgba[ho],
+          warpedRgba[ho + 1],
+          warpedRgba[ho + 2],
+        )[0];
+        holeN++;
+      }
+      if (holeN > 0) {
+        const holeL = holeSum / holeN;
+        const p20L = rL[Math.floor(rL.length * 0.2)];
+        if (p20L - holeL > 0.045) return true;
+      }
+      return false;
+    };
+
+    let minI = outCols;
+    let maxI = -1;
+    let minJ = outRows;
+    let maxJ = -1;
+    for (let j = 0; j < outRows; j++) {
+      for (let i = 0; i < outCols; i++) {
+        if (isBeadCell(i, j)) {
+          if (i < minI) minI = i;
+          if (i > maxI) maxI = i;
+          if (j < minJ) minJ = j;
+          if (j > maxJ) maxJ = j;
+        }
+      }
+    }
+    if (!options.expectedCols && maxI >= minI && maxI - minI + 1 >= minCols) {
+      outPhaseX += minI * outPitchX;
+      outCols = maxI - minI + 1;
+    }
+    if (!options.expectedRows && maxJ >= minJ && maxJ - minJ + 1 >= minCols) {
+      outPhaseY += minJ * outPitchY;
+      outRows = maxJ - minJ + 1;
+    }
+  }
+
   const snapExpected = (
     measured: number,
     expected: number | undefined,
@@ -1125,8 +1525,8 @@ export function alignLatticePhase(
     }
     return Math.max(1, Math.min(maxCols, measured));
   };
-  const finalCols = snapExpected(best.x.cols, options.expectedCols);
-  const finalRows = snapExpected(best.y.cols, options.expectedRows);
+  const finalCols = snapExpected(outCols, options.expectedCols);
+  const finalRows = snapExpected(outRows, options.expectedRows);
 
   const meanEdge = totalEdge / edgeSamples;
   const presence = Math.max(0, Math.min(1, meanEdge / 0.002));
@@ -1135,13 +1535,13 @@ export function alignLatticePhase(
     Math.min(
       1,
       (normalizedPeriodicity(
-        colEdgeS,
+        colEdgeFine,
         colFirst,
         colLast,
         best.x.pitch,
       ) +
         normalizedPeriodicity(
-          rowEdgeS,
+          rowEdgeFine,
           rowFirst,
           rowLast,
           best.y.pitch,
@@ -1158,10 +1558,10 @@ export function alignLatticePhase(
   return {
     cols: finalCols,
     rows: finalRows,
-    pitchX: best.x.pitch * step,
-    pitchY: best.y.pitch * step,
-    phaseX: best.x.phase * step,
-    phaseY: best.y.phase * step,
+    pitchX: outPitchX,
+    pitchY: outPitchY,
+    phaseX: outPhaseX,
+    phaseY: outPhaseY,
     confidence,
   };
 }
@@ -1174,6 +1574,155 @@ export function assertBoardSize(cols: number, rows: number) {
   if (!validBoardSize(cols, rows)) throw Error("宽高必须是 4 到 128 的整数");
 }
 
+function pointInNormalizedRegions(
+  nx: number,
+  ny: number,
+  regions: readonly (readonly [number, number, number, number])[] | undefined,
+): boolean {
+  if (!regions?.length) return false;
+  for (const r of regions) {
+    if (
+      nx >= Math.min(r[0], r[2]) &&
+      nx <= Math.max(r[0], r[2]) &&
+      ny >= Math.min(r[1], r[3]) &&
+      ny <= Math.max(r[1], r[3])
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A cell whose bounding box (plus a small safety margin) overlaps a watermark
+// rectangle has part of its annulus contaminated by text strokes, so it must
+// enter the watermark mask rather than leak into the "clean perimeter" ring.
+function cellTouchesNormalizedRegions(
+  i: number,
+  j: number,
+  w: number,
+  h: number,
+  regions: readonly (readonly [number, number, number, number])[] | undefined,
+  padCells = 0.25,
+): boolean {
+  if (!regions?.length || w <= 0 || h <= 0) return false;
+  const cx0 = (i - padCells) / w;
+  const cx1 = (i + 1 + padCells) / w;
+  const cy0 = (j - padCells) / h;
+  const cy1 = (j + 1 + padCells) / h;
+  for (const r of regions) {
+    const rx0 = Math.min(r[0], r[2]);
+    const rx1 = Math.max(r[0], r[2]);
+    const ry0 = Math.min(r[1], r[3]);
+    const ry1 = Math.max(r[1], r[3]);
+    if (cx1 >= rx0 && cx0 <= rx1 && cy1 >= ry0 && cy0 <= ry1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Cross-check VLM estimated dimensions against the local spike-damped fine
+// bead lattice. When a vision model counts coarse 2x2..5x5 mat squares instead
+// of individual mini-beads, the local lattice sits near an integer multiple k
+// on both axes with positive autocorrelation and substantially lower foreground
+// ring variance. Non-harmonic differences (e.g. 10 vs 8) are left untouched.
+export function reconcileVlmAndLatticeDims(
+  input: VlmLatticeReconcileInput,
+): VlmLatticeReconcileResult {
+  const safeCols = Math.max(4, Math.min(128, Math.round(input.vlmCols || 29)));
+  const safeRows = Math.max(4, Math.min(128, Math.round(input.vlmRows || 29)));
+  if (
+    !validBoardSize(safeCols, safeRows) ||
+    !input.rgba ||
+    input.width < 32 ||
+    input.height < 32 ||
+    input.rgba.length < input.width * input.height * 4
+  ) {
+    return {
+      cols: safeCols,
+      rows: safeRows,
+      subdivFactor: null,
+      lattice: emptyAlignedLattice(),
+    };
+  }
+  const lattice = alignLatticePhase(input.rgba, input.width, input.height, {
+    minCols: 4,
+    maxCols: 128,
+    scanKind: input.scanKind,
+    subjectBox: input.subjectBox,
+    ignoreRegions: input.ignoreRegions,
+  });
+  if (
+    lattice.confidence <= 0.12 ||
+    !validBoardSize(lattice.cols, lattice.rows) ||
+    lattice.pitchX < 6 ||
+    lattice.pitchY < 6
+  ) {
+    return { cols: safeCols, rows: safeRows, subdivFactor: null, lattice };
+  }
+  let matchedK: number | null = null;
+  for (const k of [2, 3, 4, 5]) {
+    const errX = Math.abs(lattice.cols / safeCols - k) / k;
+    const errY = Math.abs(lattice.rows / safeRows - k) / k;
+    if (errX <= 0.085 && errY <= 0.085) {
+      matchedK = k;
+      break;
+    }
+  }
+  if (!matchedK) {
+    return { cols: safeCols, rows: safeRows, subdivFactor: null, lattice };
+  }
+  const ignore = input.ignoreRegions ?? [];
+  const box = input.subjectBox;
+  const inMask = (nx: number, ny: number): boolean => {
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return false;
+    if (box) {
+      if (nx < Math.min(box[0], box[2]) || nx > Math.max(box[0], box[2]))
+        return false;
+      if (ny < Math.min(box[1], box[3]) || ny > Math.max(box[1], box[3]))
+        return false;
+    }
+    return !pointInNormalizedRegions(nx, ny, ignore);
+  };
+  const coarseCols = Math.max(1, Math.round(lattice.cols / matchedK));
+  const coarseRows = Math.max(1, Math.round(lattice.rows / matchedK));
+  const varFine = ringVarianceForLattice(
+    input.rgba,
+    input.width,
+    input.height,
+    lattice.pitchX,
+    lattice.pitchY,
+    lattice.phaseX,
+    lattice.phaseY,
+    lattice.cols,
+    lattice.rows,
+    inMask,
+    null,
+  );
+  const varCoarse = ringVarianceForLattice(
+    input.rgba,
+    input.width,
+    input.height,
+    lattice.pitchX * matchedK,
+    lattice.pitchY * matchedK,
+    lattice.phaseX,
+    lattice.phaseY,
+    coarseCols,
+    coarseRows,
+    inMask,
+    null,
+  );
+  if (varFine < varCoarse * 0.8 && varCoarse - varFine > 0.0018) {
+    return {
+      cols: lattice.cols,
+      rows: lattice.rows,
+      subdivFactor: matchedK,
+      lattice,
+    };
+  }
+  return { cols: safeCols, rows: safeRows, subdivFactor: null, lattice };
+}
+
 export function extractBoardFeatures(
   warpedRgba: Uint8ClampedArray,
   w: number,
@@ -1182,6 +1731,7 @@ export function extractBoardFeatures(
   lattice?: AlignedLattice,
   bufferWidth?: number,
   bufferHeight?: number,
+  options?: ExtractFeaturesOptions,
 ): CellFeature[] {
   assertBoardSize(w, h);
   const width = bufferWidth ?? w * cellPx,
@@ -1237,9 +1787,20 @@ export function extractBoardFeatures(
         radius * WALL_OUTER,
         scratch,
       );
+      const inWatermark = cellTouchesNormalizedRegions(
+        i,
+        j,
+        w,
+        h,
+        options?.watermarkRegions,
+      );
       const wall =
         wallCount > 0
-          ? trimmedWallLab(scratch)
+          ? trimmedWallLab(
+              scratch,
+              inWatermark ? TRIM_DARK_WATERMARK : TRIM_DARK,
+              inWatermark ? TRIM_BRIGHT_WATERMARK : TRIM_BRIGHT,
+            )
           : { lab: [0, 0, 0] as [number, number, number], variance: 0 };
       const holeCount = collect(
         warpedRgba,
@@ -1469,13 +2030,15 @@ function estimateBoardRef(
 
 // Bilinear-ish 2D low-frequency gain field built from a coarse grid of cell
 // luminances, so a hand shadow does not push one half of the board two shades
-// darker than the other.
+// darker than the other. When an interior motif covers whole blocks, evaluate
+// the border-fitted `tilt` plane rather than collapsing to a flat median.
 function buildGainField(
   luminance: Float64Array,
   occupiedHint: Uint8Array,
   w: number,
   h: number,
   blocks = 7,
+  tilt: readonly [number, number, number] | null = null,
 ): Float64Array {
   const bw = Math.max(1, Math.ceil(w / blocks));
   const bh = Math.max(1, Math.ceil(h / blocks));
@@ -1497,14 +2060,31 @@ function buildGainField(
       if (n >= 3) coarse[gy * gw + gx] = sum / n;
     }
   }
-  // Fill holes from the median of whatever blocks are known.
+  // Fill holes from the smooth tilt plane when fitted, else median of known blocks.
   const known: number[] = [];
   for (const v of coarse) if (!Number.isNaN(v)) known.push(v);
-  if (!known.length) return new Float64Array(w * h).fill(1);
+  if (!known.length && !tilt) return new Float64Array(w * h).fill(1);
   known.sort((a, b) => a - b);
-  const fallback = known[Math.floor(known.length / 2)];
-  for (let i = 0; i < coarse.length; i++) {
-    if (Number.isNaN(coarse[i])) coarse[i] = fallback;
+  const fallback = known.length
+    ? known[Math.floor(known.length / 2)]
+    : (tilt?.[0] ?? 1);
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      const idx = gy * gw + gx;
+      if (!Number.isNaN(coarse[idx])) continue;
+      if (tilt) {
+        const cx = Math.min(w - 1, (gx + 0.5) * bw - 0.5);
+        const cy = Math.min(h - 1, (gy + 0.5) * bh - 0.5);
+        const nx = cx / Math.max(1, w - 1) - 0.5;
+        const ny = cy / Math.max(1, h - 1) - 0.5;
+        coarse[idx] = Math.max(
+          0.15,
+          Math.min(1.0, tilt[0] + tilt[1] * nx + tilt[2] * ny),
+        );
+      } else {
+        coarse[idx] = fallback;
+      }
+    }
   }
   const field = new Float64Array(w * h);
   for (let y = 0; y < h; y++) {
@@ -1526,24 +2106,44 @@ function buildGainField(
 }
 
 // Nearest palette entry, optionally restricted to a stock subset.
+// When `shadowChromaPriority` is true, high-chroma beads that sit slightly
+// darker than a bright saturated palette entry down-weight the downward L gap
+// so residual local shadow does not push bright yellow/cyan into muddier codes.
 function nearestPalette(
   lab: readonly number[],
   allowed: readonly number[] | undefined,
   cache: number[],
   preferred?: Set<number>,
+  shadowChromaPriority = false,
 ): { id: number; distance: number } {
   let best = -1,
     bestDist = Infinity,
     bestRaw = Infinity;
-  const penalize = (id: number, raw: number) =>
-    raw - (preferred?.has(id) && raw < 0.085 ? 0.024 : 0);
+  const srcChroma = Math.hypot(lab[1], lab[2]);
+  const metric = (p: readonly number[]) => {
+    const dl = lab[0] - p[0];
+    const da = lab[1] - p[1];
+    const db = lab[2] - p[2];
+    if (
+      shadowChromaPriority &&
+      srcChroma > 0.08 &&
+      dl < 0 &&
+      dl > -0.18
+    ) {
+      const wDl = dl * 0.4;
+      return Math.sqrt(wDl * wDl + da * da + db * db);
+    }
+    return Math.sqrt(dl * dl + da * da + db * db);
+  };
+  const penalize = (id: number, dist: number) =>
+    dist - (preferred?.has(id) && dist < 0.085 ? 0.024 : 0);
   const candidates = allowed && allowed.length ? allowed : null;
   if (candidates) {
     for (const id of candidates) {
       const p = paletteOklab[id];
       if (!p) continue;
       const raw = labDist(lab, p);
-      const d = penalize(id, raw);
+      const d = penalize(id, metric(p));
       if (d < bestDist) {
         bestDist = d;
         bestRaw = raw;
@@ -1552,8 +2152,9 @@ function nearestPalette(
     }
   } else {
     for (let id = 0; id < paletteOklab.length; id++) {
-      const raw = labDist(lab, paletteOklab[id]);
-      const d = penalize(id, raw);
+      const p = paletteOklab[id];
+      const raw = labDist(lab, p);
+      const d = penalize(id, metric(p));
       if (d < bestDist) {
         bestDist = d;
         bestRaw = raw;
@@ -1563,6 +2164,565 @@ function nearestPalette(
   }
   void cache;
   return { id: best, distance: bestRaw };
+}
+
+export function parsePaletteCodePool(input: string): {
+  ids: number[];
+  codes: string[];
+  unknown: string[];
+} {
+  const ids: number[] = [];
+  const codes: string[] = [];
+  const unknown: string[] = [];
+  const seenIds = new Set<number>();
+  const seenUnknown = new Set<string>();
+  const tokens = String(input || "")
+    .split(/[\s,，、;；|/]+/)
+    .map((t) => t.trim().toUpperCase())
+    .filter(Boolean);
+  for (const token of tokens) {
+    const id = paletteCodes.indexOf(token);
+    if (id >= 0) {
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        ids.push(id);
+        codes.push(token);
+      }
+    } else if (!seenUnknown.has(token)) {
+      seenUnknown.add(token);
+      unknown.push(token);
+    }
+  }
+  return { ids, codes, unknown };
+}
+
+function classifyWatermarkOccupancy(
+  occupied: Uint8Array,
+  w: number,
+  h: number,
+  regions: readonly (readonly [number, number, number, number])[],
+): Uint8Array {
+  const n = w * h;
+  const wmMask = new Uint8Array(n);
+  let anyWm = false;
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      if (cellTouchesNormalizedRegions(i, j, w, h, regions)) {
+        wmMask[j * w + i] = 1;
+        anyWm = true;
+      }
+    }
+  }
+  if (!anyWm) return wmMask;
+
+  const visited = new Uint8Array(n);
+  for (let start = 0; start < n; start++) {
+    if (!wmMask[start] || visited[start]) continue;
+    const comp: number[] = [];
+    const q: number[] = [start];
+    visited[start] = 1;
+    for (let head = 0; head < q.length; head++) {
+      const cur = q[head];
+      comp.push(cur);
+      const cx = cur % w;
+      const cy = Math.floor(cur / w);
+      const nbs = [
+        cx > 0 ? cur - 1 : -1,
+        cx + 1 < w ? cur + 1 : -1,
+        cy > 0 ? cur - w : -1,
+        cy + 1 < h ? cur + w : -1,
+      ];
+      for (const nb of nbs) {
+        if (nb >= 0 && wmMask[nb] && !visited[nb]) {
+          visited[nb] = 1;
+          q.push(nb);
+        }
+      }
+    }
+
+    const perimSet = new Set<number>();
+    for (const idx of comp) {
+      const cx = idx % w;
+      const cy = Math.floor(idx / w);
+      for (let dy = -2; dy <= 2; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = cx + dx;
+          if (nx < 0 || nx >= w) continue;
+          const nb = ny * w + nx;
+          if (!wmMask[nb]) perimSet.add(nb);
+        }
+      }
+    }
+    if (!perimSet.size) continue;
+    let occPerim = 0;
+    for (const nb of perimSet) {
+      if (occupied[nb]) occPerim++;
+    }
+    const occRatio = occPerim / perimSet.size;
+    if (occRatio < 0.18) {
+      for (const idx of comp) occupied[idx] = 0;
+    } else if (occRatio >= 0.82) {
+      for (const idx of comp) occupied[idx] = 1;
+    } else {
+      const compSet = new Set<number>(comp);
+      const assigned = new Int8Array(n).fill(-1);
+      const bfs: number[] = [];
+      for (const idx of comp) {
+        const cx = idx % w;
+        const cy = Math.floor(idx / w);
+        let adjOcc = 0;
+        let adjEmpty = 0;
+        for (const [dx, dy] of [
+          [-1, 0],
+          [1, 0],
+          [0, -1],
+          [0, 1],
+        ]) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const nb = ny * w + nx;
+          if (!wmMask[nb]) {
+            if (occupied[nb]) adjOcc++;
+            else adjEmpty++;
+          }
+        }
+        if (adjOcc > 0 || adjEmpty > 0) {
+          assigned[idx] = adjOcc >= adjEmpty ? 1 : 0;
+          bfs.push(idx);
+        }
+      }
+      for (let head = 0; head < bfs.length; head++) {
+        const cur = bfs[head];
+        const cx = cur % w;
+        const cy = Math.floor(cur / w);
+        for (const [dx, dy] of [
+          [-1, 0],
+          [1, 0],
+          [0, -1],
+          [0, 1],
+        ]) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const nb = ny * w + nx;
+          if (compSet.has(nb) && assigned[nb] < 0) {
+            assigned[nb] = assigned[cur];
+            bfs.push(nb);
+          }
+        }
+      }
+      for (const idx of comp) {
+        if (assigned[idx] >= 0) occupied[idx] = assigned[idx];
+      }
+    }
+  }
+  return wmMask;
+}
+
+function smoothPaletteGrid(
+  grid: number[],
+  occupied: Uint8Array,
+  corrected: readonly [number, number, number][],
+  features: readonly CellFeature[],
+  w: number,
+  h: number,
+  protectedCells: Set<number>,
+): void {
+  const prev = grid.slice();
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!occupied[i] || prev[i] < 0 || protectedCells.has(i)) continue;
+      const c0 = prev[i];
+      const counts = new Map<number, number>();
+      let occNeighbors = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          const nb = ny * w + nx;
+          if (!occupied[nb] || prev[nb] < 0) continue;
+          occNeighbors++;
+          counts.set(prev[nb], (counts.get(prev[nb]) ?? 0) + 1);
+        }
+      }
+      if (occNeighbors < 3) continue;
+      let cMaj = -1;
+      let majCount = 0;
+      for (const [cid, cnt] of counts) {
+        if (cnt > majCount) {
+          majCount = cnt;
+          cMaj = cid;
+        }
+      }
+      if (cMaj < 0 || cMaj === c0) continue;
+      const needed = occNeighbors <= 5 ? 3 : 4;
+      if (majCount < needed) continue;
+      const pMaj = paletteOklab[cMaj];
+      const p0 = paletteOklab[c0];
+      if (!pMaj || !p0) continue;
+      const lab = corrected[i];
+      const dMaj = labDist(lab, pMaj);
+      const d0 = labDist(lab, p0);
+      const chromaDiff = Math.hypot(lab[1] - pMaj[1], lab[2] - pMaj[2]);
+      const lDiff = Math.abs(lab[0] - pMaj[0]);
+      if (
+        chromaDiff < 0.055 &&
+        lDiff < 0.16 &&
+        (dMaj - d0 < 0.034 || features[i].wallVar > 0.006)
+      ) {
+        grid[i] = cMaj;
+      }
+    }
+  }
+}
+
+function inpaintForegroundWatermarks(
+  grid: number[],
+  occupied: Uint8Array,
+  corrected: readonly [number, number, number][],
+  features: readonly CellFeature[],
+  distances: Float64Array,
+  w: number,
+  h: number,
+  wmMask: Uint8Array,
+  protectedCells: Set<number>,
+): number[] {
+  const n = w * h;
+  const inpainted: number[] = [];
+  const visited = new Uint8Array(n);
+  for (let start = 0; start < n; start++) {
+    if (!wmMask[start] || !occupied[start] || visited[start]) continue;
+    const comp: number[] = [];
+    const q: number[] = [start];
+    visited[start] = 1;
+    for (let head = 0; head < q.length; head++) {
+      const cur = q[head];
+      comp.push(cur);
+      const cx = cur % w;
+      const cy = Math.floor(cur / w);
+      for (const [dx, dy] of [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+      ]) {
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+        const nb = ny * w + nx;
+        if (wmMask[nb] && occupied[nb] && !visited[nb]) {
+          visited[nb] = 1;
+          q.push(nb);
+        }
+      }
+    }
+
+    const perimCells: number[] = [];
+    const perimSet = new Set<number>();
+    for (const idx of comp) {
+      const cx = idx % w;
+      const cy = Math.floor(idx / w);
+      for (let dy = -2; dy <= 2; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = cx + dx;
+          if (nx < 0 || nx >= w) continue;
+          const nb = ny * w + nx;
+          if (!wmMask[nb] && occupied[nb] && grid[nb] >= 0 && !perimSet.has(nb)) {
+            perimSet.add(nb);
+            perimCells.push(nb);
+          }
+        }
+      }
+    }
+    if (!perimCells.length) continue;
+
+    const perimCounts = new Map<number, number>();
+    let chromaticPerim = 0;
+    for (const nb of perimCells) {
+      const cid = grid[nb];
+      perimCounts.set(cid, (perimCounts.get(cid) ?? 0) + 1);
+      const pLab = paletteOklab[cid];
+      if (pLab && Math.hypot(pLab[1], pLab[2]) > 0.045) chromaticPerim++;
+    }
+    const perimMostlyChromatic = chromaticPerim >= perimCells.length * 0.7;
+    let dominantPerimId = perimCells[0] >= 0 ? grid[perimCells[0]] : -1;
+    let dominantPerimCnt = 0;
+    for (const [cid, cnt] of perimCounts) {
+      if (cnt > dominantPerimCnt) {
+        dominantPerimCnt = cnt;
+        dominantPerimId = cid;
+      }
+    }
+
+    const trusted = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      if (!wmMask[i] && occupied[i] && grid[i] >= 0) trusted[i] = 1;
+    }
+    const pending = new Set<number>();
+    for (const idx of comp) {
+      if (protectedCells.has(idx)) {
+        trusted[idx] = 1;
+        continue;
+      }
+      const cid = grid[idx];
+      const pLab = cid >= 0 ? paletteOklab[cid] : null;
+      const isNeutralWashout =
+        perimMostlyChromatic &&
+        !!pLab &&
+        Math.hypot(pLab[1], pLab[2]) < 0.035 &&
+        (pLab[0] > 0.84 || pLab[0] < 0.22);
+      const cleanInside =
+        cid >= 0 &&
+        perimCounts.has(cid) &&
+        !isNeutralWashout &&
+        distances[idx] <= 0.05 &&
+        features[idx].wallVar <= 0.01;
+      if (cleanInside) {
+        trusted[idx] = 1;
+      } else {
+        pending.add(idx);
+      }
+    }
+
+    while (pending.size > 0) {
+      const updates: { idx: number; nextId: number }[] = [];
+      for (const idx of pending) {
+        const cx = idx % w;
+        const cy = Math.floor(idx / w);
+        const nbVotes = new Map<number, number>();
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= h) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= w) continue;
+            const nb = ny * w + nx;
+            if (trusted[nb] && grid[nb] >= 0) {
+              const weight = dx === 0 || dy === 0 ? 2 : 1;
+              nbVotes.set(grid[nb], (nbVotes.get(grid[nb]) ?? 0) + weight);
+            }
+          }
+        }
+        if (!nbVotes.size) continue;
+        let bestId = -1;
+        let bestVote = -1;
+        let bestChromaDist = Infinity;
+        for (const [cid, vote] of nbVotes) {
+          const pLab = paletteOklab[cid];
+          const cDist = pLab
+            ? Math.hypot(
+                corrected[idx][1] - pLab[1],
+                corrected[idx][2] - pLab[2],
+              )
+            : Infinity;
+          if (
+            vote > bestVote ||
+            (vote === bestVote && cDist < bestChromaDist)
+          ) {
+            bestVote = vote;
+            bestChromaDist = cDist;
+            bestId = cid;
+          }
+        }
+        if (bestId >= 0) updates.push({ idx, nextId: bestId });
+      }
+      if (!updates.length) {
+        if (dominantPerimId >= 0) {
+          for (const idx of pending) {
+            grid[idx] = dominantPerimId;
+            distances[idx] = Math.min(distances[idx], 0.02);
+            trusted[idx] = 1;
+            inpainted.push(idx);
+          }
+        }
+        break;
+      }
+      for (const u of updates) {
+        grid[u.idx] = u.nextId;
+        distances[u.idx] = Math.min(distances[u.idx], 0.02);
+        trusted[u.idx] = 1;
+        pending.delete(u.idx);
+        inpainted.push(u.idx);
+      }
+    }
+  }
+  return inpainted;
+}
+
+export function buildPreselectedPalette(
+  features: readonly CellFeature[],
+  w: number,
+  h: number,
+  options: BoardScanOptions = {},
+): number[] {
+  assertBoardSize(w, h);
+  const n = w * h;
+  if (features.length !== n) throw Error("格子特征数量与宽高不一致");
+  const base = resolveBoardGrid(features, w, h, {
+    ...options,
+    preselectedPaletteIds: undefined,
+    maxColors: undefined,
+    spatialCoherence: false,
+  });
+  const allowed =
+    options.allowedPaletteIds && options.allowedPaletteIds.length
+      ? options.allowedPaletteIds
+      : undefined;
+  const regions = options.watermarkRegions;
+  const nonWmOccupied: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (!base.occupied[i] || base.grid[i] < 0) continue;
+    const cx = i % w;
+    const cy = Math.floor(i / w);
+    if (!cellTouchesNormalizedRegions(cx, cy, w, h, regions)) {
+      nonWmOccupied.push(i);
+    }
+  }
+  const activeIndices = nonWmOccupied.length
+    ? nonWmOccupied
+    : Array.from({ length: n }, (_, i) => i).filter(
+        (i) => base.occupied[i] && base.grid[i] >= 0,
+      );
+  if (!activeIndices.length) return allowed ? allowed.slice(0, 12) : [];
+
+  const sortedVars = activeIndices
+    .map((i) => features[i].wallVar)
+    .sort((a, b) => a - b);
+  const medVar = sortedVars[Math.floor(sortedVars.length / 2)] ?? 0.005;
+  const varCap = Math.max(0.012, medVar * 1.9);
+  const cleanIndices = activeIndices.filter((i) => features[i].wallVar <= varCap);
+  const samplePool = cleanIndices.length >= 8 ? cleanIndices : activeIndices;
+
+  type Cluster = {
+    id: number;
+    count: number;
+    mergedCount: number;
+    sampleIdx: number;
+    satellite: boolean;
+    lab: [number, number, number];
+  };
+  const byId = new Map<number, Cluster>();
+  for (const i of samplePool) {
+    const cid = base.grid[i];
+    if (cid < 0) continue;
+    let cl = byId.get(cid);
+    if (!cl) {
+      const pLab = paletteOklab[cid];
+      cl = {
+        id: cid,
+        count: 0,
+        mergedCount: 0,
+        sampleIdx: i,
+        satellite: false,
+        lab: pLab ? [pLab[0], pLab[1], pLab[2]] : [0.5, 0, 0],
+      };
+      byId.set(cid, cl);
+    }
+    cl.count++;
+    cl.mergedCount++;
+    if (features[i].wallVar < features[cl.sampleIdx].wallVar) cl.sampleIdx = i;
+  }
+
+  const clusters = [...byId.values()].sort((a, b) => b.count - a.count);
+  const fringeLimit = Math.max(3, Math.round(samplePool.length * 0.03));
+  for (let i = clusters.length - 1; i >= 0; i--) {
+    const small = clusters[i];
+    if (small.count >= fringeLimit) continue;
+    for (let j = 0; j < i; j++) {
+      const big = clusters[j];
+      if (big.satellite || big.count < small.count * 2) continue;
+      if (labDist(small.lab, big.lab) < 0.068) {
+        big.mergedCount += small.count;
+        small.satellite = true;
+        break;
+      }
+    }
+  }
+
+  const surviving = clusters
+    .filter((c) => !c.satellite)
+    .sort((a, b) => b.mergedCount - a.mergedCount);
+
+  const selected: number[] = [];
+  const selectedSet = new Set<number>();
+  const addId = (id: number) => {
+    if (id < 0 || !paletteOklab[id] || selectedSet.has(id)) return;
+    if (allowed && !allowed.includes(id)) return;
+    selectedSet.add(id);
+    selected.push(id);
+  };
+
+  for (const anchor of options.anchors ?? []) {
+    if (anchor && anchor.paletteId >= 0) addId(anchor.paletteId);
+  }
+
+  for (const prior of options.dominantColors ?? []) {
+    const tLab = priorTargetLab(prior);
+    if (!tLab) continue;
+    let bestCluster: Cluster | null = null;
+    let bestScore = -Infinity;
+    for (const cl of surviving) {
+      const d = labDist(cl.lab, tLab);
+      if (d > 0.13) continue;
+      const sc = cl.mergedCount * 0.002 - d;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestCluster = cl;
+      }
+    }
+    if (bestCluster) {
+      addId(bestCluster.id);
+    } else {
+      addId(nearestPalette(tLab, allowed, []).id);
+    }
+  }
+
+  const rawTarget =
+    options.estimatedColorCount ??
+    (options.dominantColors?.length
+      ? options.dominantColors.length + 2
+      : 12);
+  const budget = Math.max(4, Math.min(24, Math.round(rawTarget * 1.15)));
+
+  for (const cl of surviving) {
+    if (selected.length >= budget) break;
+    if (selectedSet.has(cl.id)) continue;
+    const minDist = selected.length
+      ? Math.min(...selected.map((sid) => labDist(cl.lab, paletteOklab[sid])))
+      : Infinity;
+    if (minDist >= 0.048) addId(cl.id);
+  }
+
+  // Protect small, high-contrast semantic accents (e.g. 2-bead H7 black eyes,
+  // H1 white highlights, or bright yellow ginger dots) from being swallowed.
+  for (const cl of surviving) {
+    if (selectedSet.has(cl.id)) continue;
+    const reliable =
+      cl.count >= 2 ||
+      (cl.count === 1 &&
+        features[cl.sampleIdx].wallVar < 0.006 &&
+        features[cl.sampleIdx].rimGrad > 0.028);
+    if (!reliable) continue;
+    const minDist = selected.length
+      ? Math.min(...selected.map((sid) => labDist(cl.lab, paletteOklab[sid])))
+      : Infinity;
+    if (minDist > 0.11) addId(cl.id);
+  }
+
+  if (!selected.length && surviving.length) {
+    addId(surviving[0].id);
+  }
+  return selected;
 }
 
 export function resolveBoardGrid(
@@ -1916,25 +3076,15 @@ export function resolveBoardGrid(
       if (idx >= 0 && idx < n) occupied[idx] = 0;
     }
   }
-  // Watermark boxes are supplied as normalised rectangles. Everything inside
-  // them is background: platform text must never become a phantom bead row.
-  if (options.watermarkRegions?.length) {
-    for (let j = 0; j < h; j++) {
-      const ny = (j + 0.5) / h;
-      for (let i = 0; i < w; i++) {
-        const nx = (i + 0.5) / w;
-        for (const r of options.watermarkRegions) {
-          if (
-            nx >= Math.min(r[0], r[2]) &&
-            nx <= Math.max(r[0], r[2]) &&
-            ny >= Math.min(r[1], r[3]) &&
-            ny <= Math.max(r[1], r[3])
-          ) {
-            occupied[j * w + i] = 0;
-            break;
-          }
-        }
-      }
+  // Watermark / glare boxes: split exterior background badges (clear to empty)
+  // from interior foreground watermarks (keep occupied for de-blended colour
+  // recovery and neighborhood BFS inpainting so plates/motifs get zero holes).
+  const wmMask = options.watermarkRegions?.length
+    ? classifyWatermarkOccupancy(occupied, w, h, options.watermarkRegions)
+    : new Uint8Array(n);
+  if (options.emptySeedCells) {
+    for (const idx of options.emptySeedCells) {
+      if (idx >= 0 && idx < n) occupied[idx] = 0;
     }
   }
 
@@ -1944,21 +3094,35 @@ export function resolveBoardGrid(
   const luminance = normLuma;
 
   const flat = new Float64Array(n);
+  const chromaScale = new Float64Array(n).fill(1);
   if (shading) {
     const emptyHint = new Uint8Array(n);
     for (let i = 0; i < n; i++) emptyHint[i] = occupied[i] ? 1 : 0;
-    const field = buildGainField(luminance, emptyHint, w, h);
-    let sum = 0,
-      count = 0;
+    const field = buildGainField(luminance, emptyHint, w, h, 7, tilt);
+    const emptyFieldVals: number[] = [];
     for (let i = 0; i < n; i++) {
-      if (occupied[i]) continue;
-      sum += field[i];
-      count++;
+      if (!occupied[i]) emptyFieldVals.push(field[i]);
     }
-    const mean = count ? sum / count : 1;
+    let refField = 1;
+    if (emptyFieldVals.length > 0) {
+      emptyFieldVals.sort((a, b) => a - b);
+      // Reference the unshadowed upper quartile/decile of the bare board rather
+      // than the shadow-depressed average, so shaded motifs recover daylight L.
+      refField =
+        emptyFieldVals[
+          Math.min(
+            emptyFieldVals.length - 1,
+            Math.floor(emptyFieldVals.length * 0.88),
+          )
+        ];
+    }
     for (let i = 0; i < n; i++) {
-      const g = field[i] > 1e-6 ? mean / field[i] : 1;
-      flat[i] = luminance[i] * Math.min(2.5, Math.max(0.4, g));
+      const g = field[i] > 1e-6 ? refField / field[i] : 1;
+      const clampedG = Math.min(2.5, Math.max(0.4, g));
+      flat[i] = Math.min(1, Math.max(0, luminance[i] * clampedG));
+      if (luminance[i] > 0.25) {
+        chromaScale[i] = Math.min(1.35, Math.max(0.85, clampedG));
+      }
     }
   } else {
     flat.set(luminance);
@@ -2033,42 +3197,80 @@ export function resolveBoardGrid(
           target: [number, number, number];
         } => !!e.target,
       );
+    const medianOf = (values: number[]) => {
+      const sorted = values.slice().sort((a, b) => a - b);
+      return sorted[Math.floor(sorted.length / 2)];
+    };
     const estA: number[] = [];
     const estB: number[] = [];
+    const midEstA: number[] = [];
+    const midEstB: number[] = [];
     const neutralL: number[] = [];
     for (const { target } of entries) {
       let bestI = -1;
       let bestD = Infinity;
       for (let i = 0; i < n; i++) {
         if (!occupied[i]) continue;
-        const d = labDist(features[i].wallLab, target);
+        const d = labDist(
+          [
+            flat[i],
+            features[i].wallLab[1] * chromaScale[i],
+            features[i].wallLab[2] * chromaScale[i],
+          ],
+          target,
+        );
         if (d < bestD) {
           bestD = d;
           bestI = i;
         }
       }
       if (bestI >= 0 && bestD < 0.16) {
-        estA.push(target[1] - features[bestI].wallLab[1]);
-        estB.push(target[2] - features[bestI].wallLab[2]);
-        // Near-white / near-black priors (H1 / H7 or any neutral hex) also pin
-        // the luminance offset, which a warm lamp shifts on mid-tones.
+        const band = Math.min(0.15, bestD + 0.035);
+        const matchL: number[] = [];
+        const matchA: number[] = [];
+        const matchB: number[] = [];
+        for (let i = 0; i < n; i++) {
+          if (!occupied[i]) continue;
+          const ca = features[i].wallLab[1] * chromaScale[i];
+          const cb = features[i].wallLab[2] * chromaScale[i];
+          if (labDist([flat[i], ca, cb], target) <= band) {
+            matchL.push(flat[i]);
+            matchA.push(ca);
+            matchB.push(cb);
+          }
+        }
+        const medL = matchL.length ? medianOf(matchL) : flat[bestI];
+        const medA = matchA.length
+          ? medianOf(matchA)
+          : features[bestI].wallLab[1] * chromaScale[bestI];
+        const medB = matchB.length
+          ? medianOf(matchB)
+          : features[bestI].wallLab[2] * chromaScale[bestI];
+        const da = target[1] - medA;
+        const db = target[2] - medB;
+        estA.push(da);
+        estB.push(db);
+        // Unclipped mid-tone priors (neither blown highlights nor saturated red)
+        // measure the true lamp chromaticity shift without 255-clipping skew.
+        if (target[0] > 0.25 && target[0] < 0.88 && target[1] < 0.16) {
+          midEstA.push(da);
+          midEstB.push(db);
+        }
         const chroma = Math.hypot(target[1], target[2]);
         if (chroma < 0.06 && (target[0] > 0.93 || target[0] < 0.2)) {
-          neutralL.push(target[0] - flat[bestI]);
+          neutralL.push(target[0] - medL);
         }
       }
     }
-    const medianOf = (values: number[]) => {
-      const sorted = values.slice().sort((a, b) => a - b);
-      return sorted[Math.floor(sorted.length / 2)];
-    };
     const clampOffset = (v: number) => Math.max(-0.06, Math.min(0.06, v));
     const castA = clampOffset(-(options.lightingCast?.aOffset ?? 0));
     const castB = clampOffset(-(options.lightingCast?.bOffset ?? 0));
     const hasCast = Math.abs(castA) > 1e-4 || Math.abs(castB) > 1e-4;
-    if (estA.length) {
-      aOffset = clampOffset(medianOf(estA));
-      bOffset = clampOffset(medianOf(estB));
+    const chosenA = midEstA.length >= 2 ? midEstA : estA;
+    const chosenB = midEstB.length >= 2 ? midEstB : estB;
+    if (chosenA.length) {
+      aOffset = clampOffset(medianOf(chosenA));
+      bOffset = clampOffset(medianOf(chosenB));
       if (hasCast) {
         aOffset = clampOffset(aOffset * 0.75 + castA * 0.25);
         bOffset = clampOffset(bOffset * 0.75 + castB * 0.25);
@@ -2105,13 +3307,37 @@ export function resolveBoardGrid(
     const f = features[i];
     corrected[i] = [
       Math.min(1, Math.max(0, flat[i] * lGain + lOffset)),
-      f.wallLab[1] + aOffset,
-      f.wallLab[2] + bOffset,
+      f.wallLab[1] * chromaScale[i] + aOffset,
+      f.wallLab[2] * chromaScale[i] + bOffset,
     ];
   }
 
-  const allowed = options.allowedPaletteIds;
-  const preferred = priorPaletteIds(options.dominantColors, allowed);
+  const stockAllowed =
+    options.allowedPaletteIds && options.allowedPaletteIds.length
+      ? options.allowedPaletteIds
+      : undefined;
+  const preselected =
+    options.preselectedPaletteIds && options.preselectedPaletteIds.length
+      ? options.preselectedPaletteIds
+      : undefined;
+  let effectiveAllowed: number[] | undefined = stockAllowed;
+  if (preselected) {
+    const withAnchors = [
+      ...new Set([
+        ...preselected.filter((id) => id >= 0 && !!paletteOklab[id]),
+        ...anchors.map((a) => a.paletteId),
+      ]),
+    ];
+    if (stockAllowed) {
+      const inter = withAnchors.filter((id) => stockAllowed.includes(id));
+      effectiveAllowed = inter.length ? inter : stockAllowed;
+    } else if (withAnchors.length) {
+      effectiveAllowed = withAnchors;
+    }
+  }
+
+  const shadowChromaPriority = shading;
+  const preferred = priorPaletteIds(options.dominantColors, effectiveAllowed);
   const cache: number[] = new Array(n);
   const grid: number[] = new Array(n).fill(EMPTY_CELL);
   const distances = new Float64Array(n);
@@ -2119,12 +3345,44 @@ export function resolveBoardGrid(
     if (!occupied[i]) continue;
     const { id, distance } = nearestPalette(
       corrected[i],
-      allowed,
+      effectiveAllowed,
       cache,
       preferred,
+      shadowChromaPriority,
     );
     grid[i] = id;
     distances[i] = distance;
+  }
+
+  const protectedAnchorCells = new Set(anchors.map((a) => a.cellIndex));
+  const inpaintedWatermarkCells =
+    options.watermarkRegions?.length && options.watermarkInpaint !== false
+      ? inpaintForegroundWatermarks(
+          grid,
+          occupied,
+          corrected,
+          features,
+          distances,
+          w,
+          h,
+          wmMask,
+          protectedAnchorCells,
+        )
+      : [];
+
+  if (
+    options.spatialCoherence === true ||
+    (options.spatialCoherence !== false && Boolean(preselected))
+  ) {
+    smoothPaletteGrid(
+      grid,
+      occupied,
+      corrected,
+      features,
+      w,
+      h,
+      protectedAnchorCells,
+    );
   }
 
   // Optional colour-count cap: fold the least-used non-anchor colours into
@@ -2181,6 +3439,7 @@ export function resolveBoardGrid(
     grid,
     occupied,
     lowConfidenceCells,
+    inpaintedWatermarkCells,
     estimatedBoardLab: [boardRef[0], boardRef[1], boardRef[2]],
   };
 }
