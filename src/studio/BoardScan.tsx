@@ -67,9 +67,12 @@ import { rotateRgba90Clockwise } from "../algorithm/image-rotate";
 import {
   AI,
   callAI,
+  callPipelineAI,
   canConfigureAI,
   currentAIService,
   onAIServiceChange,
+  type PipelineClusterItem,
+  type PipelineStepState,
 } from "./AI";
 import { GridSizeBar } from "./GridSizeBar";
 import {
@@ -140,12 +143,20 @@ type VisionAnalysis = {
 
 const CORNER_LABELS = ["左上", "右上", "右下", "左下"];
 
-type RepairKind = "ai" | "ai_patch" | "local";
+type RepairKind = "ai_pipeline" | "ai" | "ai_patch" | "local";
+
+type PipelineMeta = {
+  clusters?: PipelineClusterItem[];
+  summary?: string;
+  warning?: string;
+  steps?: PipelineStepState[];
+};
 
 type RepairHistoryEntry = {
   outcome: RepairOutcome;
   kind: RepairKind;
   scope: RepairScope;
+  pipeline?: PipelineMeta;
 };
 
 export function BoardScan({
@@ -179,6 +190,10 @@ export function BoardScan({
   const [busy, setBusy] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [patching, setPatching] = useState(false);
+  const [pipelining, setPipelining] = useState(false);
+  const [livePipelineSteps, setLivePipelineSteps] = useState<
+    PipelineStepState[]
+  >([]);
   const [configOpen, setConfigOpen] = useState(false);
   const [, setSvcTick] = useState(0);
   const [visionAnalysis, setVisionAnalysis] = useState<VisionAnalysis | null>(
@@ -252,6 +267,7 @@ export function BoardScan({
     kind: RepairKind;
     scope: RepairScope;
     colorCount: number;
+    pipeline?: PipelineMeta;
   } | null>(null);
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
@@ -288,6 +304,8 @@ export function BoardScan({
     setBusy(false);
     setAnalyzing(false);
     setPatching(false);
+    setPipelining(false);
+    setLivePipelineSteps([]);
     setExternalBusy(false);
     setRepairError("");
   }, []);
@@ -312,6 +330,7 @@ export function BoardScan({
         setBusy(false);
         setAnalyzing(false);
         setPatching(false);
+        setPipelining(false);
         setExternalBusy(false);
       },
     };
@@ -880,7 +899,15 @@ export function BoardScan({
   }
 
   async function runAnalyze() {
-    if (!pixels || !aligned || analyzing || busy || patching || externalBusy)
+    if (
+      !pixels ||
+      !aligned ||
+      analyzing ||
+      busy ||
+      patching ||
+      pipelining ||
+      externalBusy
+    )
       return;
     const svc = currentAIService();
     if (!svc.connected) {
@@ -1266,15 +1293,18 @@ export function BoardScan({
     nextKind: RepairKind,
     appliedScope: RepairScope = repairScope,
     bypassColorLimit = false,
+    pipelineMeta?: PipelineMeta,
   ) {
     const currentBase = commitGrid ?? baseGridWithManual ?? outcome.grid;
     const originGrid = baseGridWithManual ?? currentBase;
+    const effectiveScope: RepairScope =
+      nextKind === "ai_pipeline" ? "full_redraw" : appliedScope;
     const guardedGrid = enforceProtectedCells(outcome.grid, {
       baseGrid: currentBase,
       cols,
       rows,
       suspectMask: suspectInfo?.mask,
-      repairScope: appliedScope,
+      repairScope: effectiveScope,
       manualEmptyCells: allProtectedEmptyCells,
       manualAnchors: allProtectedAnchors,
     });
@@ -1298,8 +1328,9 @@ export function BoardScan({
       setPendingLimitCandidate({
         outcome: normalizedOutcome,
         kind: nextKind,
-        scope: appliedScope,
+        scope: effectiveScope,
         colorCount: check.colorCount,
+        pipeline: pipelineMeta,
       });
       setRepairError("");
       return;
@@ -1310,8 +1341,180 @@ export function BoardScan({
     setHighlightDiff(true);
     setRepairHistory((prev) => [
       ...prev.slice(-9),
-      { outcome: normalizedOutcome, kind: nextKind, scope: appliedScope },
+      {
+        outcome: normalizedOutcome,
+        kind: nextKind,
+        scope: effectiveScope,
+        pipeline: pipelineMeta,
+      },
     ]);
+  }
+
+  async function runPipeline() {
+    if (
+      !warpedUrl ||
+      !result ||
+      busy ||
+      analyzing ||
+      patching ||
+      pipelining ||
+      externalBusy
+    ) {
+      return;
+    }
+    const svc = currentAIService();
+    if (!svc.connected || svc.capabilities.visionAnalyze === false) {
+      setRepairError("请先连接支持视觉分析的 AI 服务");
+      return;
+    }
+    const pinnedEpoch = svc.epoch;
+    if (
+      !confirm(
+        `将向 ${svc.name}（${svc.visionModel}）发起 AI 深度还原流水线（场景去杂 → 同屏比色卡合簇定色 → 微距精修），可能产生费用。确认调用？`,
+      )
+    ) {
+      return;
+    }
+
+    const baseGrid = commitGrid ?? baseGridWithManual ?? result.grid;
+    const task = beginTask();
+    setPipelining(true);
+    setLivePipelineSteps([]);
+    setRepairError("");
+    try {
+      let sendPngUrl = await limitImageDataUrl(warpedUrl, 1280).catch(
+        () => warpedUrl,
+      );
+      if (!sendPngUrl.startsWith("data:image/png;base64,")) {
+        const img = await loadImage(sendPngUrl);
+        const c = renderImageCanvas(img, img.width, img.height, {
+          maxEdge: 1280,
+        });
+        if (c) sendPngUrl = c.toDataURL("image/png");
+      }
+      if (!task.live()) return;
+
+      const out = await callPipelineAI(
+        {
+          confirm: true,
+          scanKind: kind,
+          cols,
+          rows,
+          lockDimensions: true,
+          warpedImage: sendPngUrl,
+          baseGrid,
+          emptySensitivity: sensitivity,
+          shadingCompensation: shading,
+          allowedPaletteIds: effectiveRepairAllowed,
+          manualEmptyCells: allProtectedEmptyCells,
+          manualAnchors: allProtectedAnchors,
+          manualInpaintRegions: mergedWatermarkRegions,
+        },
+        {
+          signal: task.signal,
+          expectedEpoch: pinnedEpoch,
+          onStep: (st) => {
+            if (!task.live()) return;
+            setLivePipelineSteps((prev) => {
+              const next = prev.slice();
+              const idx = next.findIndex((x) => x.id === st.id);
+              if (idx >= 0) next[idx] = st;
+              else next.push(st);
+              return next;
+            });
+          },
+        },
+      );
+      if (!task.live()) return;
+
+      const beforeScore = craftScore(baseGrid, cols, rows);
+      const afterScore = craftScore(out.grid, cols, rows);
+      const changed = diffGridCells(baseGrid, out.grid);
+      const outcome: RepairOutcome = {
+        grid: out.grid,
+        image: "",
+        scoreBefore: beforeScore.total,
+        scoreAfter: afterScore.total,
+        colors: out.confirmedPaletteIds?.length ?? afterScore.colors,
+        beads: afterScore.beads,
+        candidates: 1,
+        fellBack: false,
+        changedCells: changed,
+      };
+      setLivePipelineSteps([]);
+      acceptCandidate(outcome, "ai_pipeline", "full_redraw", false, {
+        clusters: out.clusters,
+        summary: out.summary,
+        warning: out.degraded ? out.partialWarning : "",
+        steps: out.steps,
+      });
+    } catch (e) {
+      if (!task.live()) return;
+      setLivePipelineSteps([]);
+      setRepairError(e instanceof Error ? e.message : "AI 深度还原失败");
+    } finally {
+      task.finish();
+    }
+  }
+
+  function recolorCluster(clusterId: number, nextCode: string) {
+    if (!result || !latestRepair?.pipeline?.clusters) return;
+    const pid = paletteCodes.indexOf(nextCode.trim().toUpperCase());
+    if (pid < 0) return;
+    const clusters = latestRepair.pipeline.clusters;
+    const target = clusters.find((c) => c.clusterId === clusterId);
+    if (!target || target.paletteId === pid) return;
+
+    invalidate();
+    const curGrid = (commitGrid ?? baseGridWithManual ?? result.grid).slice();
+    for (const idx of target.cellIndices) {
+      if (idx >= 0 && idx < curGrid.length) curGrid[idx] = pid;
+    }
+    const nextClusters: PipelineClusterItem[] = clusters.map((c) =>
+      c.clusterId === clusterId
+        ? {
+            ...c,
+            mardCode: paletteCodes[pid],
+            paletteId: pid,
+            hex: paletteHex[pid],
+            topCandidates: [
+              paletteCodes[pid],
+              ...c.topCandidates.filter((x) => x !== paletteCodes[pid]),
+            ].slice(0, 5),
+          }
+        : c,
+    );
+    const before = craftScore(
+      commitGrid ?? baseGridWithManual ?? result.grid,
+      cols,
+      rows,
+    );
+    const after = craftScore(curGrid, cols, rows);
+    acceptCandidate(
+      {
+        grid: curGrid,
+        image: "",
+        scoreBefore: before.total,
+        scoreAfter: after.total,
+        colors: after.colors,
+        beads: after.beads,
+        candidates: 1,
+        fellBack: false,
+        changedCells: diffGridCells(
+          baseGridWithManual ?? result.grid,
+          curGrid,
+        ),
+      },
+      "ai_pipeline",
+      "full_redraw",
+      false,
+      {
+        clusters: nextClusters,
+        summary: `已将色簇 #${clusterId}（${target.cellCount} 颗）一键换为 ${paletteCodes[pid]}`,
+        warning: latestRepair.pipeline.warning,
+        steps: latestRepair.pipeline.steps,
+      },
+    );
   }
 
   async function runPatch() {
@@ -1321,6 +1524,7 @@ export function BoardScan({
       busy ||
       analyzing ||
       patching ||
+      pipelining ||
       externalBusy
     ) {
       return;
@@ -1444,6 +1648,7 @@ export function BoardScan({
       busy ||
       analyzing ||
       patching ||
+      pipelining ||
       externalBusy
     ) {
       return;
@@ -1568,7 +1773,15 @@ export function BoardScan({
   }
 
   async function importExternalChart(file: File | undefined) {
-    if (!file || !result || busy || analyzing || patching || externalBusy) {
+    if (
+      !file ||
+      !result ||
+      busy ||
+      analyzing ||
+      patching ||
+      pipelining ||
+      externalBusy
+    ) {
       return;
     }
     try {
@@ -1846,6 +2059,22 @@ export function BoardScan({
     "--scan-cols": cols,
     "--scan-rows": rows,
   } as CSSProperties;
+
+  const displayedPipelineSteps = pipelining
+    ? livePipelineSteps
+    : (latestRepair?.pipeline?.steps ?? []);
+  const runningPipelineStep =
+    livePipelineSteps.find((s) => s.status === "running") ??
+    livePipelineSteps[livePipelineSteps.length - 1];
+  const effectivePipelineTotal = visionOnlySession ? 4 : 5;
+  const effectivePipelineIdx = runningPipelineStep
+    ? visionOnlySession && runningPipelineStep.index > 2
+      ? runningPipelineStep.index - 1
+      : runningPipelineStep.index
+    : 1;
+  const pipelineStageLabel = runningPipelineStep
+    ? `Step ${effectivePipelineIdx}/${effectivePipelineTotal} ${runningPipelineStep.label}…`
+    : `Step 1/${effectivePipelineTotal} 识别主体与手影干扰区…`;
 
   return (
     <>
@@ -2208,7 +2437,9 @@ export function BoardScan({
                             ? "本机修补后"
                             : repairKind === "ai_patch"
                               ? "AI 补丁精修后"
-                              : "AI 修图后"
+                              : repairKind === "ai_pipeline"
+                                ? "AI 深度还原后"
+                                : "AI 修图后"
                         }　结构整齐度 ${repaired.scoreBefore} → ${repaired.scoreAfter}（改 ${totalChangedCells.length} 格 · 现 ${colorsUsed} 色）`}
                     </p>
                     <div className="scan-stage-toolbar">
@@ -2329,17 +2560,30 @@ export function BoardScan({
                         </div>
                       )}
                       <PixelMosaicStageLoader
-                        active={analyzing || patching || busy || externalBusy}
-                        label={
-                          analyzing
-                            ? "正在视觉精校尺寸与本征色盘…"
-                            : patching
-                              ? "正在对照实拍生成坐标补丁…"
-                              : externalBusy
-                                ? "正在对齐外部图纸落格…"
-                                : "正在采样重绘豆稿…"
+                        active={
+                          analyzing ||
+                          patching ||
+                          pipelining ||
+                          busy ||
+                          externalBusy
                         }
-                        orbState={analyzing ? "searching" : "shaping"}
+                        label={
+                          pipelining
+                            ? pipelineStageLabel
+                            : analyzing
+                              ? "正在视觉精校尺寸与本征色盘…"
+                              : patching
+                                ? "正在对照实拍生成坐标补丁…"
+                                : externalBusy
+                                  ? "正在对齐外部图纸落格…"
+                                  : "正在采样重绘豆稿…"
+                        }
+                        orbState={
+                          analyzing ||
+                          (pipelining && runningPipelineStep?.id === "triage")
+                            ? "searching"
+                            : "shaping"
+                        }
                       />
                     </div>
                   </div>
@@ -2642,6 +2886,7 @@ export function BoardScan({
                           rows={rows}
                           analyzing={analyzing}
                           patching={patching}
+                          pipelining={pipelining}
                           busy={busy}
                           canCancel={!!activeTask.current}
                           hasWarp={!!warpedUrl}
@@ -2659,6 +2904,14 @@ export function BoardScan({
                           connected={svc.connected}
                           repairError={repairError}
                           setRepairError={setRepairError}
+                          pipelineSteps={displayedPipelineSteps}
+                          pipelineSummary={latestRepair?.pipeline?.summary ?? ""}
+                          pipelineWarning={latestRepair?.pipeline?.warning ?? ""}
+                          pipelineClusters={
+                            latestRepair?.pipeline?.clusters ?? []
+                          }
+                          onRecolorCluster={recolorCluster}
+                          runPipeline={runPipeline}
                           runAnalyze={runAnalyze}
                           runPatch={runPatch}
                           invalidate={invalidate}
@@ -2714,6 +2967,7 @@ export function BoardScan({
                                     pendingLimitCandidate.kind,
                                     pendingLimitCandidate.scope,
                                     true,
+                                    pendingLimitCandidate.pipeline,
                                   );
                                 }}
                               >
@@ -2729,6 +2983,7 @@ export function BoardScan({
                                     cand.kind,
                                     cand.scope,
                                     true,
+                                    cand.pipeline,
                                   );
                                 }}
                               >

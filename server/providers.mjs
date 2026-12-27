@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { stitchDualPngBuffers } from "./png-codec.mjs";
 import {
   assertSafeHttpsUrl,
   inspectImageBytes,
@@ -16,7 +17,7 @@ const MODEL_ID_RE = /^[A-Za-z0-9._:/-]{1,96}$/;
 
 // Real MARD palette codes, used to reject invented colour ids from a vision
 // model before they reach the UI. Read once at module load.
-let MARD_CODES = new Set();
+export let MARD_CODES = new Set();
 try {
   const palette = JSON.parse(
     readFileSync(new URL("../src/assets/palette.json", import.meta.url), "utf8"),
@@ -76,7 +77,7 @@ function extractBalancedBlocks(input, openChar, closeChar) {
   return blocks;
 }
 
-function parseFirstValidJsonObject(input) {
+export function parseFirstValidJsonObject(input) {
   for (const block of extractBalancedBlocks(input, "{", "}")) {
     try {
       const val = JSON.parse(block.text);
@@ -149,12 +150,32 @@ async function loadCanvasLib() {
 // Image 2: current bead draft with cyan suspect boxes & rulers) side-by-side
 // when an OpenAI-compatible or DashScope endpoint rejects multi-image arrays
 // with HTTP 400, so the model never loses the second draft reference image.
-export async function composeDualImageFallback(imageList) {
+export async function composeDualImageFallback(
+  imageList,
+  { forceNoCanvas = false } = {},
+) {
   if (!Array.isArray(imageList) || imageList.length < 2) {
     return { image: imageList?.[0] ?? null, merged: false };
   }
-  const lib = await loadCanvasLib();
+  const lib = forceNoCanvas ? null : await loadCanvasLib();
   if (!lib?.createCanvas || !lib?.loadImage) {
+    if (
+      imageList[0]?.mime === "image/png" &&
+      imageList[1]?.mime === "image/png"
+    ) {
+      try {
+        const pngBytes = stitchDualPngBuffers(
+          imageList[0].bytes,
+          imageList[1].bytes,
+        );
+        return {
+          image: { bytes: pngBytes, mime: "image/png" },
+          merged: true,
+        };
+      } catch {
+        // Fall through to first-image fallback.
+      }
+    }
     return { image: imageList[0], merged: false };
   }
   try {

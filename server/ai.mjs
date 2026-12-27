@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { runStudioPipeline } from "./pipeline.mjs";
 import {
   createProviderRegistry,
   sanitizeVisionAnalysis,
@@ -330,13 +331,37 @@ export function aiService(request = fetch, options = {}) {
         const lease = testGuard.acquire("local-probe");
         if (!lease.ok) return reply(429, { error: lease.reason });
         releaseGuard = lease.release;
-        await provider.probe({
-          apiKey: v.key,
-          model: resolvedModel,
-          visionModel: resolvedVisionModel,
-          request,
-          signal: ctrl.signal,
-        });
+        try {
+          await provider.probe({
+            apiKey: v.key,
+            model: resolvedModel,
+            visionModel: resolvedVisionModel,
+            request,
+            signal: ctrl.signal,
+          });
+        } catch (probeErr) {
+          if (
+            b.allowVisionFallback === true &&
+            !provider.visionOnly &&
+            resolvedModel &&
+            resolvedVisionModel &&
+            resolvedModel !== resolvedVisionModel &&
+            probeErr?.status !== 402 &&
+            probeErr?.status !== 429 &&
+            !ctrl.signal.aborted
+          ) {
+            await provider.probe({
+              apiKey: v.key,
+              model: "",
+              visionModel: resolvedVisionModel,
+              request,
+              signal: ctrl.signal,
+            });
+            resolvedModel = "";
+          } else {
+            throw probeErr;
+          }
+        }
         if (ctrl.signal.aborted) return;
         if (token) sessions.delete(token);
         while (sessions.size >= MAX_SESSIONS) {
@@ -587,6 +612,100 @@ export function aiService(request = fetch, options = {}) {
         return;
       }
 
+      if (action === "pipeline") {
+        if (b.confirm !== true) {
+          return reply(400, { error: "请确认 AI 深度还原请求" });
+        }
+        const scanKind =
+          b.scanKind === undefined ? "pegboard_wip" : b.scanKind;
+        if (scanKind !== "ironed_piece" && scanKind !== "pegboard_wip") {
+          return reply(400, { error: "实拍类型不支持" });
+        }
+        if (
+          typeof b.cols !== "number" ||
+          !Number.isInteger(b.cols) ||
+          b.cols < 4 ||
+          b.cols > 128 ||
+          typeof b.rows !== "number" ||
+          !Number.isInteger(b.rows) ||
+          b.rows < 4 ||
+          b.rows > 128
+        ) {
+          return reply(400, { error: "网格行列数需为 4 至 128 的整数" });
+        }
+        if (typeof b.warpedImage !== "string" || !b.warpedImage) {
+          return reply(400, { error: "请提供正交拉直实拍图" });
+        }
+        const parsedImg = parseImageDataUrl(b.warpedImage);
+        if (parsedImg.error) {
+          return reply(parsedImg.status || 400, { error: parsedImg.error });
+        }
+        const checkImg = inspectImageBytes(parsedImg.raw);
+        if (!checkImg.ok) {
+          return reply(400, { error: checkImg.reason });
+        }
+        if (typeof provider.analyze !== "function") {
+          return reply(400, {
+            error: "当前服务不支持视觉分析，请更换服务商",
+          });
+        }
+        const visionModel =
+          typeof resolvedVisionModel === "string" &&
+          resolvedVisionModel &&
+          validModelId(resolvedVisionModel)
+            ? resolvedVisionModel
+            : provider.defaultVisionModel || resolvedModel;
+        if (!validModelId(visionModel)) {
+          return reply(401, { error: "视觉模型配置无效，请重新连接" });
+        }
+
+        const lease = genGuard.acquire(token);
+        if (!lease.ok) return reply(429, { error: lease.reason });
+        releaseGuard = lease.release;
+
+        const useStream = b.stream === true;
+        if (useStream) {
+          res.writeHead(200, {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "X-Accel-Buffering": "no",
+          });
+        }
+
+        const result = await runStudioPipeline({
+          body: { ...b, scanKind },
+          warpedImg: { bytes: parsedImg.raw, mime: checkImg.mime },
+          apiKey: v.key,
+          provider,
+          resolvedModel,
+          resolvedVisionModel: visionModel,
+          request,
+          signal: ctrl.signal,
+          loadAlgorithm: options.loadAlgorithm,
+          timeBudgets: options.pipelineTimeBudgets,
+          decodeOptions: options.pipelineDecodeOptions,
+          onEvent: useStream
+            ? (evt) => {
+                if (!res.destroyed && !res.writableEnded) {
+                  res.write(JSON.stringify(evt) + "\n");
+                }
+              }
+            : undefined,
+        });
+
+        if (useStream) {
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(JSON.stringify(result) + "\n");
+            res.end();
+          }
+        } else {
+          reply(200, result);
+        }
+        return;
+      }
+
       if (
         action !== "generate" ||
         b.confirm !== true ||
@@ -700,7 +819,16 @@ export function aiService(request = fetch, options = {}) {
             err instanceof Error ? err.message : "本机服务无法连接，请重试",
             [activeKeySecret, bodyKeySecret],
           );
-      reply(status, { error: safeMsg });
+      if (res.headersSent) {
+        if (!res.destroyed && !res.writableEnded) {
+          res.write(
+            JSON.stringify({ type: "error", status, error: safeMsg }) + "\n",
+          );
+          res.end();
+        }
+      } else {
+        reply(status, { error: safeMsg });
+      }
     } finally {
       releaseGuard?.();
       clearTimeout(timer);

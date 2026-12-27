@@ -18,6 +18,7 @@ const { outputFiles } = buildSync({
   stdin: {
     contents:
       "export * from './board-scan';export * from './board-scan-lighting';export * from './color';" +
+      "export * from './board-scan-superpixel';" +
       "export * from '../studio/OrthoGridCalibrator';export * from '../studio/scan/scan-geometry';",
     resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
   },
@@ -49,6 +50,7 @@ const {
   latticeToCalibration,
   resampleRectRgba,
   scanGeometry,
+  buildSuperpixelWorkbench,
 } = ScanModule;
 
 const FIXTURES_DIR = fileURLToPath(
@@ -903,6 +905,74 @@ export async function runBoardScanEval() {
 
   const synthetic = runSyntheticChecks();
 
+  const evalWorkbench = (geo, gtGrid, cols, rows, kind, allowedIds) => {
+    const t0 = performance.now();
+    const wb = buildSuperpixelWorkbench(
+      geo.rgba,
+      geo.width,
+      geo.height,
+      cols,
+      rows,
+      {
+        scanKind: kind,
+        emptySensitivity: 50,
+        allowedPaletteIds: allowedIds,
+      },
+    );
+    const ms = +(performance.now() - t0).toFixed(1);
+    let pureCells = 0;
+    let top5Hits = 0;
+    let gtCovered = 0;
+    for (const cl of wb.clusters) {
+      const counts = new Map();
+      for (const idx of cl.cellIndices) {
+        const g = gtGrid[idx];
+        if (g >= 0) {
+          counts.set(g, (counts.get(g) ?? 0) + 1);
+          gtCovered++;
+        }
+      }
+      if (!counts.size) continue;
+      let majId = -1;
+      let majCnt = 0;
+      for (const [id, cnt] of counts) {
+        if (cnt > majCnt) {
+          majCnt = cnt;
+          majId = id;
+        }
+      }
+      pureCells += majCnt;
+      if (cl.topCandidates.some((c) => c.paletteId === majId)) {
+        top5Hits += majCnt;
+      }
+    }
+    return {
+      clusters: wb.clusters.length,
+      purity: gtCovered > 0 ? +(pureCells / gtCovered).toFixed(4) : 0,
+      top5HitRate: gtCovered > 0 ? +(top5Hits / gtCovered).toFixed(4) : 0,
+      ms,
+    };
+  };
+
+  const superpixelWorkbench = {
+    nezha: evalWorkbench(
+      geoNezha,
+      nezhaSpec.grid,
+      NEZHA_META.cols,
+      NEZHA_META.rows,
+      NEZHA_META.kind,
+      nezhaOracleIds,
+    ),
+    lion: evalWorkbench(
+      geoLion,
+      lionSpec.grid,
+      LION_META.cols,
+      LION_META.rows,
+      LION_META.kind,
+      lionOracleIds,
+    ),
+  };
+
   return {
     groundTruth: {
       nezha: {
@@ -926,6 +996,7 @@ export async function runBoardScanEval() {
       nezha: nezhaVariants,
       lion: lionVariants,
     },
+    superpixelWorkbench,
     unlabeledMonitors: unlabeled,
     syntheticGuards: synthetic,
   };

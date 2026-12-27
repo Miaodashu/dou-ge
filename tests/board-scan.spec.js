@@ -321,6 +321,20 @@ async function scanBoard(p) {
   return dialog;
 }
 
+async function openAdvancedTools(dialog) {
+  const details = dialog.locator(".scan-advanced-tools");
+  if (!(await details.evaluate((el) => el.open))) {
+    await details.locator("summary").click();
+  }
+}
+
+async function openCleanseFold(config) {
+  const details = config.locator(".ai-optional-cleanse5");
+  if (!(await details.evaluate((el) => el.open))) {
+    await details.locator("summary").click();
+  }
+}
+
 test.use({
   ...browserOptions,
   viewport: { width: 1024, height: 768 },
@@ -334,7 +348,8 @@ test.beforeEach(async ({ context, page }) => {
       url.pathname.includes("cat.svg") ||
       url.pathname.endsWith("/generate") ||
       url.pathname.endsWith("/analyze") ||
-      url.pathname.endsWith("/patch")
+      url.pathname.endsWith("/patch") ||
+      url.pathname.endsWith("/pipeline")
       ? r.abort()
       : r.continue();
   });
@@ -540,6 +555,7 @@ test("AI repair replaces the draft with the model's chart and can be undone", as
 
   // Before any repair: the local reading of the fixture, and no undo affordance.
   await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await openAdvancedTools(dialog);
   await expect(btn(dialog, "AI 修图")).toBeVisible();
   await expect(btn(dialog, "撤销修图")).toHaveCount(0);
 
@@ -604,6 +620,7 @@ test("the better of two model draws wins", async ({ page: p }) => {
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
 
@@ -629,6 +646,7 @@ test("an unusable model result falls back instead of destroying the draft", asyn
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "AI 修图").click();
 
   // The local reading survives, and the UI explains why rather than pretending
@@ -655,6 +673,7 @@ test("re-scanning after a repair drops back to the local reading", async ({
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
@@ -683,6 +702,7 @@ test("a failing AI call reports the error and keeps the local draft usable", asy
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "AI 修图").click();
 
   // The failure is surfaced, not swallowed, and it does not damage the draft that
@@ -712,6 +732,7 @@ test("vendors without a negative-prompt field get the negatives folded in", asyn
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
@@ -829,6 +850,7 @@ test("AI repair asks for confirmation and sends nothing when cancelled", async (
   await connectAI(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   p.once("dialog", (d) => d.dismiss());
   await btn(dialog, "AI 修图").click();
   await p.waitForTimeout(100);
@@ -1003,6 +1025,7 @@ test("a failed AI repair keeps an existing local structural repair", async ({
   await btn(dialog, "本机结构修补").click();
   await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "AI 修图").click();
   await expect(dialog.getByRole("alert")).toContainText("测试限流");
   await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
@@ -1043,6 +1066,7 @@ test("rotating after starting AI repair aborts the request without stale writes"
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "AI 修图").click();
   await expect(btn(dialog, "取消请求")).toBeVisible();
   await btn(dialog, "重放四角").click();
@@ -1316,6 +1340,7 @@ test("cancelling an in-flight AI repair aborts it and keeps the local draft", as
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "AI 修图").click();
   await expect(btn(dialog, "取消请求")).toBeVisible();
   await btn(dialog, "取消请求").click();
@@ -1342,6 +1367,7 @@ test("changing the AI session mid-repair discards the stale result", async ({
   acceptDialogs(p);
   const dialog = await scanBoard(p);
 
+  await openAdvancedTools(dialog);
   await btn(dialog, "AI 修图").click();
   await expect(btn(dialog, "取消请求")).toBeVisible();
 
@@ -1505,16 +1531,23 @@ test("AC-07: AIConfigDialog puts vision first, hides image model for DeepSeek an
   await expect(config.getByLabel("视觉模型", { exact: true })).toHaveValue(
     "deepseek-flash",
   );
+  await expect(config.locator(".ai-optional-cleanse5")).toHaveCount(0);
   await expect(config.getByLabel("模型", { exact: true })).toHaveCount(0);
   await expect(config.getByRole("group", { name: "预设模型" })).toHaveCount(0);
   await expect(config.getByText(/纯视觉分析服务/)).toBeVisible();
   await expect(config.getByText(/纯视觉分析模式/)).toBeVisible();
 
-  // Switch to Volcengine: vision analysis group sits above the image model group.
+  // Switch to Volcengine: optional image cleanse fold is collapsed by default,
+  // and when expanded, vision analysis group sits above the image model group.
   await config.getByLabel("服务商").selectOption("Volcengine");
   await expect(config.getByLabel("视觉模型", { exact: true })).toHaveValue(
     "deepseek-v4-1-flash-261214",
   );
+  await expect(config.locator(".ai-optional-cleanse5")).not.toHaveAttribute(
+    "open",
+    "",
+  );
+  await openCleanseFold(config);
   await expect(config.getByLabel("模型", { exact: true })).toHaveValue(
     "doubao-seededit-3-0-i2i-250628",
   );
@@ -1588,6 +1621,8 @@ test("AC-08: pure vision runs Stage A, disables AI repair and keeps local repair
   await expect(dialog.locator(".scan-stats")).toContainText("10 × 10 格");
   expect(analyzeBodies).toHaveLength(1);
 
+  await expect(btn(dialog, "AI 深度还原")).toBeEnabled();
+  await openAdvancedTools(dialog);
   await expect(btn(dialog, "AI 修图")).toBeDisabled();
   await expect(
     dialog.getByText(
@@ -1634,6 +1669,7 @@ test("AC-09: switching from pure vision to an image-capable session unlocks AI r
   await btn(dialog, "开始识别").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  await openAdvancedTools(dialog);
   await expect(btn(dialog, "AI 修图")).toBeDisabled();
   await expect(
     dialog.getByText(
@@ -1644,6 +1680,7 @@ test("AC-09: switching from pure vision to an image-capable session unlocks AI r
   await btn(dialog, "配置 AI 服务").click();
   config = p.getByRole("dialog", { name: "AI 服务设置" });
   await config.getByLabel("服务商").selectOption("OpenAI");
+  await openCleanseFold(config);
   await expect(config.getByLabel("模型", { exact: true })).toHaveValue(
     "gpt-image-1",
   );
@@ -1680,6 +1717,7 @@ test("AC-10: pure-vision config and board dialogs fit 390px with no persisted se
   expect(overflow.inner).toBeLessThanOrEqual(1);
 
   await config.getByLabel("服务商").selectOption("Volcengine");
+  await openCleanseFold(config);
   await btn(config, "仅视觉分析（不启用重绘）").click();
   overflow = await overflowOf(config);
   expect(overflow.doc).toBeLessThanOrEqual(1);
@@ -1843,6 +1881,7 @@ test("纯文生图模型不能进行参考图改绘", async ({ page: p }) => {
   await p.goto("/");
   await connectAI(p);
   const dialog = await scanBoard(p);
+  await openAdvancedTools(dialog);
   await expect(btn(dialog, "AI 修图")).toBeDisabled();
   await expect(btn(dialog, "AI 修图")).toHaveAttribute("title", /不支持参考图/);
   await expect(dialog.getByText(/不支持参考图/)).toBeVisible();
@@ -1857,6 +1896,7 @@ for (const change of ["角点", "格数", "灵敏度", "限色", "本机修补"]
     const dialog = await scanBoard(p);
     const analyze = change === "角点" || change === "格数";
     if (analyze) await btn(dialog, "重放四角").click();
+    else await openAdvancedTools(dialog);
     await p.evaluate(({ action, image }) => {
       const send = window.fetch;
       window.fetch = async (url, opts) => {
@@ -2224,6 +2264,8 @@ test("AC-01 & AC-02: dual-column constant stage on desktop, unscoped wide5 isola
   ).toHaveAttribute("aria-pressed", "true");
 
   await tabs.getByRole("button", { name: "③ 智能精修", exact: true }).click();
+  await expect(btn(dialog, "AI 深度还原")).toBeVisible();
+  await openAdvancedTools(dialog);
   await expect(btn(dialog, "AI 补丁精修")).toBeVisible();
   await expect(dialog.getByLabel("列数")).toBeHidden();
   await expect(dialog.getByLabel("限定色号池")).toBeHidden();
@@ -2233,6 +2275,7 @@ test("AC-01 & AC-02: dual-column constant stage on desktop, unscoped wide5 isola
 
   await tabs.getByRole("button", { name: "① 网格尺寸", exact: true }).click();
   await expect(dialog.getByLabel("列数")).toBeVisible();
+  await expect(btn(dialog, "AI 深度还原")).toBeHidden();
   await expect(btn(dialog, "AI 补丁精修")).toBeHidden();
   over = await overflowOf(dialog);
   expect(over.doc).toBeLessThanOrEqual(1);
@@ -2240,6 +2283,7 @@ test("AC-01 & AC-02: dual-column constant stage on desktop, unscoped wide5 isola
 
   await tabs.getByRole("button", { name: "全部展开", exact: true }).click();
   await expect(dialog.getByLabel("列数")).toBeVisible();
+  await expect(btn(dialog, "AI 深度还原")).toBeVisible();
   await expect(btn(dialog, "AI 补丁精修")).toBeVisible();
 });
 
@@ -2270,7 +2314,9 @@ test("AC-01, AC-03, AC-04 & AC-05: pure-vision VLM Grid Patch locks high-confide
 
   dialog = await scanBoard(p);
 
-  // Pure-vision session disables image redraw `AI 修图`, but enables `AI 补丁精修`!
+  // Pure-vision session enables primary `AI 深度还原` AND `AI 补丁精修`, while disabling image redraw `AI 修图`!
+  await expect(btn(dialog, "AI 深度还原")).toBeEnabled();
+  await openAdvancedTools(dialog);
   await expect(btn(dialog, "AI 修图")).toBeDisabled();
   await expect(btn(dialog, "AI 补丁精修")).toBeEnabled();
   await expect(
@@ -2371,8 +2417,35 @@ test("AC-07: libraries.dev PixelMosaicStageLoader, ThinkingOrb & BorderBeam moun
         },
       });
     }
-    if (name === "patch") {
+    if (name === "patch" || name === "pipeline") {
       await waitForPatch;
+      if (name === "pipeline") {
+        const nextGrid = TRUTH_IDS.slice();
+        nextGrid[10] = F5_ID;
+        return r.fulfill({
+          json: {
+            type: "result",
+            ok: true,
+            degraded: false,
+            partialWarning: "",
+            cols: 8,
+            rows: 8,
+            grid: nextGrid,
+            confirmedPaletteIds: [BLACK_ID, F5_ID],
+            clusters: [],
+            stats: {
+              ignoredCellsCleared: 0,
+              mergedClusterGroups: 0,
+              recoloredClusters: 0,
+              microPatchedCells: 1,
+              scoreBefore: 80,
+              scoreAfter: 86,
+            },
+            steps: [],
+            summary: "微距精修 1 格",
+          },
+        });
+      }
       return r.fulfill({
         json: { patches: [{ col: 3, row: 2, mardCode: "F5" }], note: "" },
       });
@@ -2391,16 +2464,16 @@ test("AC-07: libraries.dev PixelMosaicStageLoader, ThinkingOrb & BorderBeam moun
 
   dialog = await scanBoard(p);
 
-  // Idle state: primary CTA (`AI 补丁精修`) has active pulse-inner beam, outer panel is idle
+  // Idle state: primary CTA (`AI 深度还原`) has active pulse-inner beam, outer panel is idle
   const panelBeam = dialog.locator(".scan-repair-panel-wrap");
   const actionBeam = panelBeam.locator('[data-fx-beam-action]');
   await expect(panelBeam).toHaveAttribute("data-fx-beam-panel", "idle");
   await expect(actionBeam).toHaveAttribute("data-fx-beam-action", "active");
   await expect(dialog.locator('[data-fx-loader="active"]')).toHaveCount(0);
 
-  // Start slow patch: stage loader mounts with fallback, panel beam activates, button beam turns idle!
+  // Start slow pipeline: stage loader mounts with fallback, panel beam activates, button beam turns idle!
   acceptDialogs(p);
-  await btn(dialog, "AI 补丁精修").click();
+  await btn(dialog, "AI 深度还原").click();
   const loader = dialog.locator('[data-fx-loader="active"]');
   await expect(loader).toBeVisible();
   await expect(loader.locator('[data-fx-fallback="true"]')).toBeVisible();
@@ -2555,6 +2628,7 @@ test("scan-guard AC-01, AC-04 & AC-06: accepted external import survives 0-suspe
   });
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   await expect(dialog.locator(".scan-stats")).toContainText("结构整齐度");
+  await openAdvancedTools(dialog);
   await expect(btn(dialog, "再修一次")).toBeVisible();
   await expect(btn(dialog, "撤销修图")).toBeVisible();
 
@@ -2801,6 +2875,7 @@ test("scan-guard AC-03 & AC-04: watermark inspect decoupled from local inpaint, 
   );
 
   // Patch inside watermark region applies cleanly in `local_guarded` (not locked out!)
+  await openAdvancedTools(dialog);
   await btn(dialog, "AI 补丁精修").click();
   await expect(dialog.locator(".scan-stats")).toContainText("AI 补丁精修后");
 
@@ -2897,6 +2972,7 @@ test("scan-guard AC-05 & AC-06: 390x844 step scroll-to-top + focus, 12-colour 13
   await expect(dialog.locator(".scan-stats")).toContainText("12 色");
 
   acceptDialogs(p);
+  await openAdvancedTools(dialog);
   await btn(dialog, "AI 补丁精修").click();
   const limitRegion = dialog.getByRole("region", { name: "限色超限处理" });
   await expect(limitRegion).toContainText("新增颜色超出 12 色上限");
@@ -2939,4 +3015,361 @@ test("scan-accuracy-v2 AC-02 & AC-05 (P3-01): auto-count residual gate preserves
   await saved(p);
   const [work] = (await db(p)).works;
   expect(work.grid[0]).toBe(Object.keys(palette).indexOf("H1"));
+});
+
+// --- ai-step-pipeline v1 acceptance suite (AC-04, AC-05 & AC-06) ------------
+
+test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live step streaming, 0ms cluster 1-click recolor, manual lock guard, degraded preservation & 390px zero overflow", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 390, height: 844 });
+  let pipelineCalls = 0;
+
+  await p.route("**/api/studio/*", async (r) => {
+    const name = r.request().url().split("/").at(-1);
+    if (name === "options") {
+      return r.fulfill({
+        json: {
+          services: ["DeepSeek", "Volcengine"],
+          providers: [DEEPSEEK_PROVIDER, VOLCENGINE_PROVIDER],
+        },
+      });
+    }
+    if (name === "test") {
+      const payload = r.request().postDataJSON();
+      const isPure = payload?.service === "DeepSeek" || !payload?.model;
+      return r.fulfill({
+        json: {
+          token: "mock-pipe-token",
+          capabilities: isPure ? VISION_ONLY_CAPS : EDIT_CAPS,
+          visionModel:
+            payload?.service === "DeepSeek"
+              ? "deepseek-flash"
+              : "deepseek-v4-1-flash-261214",
+          model: isPure ? "" : payload?.model || "doubao-seededit-3-0-i2i-250628",
+        },
+      });
+    }
+    return r.fulfill({ json: { ok: true } });
+  });
+
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  let dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+
+  // AC-05: DeepSeek hides optional image model fold completely; Volcengine collapses it by default
+  await expect(config.locator(".ai-optional-cleanse5")).toHaveCount(0);
+  await config.getByLabel("服务商").selectOption("Volcengine");
+  await expect(config.locator(".ai-optional-cleanse5")).toHaveCount(1);
+  await expect(config.locator(".ai-optional-cleanse5")).not.toHaveAttribute(
+    "open",
+    "",
+  );
+  let over = await overflowOf(config);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+
+  // Switch back to pure-vision DeepSeek and connect in 1 click
+  await config.getByLabel("服务商").selectOption("DeepSeek");
+  await connectInConfig(config, "sk-pipe-e2e-secret-999");
+  await btn(config, "关闭").click();
+  await btn(dialog, "关闭").click();
+
+  dialog = await scanBoard(p);
+
+  // Single primary CTA `AI 深度还原` is enabled even for pure-vision DeepSeek; legacy tools stay collapsed
+  await expect(btn(dialog, "AI 深度还原")).toBeEnabled();
+  await expect(btn(dialog, "AI 深度还原")).toHaveClass(/solid5/);
+  await expect(dialog.locator(".scan-advanced-tools")).not.toHaveAttribute(
+    "open",
+    "",
+  );
+
+  // Calibrate cell 0 as manual erase (-1) and cell 1 as H1 white anchor -> must survive pipeline AND cluster recolor!
+  const H1_ID = Object.keys(palette).indexOf("H1");
+  const G1_ID = Object.keys(palette).indexOf("G1");
+  await dialog.getByRole("button", { name: /^点格擦空/ }).click();
+  await dialog.locator(".scan-grid > span").nth(0).click();
+  await btn(dialog, "指认白豆 H1").click();
+  await dialog.locator(".scan-grid > span").nth(1).click();
+  await btn(dialog, "指认白豆 H1").click();
+
+  // Dismiss confirmation -> zero pipeline requests
+  p.once("dialog", (d) => d.dismiss());
+  await btn(dialog, "AI 深度还原").click();
+  await p.waitForTimeout(80);
+  expect(pipelineCalls).toBe(0);
+
+  // Install controlled streaming NDJSON fetch interceptor to verify live step progression
+  const cluster1Cells = [];
+  const pipeGrid = new Array(64).fill(-1);
+  pipeGrid[1] = H1_ID;
+  for (let i = 8; i < 40; i++) {
+    pipeGrid[i] = F5_ID;
+    cluster1Cells.push(i);
+  }
+  for (let i = 40; i < 56; i++) {
+    pipeGrid[i] = BLACK_ID;
+  }
+
+  await p.evaluate(
+    ({ pipeGrid, cluster1Cells, f5Hex, blackHex }) => {
+      const origFetch = window.fetch;
+      window.__pipeCount = 0;
+      window.fetch = async (url, init) => {
+        if (!String(url).endsWith("/api/studio/pipeline")) {
+          return origFetch(url, init);
+        }
+        window.__pipeCount++;
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            window.__pushPipeLine = (obj) => {
+              controller.enqueue(enc.encode(JSON.stringify(obj) + "\n"));
+            };
+            window.__finishPipe = () => controller.close();
+          },
+        });
+        window.__pipeReady?.();
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/x-ndjson; charset=utf-8" },
+        });
+      };
+      window.__pipeFixture = { pipeGrid, cluster1Cells, f5Hex, blackHex };
+    },
+    {
+      pipeGrid,
+      cluster1Cells,
+      f5Hex: palette.F5,
+      blackHex: palette.H7,
+    },
+  );
+
+  acceptDialogs(p);
+  await p.evaluate(() => {
+    window.__waitPipe = new Promise((r) => {
+      window.__pipeReady = r;
+    });
+  });
+  await btn(dialog, "AI 深度还原").click();
+  await p.evaluate(() => window.__waitPipe);
+
+  // Push Step 1 running -> verify stage loader updates live to `Step 1/4 识别主体与手影干扰区…`
+  await p.evaluate(() => {
+    window.__pushPipeLine({
+      type: "step",
+      step: {
+        id: "triage",
+        index: 1,
+        total: 5,
+        label: "识别主体与手影干扰区",
+        status: "running",
+        summary: "正在分析…",
+        ms: 0,
+      },
+    });
+  });
+  const loader = dialog.locator('[data-fx-loader="active"]');
+  await expect(loader).toContainText("Step 1/4 识别主体与手影干扰区…");
+
+  // Push Step 4 running (index 4 -> mapped to Step 3/4 for pure-vision!)
+  await p.evaluate(() => {
+    window.__pushPipeLine({
+      type: "step",
+      step: {
+        id: "triage",
+        index: 1,
+        total: 5,
+        label: "识别主体与手影干扰区",
+        status: "done",
+        summary: "检出 1 处手影",
+        ms: 1200,
+      },
+    });
+    window.__pushPipeLine({
+      type: "step",
+      step: {
+        id: "cleanse",
+        index: 2,
+        total: 5,
+        label: "原位光学去反光净化",
+        status: "skipped",
+        summary: "纯视觉直通",
+        ms: 0,
+      },
+    });
+    window.__pushPipeLine({
+      type: "step",
+      step: {
+        id: "workbench",
+        index: 3,
+        total: 5,
+        label: "亚像素锁格与同屏比色台",
+        status: "done",
+        summary: "凝聚 2 个色簇",
+        ms: 48,
+      },
+    });
+    window.__pushPipeLine({
+      type: "step",
+      step: {
+        id: "palette_unify",
+        index: 4,
+        total: 5,
+        label: "同屏比色卡合簇定色",
+        status: "running",
+        summary: "正在比色…",
+        ms: 0,
+      },
+    });
+  });
+  await expect(loader).toContainText("Step 3/4 同屏比色卡合簇定色…");
+
+  // Push degraded Step 5 + final result -> preserves Step 4 unified clusters & shows warning
+  await p.evaluate(() => {
+    const fx = window.__pipeFixture;
+    const steps = [
+      {
+        id: "triage",
+        index: 1,
+        total: 5,
+        label: "识别主体与手影干扰区",
+        status: "done",
+        summary: "检出 1 处手影",
+        ms: 1200,
+      },
+      {
+        id: "cleanse",
+        index: 2,
+        total: 5,
+        label: "原位光学去反光净化",
+        status: "skipped",
+        summary: "纯视觉直通",
+        ms: 0,
+      },
+      {
+        id: "workbench",
+        index: 3,
+        total: 5,
+        label: "亚像素锁格与同屏比色台",
+        status: "done",
+        summary: "凝聚 2 个色簇",
+        ms: 48,
+      },
+      {
+        id: "palette_unify",
+        index: 4,
+        total: 5,
+        label: "同屏比色卡合簇定色",
+        status: "done",
+        summary: "合并 1 组阴影同色簇",
+        ms: 2100,
+      },
+      {
+        id: "micro_repair",
+        index: 5,
+        total: 5,
+        label: "微距切片精修五官细节",
+        status: "degraded",
+        summary: "微距限流跳过，已完整保住前序合簇定色成果",
+        ms: 300,
+      },
+    ];
+    window.__pushPipeLine({
+      type: "result",
+      ok: true,
+      degraded: true,
+      partialWarning: "微距精修部分跳过（请求过于频繁），已完整保住前序合簇定色成果",
+      cols: 8,
+      rows: 8,
+      grid: fx.pipeGrid,
+      confirmedPaletteIds: [
+        fx.pipeGrid[8],
+        fx.pipeGrid[40],
+        fx.pipeGrid[1],
+      ],
+      clusters: [
+        {
+          clusterId: 1,
+          mardCode: "F5",
+          paletteId: fx.pipeGrid[8],
+          hex: fx.f5Hex,
+          cellCount: fx.cluster1Cells.length,
+          cellIndices: fx.cluster1Cells,
+          topCandidates: ["F5", "G1", "A12", "F15", "H1"],
+          mergedFrom: [1, 3],
+        },
+        {
+          clusterId: 2,
+          mardCode: "H7",
+          paletteId: fx.pipeGrid[40],
+          hex: fx.blackHex,
+          cellCount: 16,
+          cellIndices: Array.from({ length: 16 }, (_, k) => 40 + k),
+          topCandidates: ["H7", "H6"],
+          mergedFrom: [2],
+        },
+      ],
+      stats: {
+        ignoredCellsCleared: 4,
+        mergedClusterGroups: 1,
+        recoloredClusters: 1,
+        microPatchedCells: 0,
+        scoreBefore: 72,
+        scoreAfter: 91,
+      },
+      steps,
+      summary: "已剔除 4 格边缘干扰、合并 1 组阴影同色区",
+    });
+    window.__finishPipe();
+  });
+
+  await expect(dialog.locator('[data-fx-loader="active"]')).toHaveCount(0);
+  await expect(dialog.locator(".scan-stats")).toContainText("AI 深度还原后");
+  await expect(
+    dialog.getByRole("status", { name: "AI 流水线节点进度" }),
+  ).toContainText("已完整保住前序合簇定色成果");
+  pipelineCalls = await p.evaluate(() => window.__pipeCount);
+  expect(pipelineCalls).toBe(1);
+
+  // AC-05: 0ms One-Click Cluster Recolor (`色簇一键换色`) swaps Cluster #1 from F5 -> G1 with 0 network calls!
+  const recolorRegion = dialog.getByRole("region", { name: "色簇一键换色" });
+  await expect(recolorRegion).toBeVisible();
+  await recolorRegion.getByRole("button", { name: "换色簇 #1 F5" }).click();
+  await recolorRegion
+    .getByRole("button", { name: "将色簇 #1 换为 G1" })
+    .click();
+
+  await expect(
+    recolorRegion.getByRole("button", { name: "换色簇 #1 G1" }),
+  ).toBeVisible();
+  expect(await p.evaluate(() => window.__pipeCount)).toBe(1); // ZERO extra network calls!
+
+  // Check 390x844 layout has zero horizontal overflow with trace + cluster picker rendered
+  over = await overflowOf(dialog);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+
+  // Step-by-step undo: undo cluster recolor (G1 -> F5), then redo or commit to verify manual locks
+  await btn(dialog, "撤销修图").click();
+  await expect(
+    recolorRegion.getByRole("button", { name: "换色簇 #1 F5" }),
+  ).toBeVisible();
+
+  // Re-apply G1 swap and commit to verify cell 0 (-1), cell 1 (H1), and cluster #1 (G1) in saved work
+  await recolorRegion.getByRole("button", { name: "换色簇 #1 F5" }).click();
+  await recolorRegion
+    .getByRole("button", { name: "将色簇 #1 换为 G1" })
+    .click();
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid[0]).toBe(-1);
+  expect(work.grid[1]).toBe(H1_ID);
+  expect(work.grid[8]).toBe(G1_ID);
+  expect(work.grid[40]).toBe(BLACK_ID);
 });

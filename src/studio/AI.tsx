@@ -281,6 +281,57 @@ export function computeCapabilityBadges(input: {
   return [visionBadge, patchBadge, redrawBadge];
 }
 
+export type PipelineStepStatus =
+  | "running"
+  | "done"
+  | "skipped"
+  | "fallback"
+  | "degraded";
+
+export type PipelineStepState = {
+  id: "triage" | "cleanse" | "workbench" | "palette_unify" | "micro_repair";
+  index: number;
+  total: number;
+  label: string;
+  status: PipelineStepStatus;
+  summary: string;
+  ms: number;
+};
+
+export type PipelineClusterItem = {
+  clusterId: number;
+  mardCode: string;
+  paletteId: number;
+  hex: string;
+  cellCount: number;
+  cellIndices: number[];
+  topCandidates: string[];
+  mergedFrom: number[];
+};
+
+export type PipelineResultDoc = {
+  type?: "result";
+  ok: boolean;
+  degraded: boolean;
+  partialWarning: string;
+  cols: number;
+  rows: number;
+  grid: number[];
+  confirmedPaletteIds: number[];
+  clusters: PipelineClusterItem[];
+  analysis?: Record<string, unknown>;
+  stats: {
+    ignoredCellsCleared: number;
+    mergedClusterGroups: number;
+    recoloredClusters: number;
+    microPatchedCells: number;
+    scoreBefore: number;
+    scoreAfter: number;
+  };
+  steps: PipelineStepState[];
+  summary: string;
+};
+
 export async function callAI(
   action: string,
   body: unknown,
@@ -304,7 +355,10 @@ export async function callAI(
   });
   if (
     res.status === 401 &&
-    (action === "analyze" || action === "generate" || action === "patch") &&
+    (action === "analyze" ||
+      action === "generate" ||
+      action === "patch" ||
+      action === "pipeline") &&
     !signal?.aborted &&
     token &&
     session.token === token &&
@@ -329,6 +383,119 @@ export async function callAI(
     session.imageVerified = true;
   }
   return doc;
+}
+
+export async function callPipelineAI(
+  body: Record<string, unknown>,
+  options: {
+    signal?: AbortSignal;
+    expectedEpoch?: number;
+    onStep?: (step: PipelineStepState) => void;
+  } = {},
+): Promise<PipelineResultDoc> {
+  if (!canConfigureAI) throw Error("此预览仅支持本机演示");
+  const { signal, expectedEpoch, onStep } = options;
+  if (expectedEpoch !== undefined && expectedEpoch !== sessionEpoch) {
+    throw Error("服务连接已变更，请重新确认后再生成");
+  }
+  const token = session.token;
+  const epoch = sessionEpoch;
+  const res = await fetch("/api/studio/pipeline", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Douge": "studio",
+      "X-Studio-Session": token,
+    },
+    body: JSON.stringify({ ...body, stream: true }),
+    signal,
+  });
+
+  const handle401 = () => {
+    if (
+      !signal?.aborted &&
+      token &&
+      session.token === token &&
+      sessionEpoch === epoch
+    ) {
+      session.token = "";
+      session.imageVerified = false;
+      sessionChanged(true);
+    }
+  };
+
+  if (res.status === 401) {
+    handle401();
+    throw Error("AI 会话已失效，请重新连接");
+  }
+
+  const contentType = res.headers.get("content-type") || "";
+  if (contentType.includes("application/x-ndjson") && res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let finalDoc: PipelineResultDoc | null = null;
+
+    const handleLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      const evt = JSON.parse(line) as
+        | { type: "step"; step: PipelineStepState }
+        | { type: "error"; status?: number; error?: string }
+        | PipelineResultDoc;
+      if (evt.type === "step" && "step" in evt && evt.step) {
+        onStep?.(evt.step);
+      } else if (evt.type === "error") {
+        if ("status" in evt && evt.status === 401) handle401();
+        throw Error(("error" in evt && evt.error) || "AI 深度还原失败");
+      } else if ("grid" in evt && Array.isArray(evt.grid)) {
+        finalDoc = evt;
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          handleLine(line);
+          nl = buffer.indexOf("\n");
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) handleLine(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (!finalDoc) {
+      throw Error("AI 深度还原连接中断，已保留当前豆稿");
+    }
+    const resolvedDoc: PipelineResultDoc = finalDoc;
+    if (
+      token &&
+      session.token === token &&
+      sessionEpoch === epoch &&
+      resolvedDoc.steps?.some((s) => s.id === "cleanse" && s.status === "done")
+    ) {
+      session.imageVerified = true;
+    }
+    return resolvedDoc;
+  }
+
+  if (!contentType.includes("application/json")) {
+    throw Error(classifyNonJsonGatewayError(res.status));
+  }
+  const doc = await res.json();
+  if (!res.ok) throw Error(doc.error || "AI 深度还原失败");
+  if (Array.isArray(doc.steps)) {
+    for (const s of doc.steps as PipelineStepState[]) onStep?.(s);
+  }
+  return doc as PipelineResultDoc;
 }
 
 export const currentAIService = () => ({
@@ -392,6 +559,7 @@ export function AI({ close }: { close: () => void }) {
     [service, V] = useState(session.service),
     [model, M] = useState(session.model),
     [visionModel, VM] = useState(session.visionModel),
+    [cleanseTouched, CT] = useState(false),
     [reveal, R] = useState(false),
     [msg, N] = useState(""),
     [busy, B] = useState(false);
@@ -459,6 +627,7 @@ export function AI({ close }: { close: () => void }) {
               service,
               model: activeProvider?.visionOnly ? "" : model,
               visionModel: visionModel.trim() || undefined,
+              allowVisionFallback: !cleanseTouched,
               key: secret,
             }
           : {},
@@ -564,6 +733,7 @@ export function AI({ close }: { close: () => void }) {
                 onChange={(e) => {
                   const nextId = e.target.value;
                   V(nextId);
+                  CT(false);
                   const found = providers.find((p) => p.id === nextId);
                   if (found) {
                     M(found.visionOnly ? "" : found.defaultModel);
@@ -604,7 +774,7 @@ export function AI({ close }: { close: () => void }) {
                 role="group"
                 aria-label="视觉分析模型配置"
               >
-                <b>视觉分析模型（主 · 看图识别 / 局部补丁修正）</b>
+                <b>多模态视觉模型（主脑 · 完整激活 AI 深度还原流水线）</b>
                 {activeProvider.visionModels &&
                   activeProvider.visionModels.length > 0 && (
                     <div
@@ -636,45 +806,65 @@ export function AI({ close }: { close: () => void }) {
             )}
             {activeProvider?.visionOnly ? (
               <p className="scan-hint">
-                纯视觉分析服务：仅支持 AI 智能识别与局部补丁精修，不提供图像生成接口
+                纯视觉分析服务：已支持完整 AI 深度还原流水线、智能识格与补丁精修，无需配置生图模型
               </p>
             ) : (
               activeProvider && (
-                <div
-                  className="stack5 ai-field-group5"
-                  role="group"
-                  aria-label="图像重绘模型配置"
+                <details
+                  className="ai-optional-cleanse5"
+                  onToggle={() => CT(true)}
                 >
-                  <b>图像重绘模型（可选增强 · 整图重绘）</b>
-                  <div className="flow5" role="group" aria-label="预设模型">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      aria-pressed={model.trim() === ""}
-                      onClick={() => M("")}
-                    >
-                      仅视觉分析（不启用重绘）
-                    </button>
-                    {activeProvider.models.map((m) => (
+                  <summary>
+                    高级可选：配置重度反光/糊图光学净化模型
+                    {model.trim()
+                      ? `（默认关联 ${model}）`
+                      : "（当前仅用视觉模型）"}
+                  </summary>
+                  <div
+                    className="stack5 ai-field-group5 ai-optional-cleanse-body5"
+                    role="group"
+                    aria-label="图像重绘模型配置"
+                  >
+                    <b>前置光学去反光/去阴影图像模型（可选增强）</b>
+                    <div className="flow5" role="group" aria-label="预设模型">
                       <button
-                        key={m.id}
                         type="button"
                         disabled={busy}
-                        aria-pressed={model === m.id}
-                        onClick={() => M(m.id)}
+                        aria-pressed={model.trim() === ""}
+                        onClick={() => {
+                          CT(true);
+                          M("");
+                        }}
                       >
-                        {m.label}
+                        仅视觉分析（不启用重绘）
                       </button>
-                    ))}
+                      {activeProvider.models.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          disabled={busy}
+                          aria-pressed={model === m.id}
+                          onClick={() => {
+                            CT(true);
+                            M(m.id);
+                          }}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      disabled={busy || activeProvider?.allowCustomModel === false}
+                      aria-label="模型"
+                      value={model}
+                      onChange={(e) => {
+                        CT(true);
+                        M(e.target.value);
+                      }}
+                      placeholder="选填：图像编辑模型 ID 或 ep- 接入点，未开通可点「仅视觉分析」或留空"
+                    />
                   </div>
-                  <input
-                    disabled={busy || activeProvider?.allowCustomModel === false}
-                    aria-label="模型"
-                    value={model}
-                    onChange={(e) => M(e.target.value)}
-                    placeholder="选填：图像重绘模型 ID 或 ep- 接入点，未开通可点「仅视觉分析」或留空"
-                  />
-                </div>
+                </details>
               )
             )}
             <small>

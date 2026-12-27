@@ -142,9 +142,16 @@ test("allowlisted HTTPS origin with matching Host passes, unlisted or mismatched
   });
   assert.equal(mixed.status, 403);
 
-  // All five studio actions (options, test, analyze, patch, generate) share the
+  // All six studio actions (options, test, analyze, patch, pipeline, generate) share the
   // exact same public-origin allowlist gate and security response headers.
-  for (const action of ["options", "test", "analyze", "patch", "generate"]) {
+  for (const action of [
+    "options",
+    "test",
+    "analyze",
+    "patch",
+    "pipeline",
+    "generate",
+  ]) {
     const blocked = await request(port, {
       path: `/api/studio/${action}`,
       headers: studioHeaders(

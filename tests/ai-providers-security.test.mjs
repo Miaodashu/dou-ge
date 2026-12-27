@@ -2281,3 +2281,73 @@ test("scan-guard AC-04: leading bracket/brace chatter is skipped cleanly and dua
     assert.ok(rightPx[0] > rightPx[2] + 90, "right half must preserve Image 2 pixels");
   }
 });
+
+test("AC-06: POST /api/studio/pipeline enforces confirm, SVG/pixel-bomb guards, cross-origin 403, and secret redaction", async (t) => {
+  const pngBytes = makeRealPng(16, 16);
+  const warpedImage = "data:image/png;base64," + pngBytes.toString("base64");
+  let leakKey = "";
+
+  const args = await startStudio(async (_url, init = {}) => {
+    if (init.method === "GET") return Response.json({ data: [] });
+    if (leakKey) throw new Error("upstream leaked Bearer " + leakKey);
+    return Response.json({
+      choices: [{ message: { content: '{"confidence":0.8}' } }],
+    });
+  });
+  t.after(() => args.server.close());
+
+  const ds = await args.call("test", {
+    service: "DeepSeek",
+    model: "",
+    visionModel: "deepseek-flash",
+    key: "sk-pipe-sec-secret-999",
+  });
+  assert.equal(ds.status, 200);
+
+  // 1. Missing confirm -> 400
+  const noConfirm = await args.call(
+    "pipeline",
+    { cols: 8, rows: 8, warpedImage },
+    ds.doc.token,
+  );
+  assert.equal(noConfirm.status, 400);
+
+  // 2. SVG smuggling -> 400
+  const svgSmuggle = await args.call(
+    "pipeline",
+    {
+      confirm: true,
+      cols: 8,
+      rows: 8,
+      warpedImage:
+        "data:image/png;base64," +
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString("base64"),
+    },
+    ds.doc.token,
+  );
+  assert.equal(svgSmuggle.status, 400);
+
+  // 3. Cross-origin -> 403
+  const cross = await fetch(args.origin + "/api/studio/pipeline", {
+    method: "POST",
+    headers: {
+      Origin: "https://evil.example.org",
+      "X-Douge": "studio",
+      "Content-Type": "application/json",
+      "X-Studio-Session": ds.doc.token,
+    },
+    body: JSON.stringify({ confirm: true, cols: 8, rows: 8, warpedImage }),
+  });
+  assert.equal(cross.status, 403);
+
+  // 4. Secret redaction on complete pipeline failure
+  leakKey = "sk-pipe-sec-secret-999";
+  const failed = await args.call(
+    "pipeline",
+    { confirm: true, cols: 8, rows: 8, warpedImage },
+    ds.doc.token,
+  );
+  leakKey = "";
+  assert.equal(failed.status, 502);
+  assert.ok(!JSON.stringify(failed.doc).includes("sk-pipe-sec-secret-999"));
+});

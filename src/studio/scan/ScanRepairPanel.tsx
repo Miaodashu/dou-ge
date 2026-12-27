@@ -1,3 +1,6 @@
+import { useEffect, useState } from "react";
+import { paletteCodes, paletteHex } from "../../algorithm/color";
+import type { PipelineClusterItem, PipelineStepState } from "../AI";
 import type { RepairOutcome, RepairScope } from "../scan-repair-ai";
 import { externalSpell } from "../prompt-registry";
 import { BeamAction, BeamPanel } from "../fx";
@@ -9,6 +12,7 @@ export function ScanRepairPanel({
   rows,
   analyzing,
   patching,
+  pipelining = false,
   busy,
   canCancel,
   hasWarp,
@@ -26,6 +30,12 @@ export function ScanRepairPanel({
   connected,
   repairError,
   setRepairError,
+  pipelineSteps = [],
+  pipelineSummary = "",
+  pipelineWarning = "",
+  pipelineClusters = [],
+  onRecolorCluster,
+  runPipeline,
   runAnalyze,
   runPatch,
   invalidate,
@@ -44,11 +54,12 @@ export function ScanRepairPanel({
   rows: number;
   analyzing: boolean;
   patching: boolean;
+  pipelining?: boolean;
   busy: boolean;
   canCancel: boolean;
   hasWarp: boolean;
   repaired: RepairOutcome | null;
-  repairKind: "ai" | "ai_patch" | "local" | null;
+  repairKind: "ai_pipeline" | "ai" | "ai_patch" | "local" | null;
   repairDepth?: number;
   repairScope: RepairScope;
   setRepairScope: (scope: RepairScope) => void;
@@ -61,6 +72,12 @@ export function ScanRepairPanel({
   connected: boolean;
   repairError: string;
   setRepairError: (error: string) => void;
+  pipelineSteps?: readonly PipelineStepState[];
+  pipelineSummary?: string;
+  pipelineWarning?: string;
+  pipelineClusters?: readonly PipelineClusterItem[];
+  onRecolorCluster?: (clusterId: number, nextCode: string) => void;
+  runPipeline?: () => void;
   runAnalyze: () => void;
   runPatch: () => void;
   invalidate: () => void;
@@ -75,8 +92,31 @@ export function ScanRepairPanel({
   setExternalImportMode?: (mode: ExternalImportMode) => void;
   importExternalChart: (file?: File) => void;
 }) {
-  const anyWorking = analyzing || patching || busy || externalBusy;
+  const anyWorking = analyzing || patching || pipelining || busy || externalBusy;
   const spellText = externalSpell("repair", cols, rows, confirmedColorLabels);
+  const [selectedClusterId, setSelectedClusterId] = useState<number | null>(null);
+  const [customClusterCode, setCustomClusterCode] = useState("H7");
+
+  useEffect(() => {
+    setSelectedClusterId(null);
+  }, [repaired]);
+
+  const activeCluster =
+    pipelineClusters.find((c) => c.clusterId === selectedClusterId) ?? null;
+
+  const statusSymbol = (st: PipelineStepState["status"]) => {
+    switch (st) {
+      case "done":
+        return "✓";
+      case "running":
+        return "●";
+      case "skipped":
+        return "↷";
+      case "fallback":
+      case "degraded":
+        return "!";
+    }
+  };
 
   return (
     <>
@@ -89,54 +129,7 @@ export function ScanRepairPanel({
         className="scan-repair-panel-wrap"
       >
         <div className="scan-repair-card">
-          <div className="scan-row scan-scope-row">
-            <span className="scan-scope-label">精修范围</span>
-            <div className="scan-chips" role="group" aria-label="精修范围">
-              <button
-                type="button"
-                aria-pressed={repairScope === "local_guarded"}
-                disabled={anyWorking}
-                onClick={() => setRepairScope("local_guarded")}
-              >
-                局部受控精修
-              </button>
-              <button
-                type="button"
-                aria-pressed={repairScope === "full_redraw"}
-                disabled={anyWorking}
-                onClick={() => setRepairScope("full_redraw")}
-              >
-                全图重绘
-              </button>
-            </div>
-            <span className="scan-hint">
-              {repairScope === "local_guarded"
-                ? `锁定高置信格 · 连同周围一起检查 ${suspectCount} 格`
-                : "允许整盘重排（人工锁定的空位与色号仍保持不变）"}
-            </span>
-          </div>
-
           <div className="scan-repair">
-            <button
-              type="button"
-              className="line5"
-              onClick={runAnalyze}
-              disabled={anyWorking}
-            >
-              {analyzing ? "视觉分析中…" : "AI 视觉精校"}
-            </button>
-            {analyzing && (
-              <button type="button" className="line5" onClick={invalidate}>
-                取消分析
-              </button>
-            )}
-            <button
-              type="button"
-              className="line5"
-              onClick={runLocalRepair}
-            >
-              本机结构修补
-            </button>
             <BeamAction
               active={Boolean(
                 connected && !patchDisabledReason && hasWarp && !anyWorking,
@@ -148,31 +141,25 @@ export function ScanRepairPanel({
                 className={
                   connected && !patchDisabledReason ? "solid5" : "line5"
                 }
-                onClick={runPatch}
+                onClick={runPipeline ?? runPatch}
                 disabled={anyWorking || !hasWarp || !!patchDisabledReason}
                 title={patchDisabledReason || undefined}
               >
-                {patching
-                  ? "补丁精修中…"
-                  : repaired && repairKind === "ai_patch"
-                    ? "再补一次"
-                    : "AI 补丁精修"}
+                {pipelining
+                  ? "深度还原中…"
+                  : repaired && repairKind === "ai_pipeline"
+                    ? "重新深度还原"
+                    : "AI 深度还原"}
               </button>
             </BeamAction>
             <button
               type="button"
               className="line5"
-              onClick={runRepair}
-              disabled={anyWorking || !hasWarp || !!repairDisabledReason}
-              title={repairDisabledReason || undefined}
+              onClick={runLocalRepair}
             >
-              {busy
-                ? "AI 修图中…"
-                : repaired && repairKind === "ai"
-                  ? "再修一次"
-                  : "AI 修图"}
+              本机结构修补
             </button>
-            {(busy || patching || externalBusy) && canCancel && (
+            {(busy || patching || pipelining || externalBusy) && canCancel && (
               <button
                 type="button"
                 className="line5"
@@ -197,23 +184,241 @@ export function ScanRepairPanel({
               </>
             )}
             <span className="scan-hint">
-              {repaired && repairKind === "ai_patch"
-                ? `已按 AI 语义补丁精确修正 ${repaired.changedCells.length} 格（0 几何漂移）；调灵敏度会退回本地结果`
-                : visionOnlySession
-                  ? hasAnalysis
-                    ? "当前连接为纯视觉模型，已完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"
-                    : "当前连接为纯视觉模型，可点击「AI 视觉精校」完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"
-                  : repairDisabledReason && connected
-                    ? repairDisabledReason
-                    : repaired
-                      ? repairKind === "local"
-                        ? "已在本机补洞、折叠近色；不联网，可随时撤销"
-                        : repaired.fellBack
-                          ? "AI 结果不如当前稿，已保留当前豆稿；可再试一次"
-                          : `已按导入或 AI 结果更新 ${repaired.changedCells.length} 格${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
-                      : "推荐「AI 补丁精修」（零漂移秒回）；「本机结构修补」免费离线"}
+              {repaired && repairKind === "ai_pipeline"
+                ? `${pipelineSummary || `已完成多节点深度还原（修正 ${repaired.changedCells.length} 格）`}；调灵敏度会退回本地结果`
+                : repaired && repairKind === "ai_patch"
+                  ? `已按 AI 语义补丁精确修正 ${repaired.changedCells.length} 格（0 几何漂移）；调灵敏度会退回本地结果`
+                  : repaired
+                    ? repairKind === "local"
+                      ? "已在本机补洞、折叠近色；不联网，可随时撤销"
+                      : repaired.fellBack
+                        ? "AI 结果不如当前稿，已保留当前豆稿；可再试一次"
+                        : `已按导入或 AI 结果更新 ${repaired.changedCells.length} 格${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
+                    : "一键自动完成「去手影异物 → 同屏 MARD 比色合簇 → 微距修五官」；「本机结构修补」免费离线"}
             </span>
           </div>
+
+          {(pipelining || pipelineSteps.length > 0) && (
+            <div
+              className="scan-pipeline-trace"
+              role="status"
+              aria-label="AI 流水线节点进度"
+            >
+              <div className="scan-pipeline-steps">
+                {pipelineSteps.map((st) => (
+                  <span
+                    key={st.id}
+                    className={`scan-step-pill is-${st.status}`}
+                    data-step-id={st.id}
+                    data-step-status={st.status}
+                    title={st.summary}
+                  >
+                    <b>
+                      {statusSymbol(st.status)} {st.label}
+                    </b>
+                    {st.ms > 0 && <small>{(st.ms / 1000).toFixed(1)}s</small>}
+                  </span>
+                ))}
+              </div>
+              {pipelineWarning && !pipelining && (
+                <p className="scan-pipeline-warn">{pipelineWarning}</p>
+              )}
+            </div>
+          )}
+
+          {!pipelining &&
+            repaired &&
+            repairKind === "ai_pipeline" &&
+            pipelineClusters.length > 0 &&
+            onRecolorCluster && (
+              <div
+                className="scan-cluster-recolor"
+                role="region"
+                aria-label="色簇一键换色"
+              >
+                <div className="scan-cluster-head">
+                  <strong>色簇一键换色</strong>
+                  <small>点击色簇秒换相邻标准色号（0 计费 · 支持撤销）</small>
+                </div>
+                <div className="scan-chips" role="group" aria-label="确认色簇列表">
+                  {pipelineClusters.slice(0, 20).map((cl) => {
+                    const isSel = activeCluster?.clusterId === cl.clusterId;
+                    return (
+                      <button
+                        key={cl.clusterId}
+                        type="button"
+                        className="scan-cluster-chip"
+                        aria-pressed={isSel}
+                        aria-label={`换色簇 #${cl.clusterId} ${cl.mardCode}`}
+                        onClick={() => {
+                          if (isSel) {
+                            setSelectedClusterId(null);
+                          } else {
+                            setSelectedClusterId(cl.clusterId);
+                            setCustomClusterCode(cl.mardCode);
+                          }
+                        }}
+                      >
+                        <i
+                          className="scan-palette-dot"
+                          style={{ background: cl.hex }}
+                          aria-hidden="true"
+                        />
+                        <span>
+                          #{cl.clusterId} {cl.mardCode}
+                        </span>
+                        <small>{cl.cellCount}颗</small>
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeCluster && (
+                  <div
+                    className="scan-cluster-picker"
+                    role="group"
+                    aria-label={`色簇 #${activeCluster.clusterId} 候选色号`}
+                  >
+                    <div className="scan-chips">
+                      {activeCluster.topCandidates.map((code) => {
+                        const pid = paletteCodes.indexOf(code);
+                        const hex = pid >= 0 ? paletteHex[pid] : "#888888";
+                        return (
+                          <button
+                            key={code}
+                            type="button"
+                            aria-pressed={code === activeCluster.mardCode}
+                            aria-label={`将色簇 #${activeCluster.clusterId} 换为 ${code}`}
+                            disabled={anyWorking}
+                            onClick={() => {
+                              setSelectedClusterId(null);
+                              onRecolorCluster(activeCluster.clusterId, code);
+                            }}
+                          >
+                            <i
+                              className="scan-palette-dot"
+                              style={{ background: hex }}
+                              aria-hidden="true"
+                            />
+                            <span>{code}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="scan-row">
+                      <select
+                        aria-label="色簇全色卡选择"
+                        value={customClusterCode}
+                        onChange={(e) => setCustomClusterCode(e.target.value)}
+                      >
+                        {paletteCodes.map((code) => (
+                          <option key={code} value={code}>
+                            {code}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="line5"
+                        disabled={anyWorking}
+                        onClick={() => {
+                          setSelectedClusterId(null);
+                          onRecolorCluster(
+                            activeCluster.clusterId,
+                            customClusterCode,
+                          );
+                        }}
+                      >
+                        整簇换为 {customClusterCode}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+          <details className="scan-advanced-tools">
+            <summary>高级单步工具（单步补丁 / 整图重绘 / 范围切换）</summary>
+            <div className="scan-advanced-body">
+              <div className="scan-row scan-scope-row">
+                <span className="scan-scope-label">精修范围</span>
+                <div className="scan-chips" role="group" aria-label="精修范围">
+                  <button
+                    type="button"
+                    aria-pressed={repairScope === "local_guarded"}
+                    disabled={anyWorking}
+                    onClick={() => setRepairScope("local_guarded")}
+                  >
+                    局部受控精修
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={repairScope === "full_redraw"}
+                    disabled={anyWorking}
+                    onClick={() => setRepairScope("full_redraw")}
+                  >
+                    全图重绘
+                  </button>
+                </div>
+                <span className="scan-hint">
+                  {repairScope === "local_guarded"
+                    ? `锁定高置信格 · 连同周围一起检查 ${suspectCount} 格`
+                    : "允许整盘重排（人工锁定的空位与色号仍保持不变）"}
+                </span>
+              </div>
+
+              <div className="scan-repair">
+                <button
+                  type="button"
+                  className="line5"
+                  onClick={runAnalyze}
+                  disabled={anyWorking}
+                >
+                  {analyzing ? "视觉分析中…" : "AI 视觉精校"}
+                </button>
+                {analyzing && (
+                  <button type="button" className="line5" onClick={invalidate}>
+                    取消分析
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="line5"
+                  onClick={runPatch}
+                  disabled={anyWorking || !hasWarp || !!patchDisabledReason}
+                  title={patchDisabledReason || undefined}
+                >
+                  {patching
+                    ? "补丁精修中…"
+                    : repaired && repairKind === "ai_patch"
+                      ? "再补一次"
+                      : "AI 补丁精修"}
+                </button>
+                <button
+                  type="button"
+                  className="line5"
+                  onClick={runRepair}
+                  disabled={anyWorking || !hasWarp || !!repairDisabledReason}
+                  title={repairDisabledReason || undefined}
+                >
+                  {busy
+                    ? "AI 修图中…"
+                    : repaired && repairKind === "ai"
+                      ? "再修一次"
+                      : "AI 修图"}
+                </button>
+                {visionOnlySession && (
+                  <span className="scan-hint">
+                    {hasAnalysis
+                      ? "当前连接为纯视觉模型，已完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"
+                      : "当前连接为纯视觉模型，可点击「AI 视觉精校」完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"}
+                  </span>
+                )}
+                {!visionOnlySession && repairDisabledReason && connected && (
+                  <span className="scan-hint">{repairDisabledReason}</span>
+                )}
+              </div>
+            </div>
+          </details>
         </div>
       </BeamPanel>
       {repairError && (
