@@ -79,6 +79,7 @@ let session = {
   visionModel: "gpt-4o-mini",
   token: "",
   capabilities: defaultCapabilities("gpt-image-1"),
+  imageVerified: false,
 };
 
 // Monotonic generation counter for the connected provider session. A request
@@ -89,7 +90,9 @@ let sessionEpoch = 0;
 const sessionListeners = new Set<(expired: boolean) => void>();
 export function onAIServiceChange(listener: (expired: boolean) => void) {
   sessionListeners.add(listener);
-  return () => { sessionListeners.delete(listener); };
+  return () => {
+    sessionListeners.delete(listener);
+  };
 }
 function sessionChanged(expired = false) {
   sessionEpoch++;
@@ -99,8 +102,184 @@ function sessionChanged(expired = false) {
 // Production builds serve /api/studio through server/serve.mjs and enforce the
 // origin allowlist server-side, so the UI stays available on the public HTTPS
 // domain. Static-preview builds still hide the configuration entry.
-export const canConfigureAI =
-  import.meta.env.VITE_DOUGE_STATIC_PREVIEW !== "1";
+const staticPreviewEnv =
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+    ?.VITE_DOUGE_STATIC_PREVIEW === "1";
+export const canConfigureAI = !staticPreviewEnv;
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const clean = String(hostname ?? "")
+    .trim()
+    .toLowerCase();
+  return (
+    clean === "127.0.0.1" ||
+    clean === "localhost" ||
+    clean === "::1" ||
+    clean === "[::1]" ||
+    clean.endsWith(".localhost")
+  );
+}
+
+export type DeploymentPrivacyInfo = {
+  mode: "static_preview" | "loopback" | "public_https";
+  aiDialogCopy: string;
+  uploadStepCopy: string;
+  settingsCopy: string;
+};
+
+export function describeDeploymentPrivacy(
+  hostname = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1",
+  isStaticPreview = !canConfigureAI,
+): DeploymentPrivacyInfo {
+  if (isStaticPreview) {
+    return {
+      mode: "static_preview",
+      aiDialogCopy:
+        "当前为静态预览环境，不接受 API Key，也不会上传任何照片或提示词；请直接使用离线识别。",
+      uploadStepCopy:
+        "当前为静态预览，自动数行列与离线识别完全在当前浏览器内完成，不会上传任何照片。",
+      settingsCopy:
+        "此处为静态预览，不接受 API Key，也不会外发照片或提示词。要连接 AI 服务，请运行完整服务端。",
+    };
+  }
+  if (isLoopbackHostname(hostname)) {
+    return {
+      mode: "loopback",
+      aiDialogCopy:
+        "仅在本机回环会话内存中使用密钥（有效期 30 分钟，不落盘，刷新页面需重连）。测试连接仅验证厂商与模型列表，不会自动发起收费生图。",
+      uploadStepCopy:
+        "离线识别与本机结构修补完全不联网；仅在确认调用 AI 时经本机回环网关发往所选模型服务商，照片与密钥均不落盘。",
+      settingsCopy:
+        "可选连接自己的多模态 AI 服务；离线识别完全留在浏览器本机，调用 AI 时经本机回环进程转发且密钥不落盘。",
+    };
+  }
+  return {
+    mode: "public_https",
+    aiDialogCopy:
+      "离线识别与本机修补完全留在当前浏览器；确认调用 AI 或测试连接时，照片/格图与密钥将经本站 HTTPS 网关转发至您所选的模型服务商（服务端仅内存暂存会话最多 30 分钟，不落盘存储照片或密钥）。",
+    uploadStepCopy:
+      "离线识别与本机结构修补完全在当前浏览器本地完成、不上传照片；仅在您确认调用 AI 时，照片或格图会经本站 HTTPS 网关转发至所选模型服务商（服务端不落盘保存照片与密钥）。",
+    settingsCopy:
+      "离线识别与本机结构修补完全留在当前浏览器；仅在您确认调用 AI 时，照片/格图与密钥会经本站 HTTPS 网关转发至所选模型服务商（服务端仅内存暂存会话，不落盘）。",
+  };
+}
+
+export function classifyNonJsonGatewayError(
+  status: number,
+  hostname = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1",
+): string {
+  if (status === 413) {
+    return "上传图片体积超出服务网关上限（HTTP 413），已保留当前豆稿，请裁剪图片后重试";
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return `服务网关或上游响应异常（HTTP ${status}），已保留当前豆稿，可稍后重试或继续使用离线识别`;
+  }
+  if (status === 403) {
+    return "当前访问域名未获 AI 网关授权（HTTP 403），已保留当前豆稿，可继续使用离线识别";
+  }
+  if (status >= 500) {
+    return `服务端响应异常（HTTP ${status}），已保留当前豆稿，可稍后重试或继续使用离线识别`;
+  }
+  if (isLoopbackHostname(hostname)) {
+    return "本机 AI 服务未就绪，请确认后端服务已启动，或继续使用离线识别";
+  }
+  return "当前站点未启用 AI 网关服务，已保留当前豆稿，可直接使用浏览器离线识别";
+}
+
+export function providerKeySourceHint(providerId: string): string {
+  switch (providerId) {
+    case "DeepSeek":
+      return "密钥来源：DeepSeek 开放平台（platform.deepseek.com）API Key，请勿混填火山方舟密钥";
+    case "Volcengine":
+      return "密钥来源：火山引擎方舟控制台（console.volcengine.com/ark）API Key；若仅开通视觉模型，请点下方「仅视觉分析（不启用重绘）」";
+    case "DashScope":
+      return "密钥来源：阿里云百炼控制台（bailian.console.aliyun.com）API Key";
+    case "OpenAI":
+      return "密钥来源：OpenAI Platform（platform.openai.com）API Key";
+    case "Gemini":
+      return "密钥来源：Google AI Studio（aistudio.google.com）API Key";
+    case "SiliconFlow":
+      return "密钥来源：硅基流动控制台（cloud.siliconflow.cn）API Key";
+    default:
+      return "密钥来源：请填入当前所选服务商对应的 API Key";
+  }
+}
+
+export type CapabilityBadge = {
+  id: "vision" | "patch" | "redraw";
+  title: string;
+  status: string;
+  tone: "ok" | "warn" | "off" | "pending";
+};
+
+export function computeCapabilityBadges(input: {
+  connected: boolean;
+  visionOnlyProvider: boolean;
+  model: string;
+  capabilities: AICapabilities;
+  imageVerified: boolean;
+}): CapabilityBadge[] {
+  const visionSupported = input.capabilities.visionAnalyze !== false;
+  const visionBadge: CapabilityBadge = !visionSupported
+    ? { id: "vision", title: "看图识别", status: "不支持", tone: "off" }
+    : input.connected
+      ? { id: "vision", title: "看图识别", status: "可用", tone: "ok" }
+      : { id: "vision", title: "看图识别", status: "待连接验证", tone: "pending" };
+
+  const patchBadge: CapabilityBadge = !visionSupported
+    ? { id: "patch", title: "局部补丁修正", status: "不支持", tone: "off" }
+    : input.connected
+      ? { id: "patch", title: "局部补丁修正", status: "可用", tone: "ok" }
+      : {
+          id: "patch",
+          title: "局部补丁修正",
+          status: "待连接验证",
+          tone: "pending",
+        };
+
+  let redrawBadge: CapabilityBadge;
+  if (input.visionOnlyProvider) {
+    redrawBadge = {
+      id: "redraw",
+      title: "整图重绘",
+      status: "不支持（纯视觉渠道）",
+      tone: "off",
+    };
+  } else if (
+    !input.model.trim() ||
+    input.capabilities.imageGenerate === false
+  ) {
+    redrawBadge = {
+      id: "redraw",
+      title: "整图重绘",
+      status: "未启用（仅视觉模式）",
+      tone: "off",
+    };
+  } else if (!input.capabilities.referenceImage) {
+    redrawBadge = {
+      id: "redraw",
+      title: "整图重绘",
+      status: "不支持参考图改绘",
+      tone: "warn",
+    };
+  } else if (input.connected && input.imageVerified) {
+    redrawBadge = {
+      id: "redraw",
+      title: "整图重绘",
+      status: "已验证可用",
+      tone: "ok",
+    };
+  } else {
+    redrawBadge = {
+      id: "redraw",
+      title: "整图重绘",
+      status: "未验证（需开通图像模型权限）",
+      tone: "warn",
+    };
+  }
+
+  return [visionBadge, patchBadge, redrawBadge];
+}
 
 export async function callAI(
   action: string,
@@ -123,16 +302,32 @@ export async function callAI(
     body: JSON.stringify(body),
     signal,
   });
-  if (res.status === 401 && (action === "analyze" || action === "generate" || action === "patch") &&
-      !signal?.aborted && token && session.token === token && sessionEpoch === epoch) {
+  if (
+    res.status === 401 &&
+    (action === "analyze" || action === "generate" || action === "patch") &&
+    !signal?.aborted &&
+    token &&
+    session.token === token &&
+    sessionEpoch === epoch
+  ) {
     session.token = "";
+    session.imageVerified = false;
     sessionChanged(true);
     throw Error("AI 会话已失效，请重新连接");
   }
-  if (!res.headers.get("content-type")?.includes("application/json"))
-    throw Error("本机 AI 服务不可用，可使用演示");
+  if (!res.headers.get("content-type")?.includes("application/json")) {
+    throw Error(classifyNonJsonGatewayError(res.status));
+  }
   const doc = await res.json();
   if (!res.ok) throw Error(doc.error || "连接失败");
+  if (
+    action === "generate" &&
+    token &&
+    session.token === token &&
+    sessionEpoch === epoch
+  ) {
+    session.imageVerified = true;
+  }
   return doc;
 }
 
@@ -143,6 +338,7 @@ export const currentAIService = () => ({
   model: session.model,
   visionModel: session.visionModel || session.model,
   capabilities: session.capabilities,
+  imageVerified: session.imageVerified,
   epoch: sessionEpoch,
 });
 
@@ -309,6 +505,7 @@ export function AI({ close }: { close: () => void }) {
           visionModel: resolvedVision,
           token: v.token,
           capabilities: caps,
+          imageVerified: false,
         };
         sessionChanged();
         M(resolvedModel);
@@ -317,6 +514,7 @@ export function AI({ close }: { close: () => void }) {
       }
       if (action === "clear") {
         session.token = "";
+        session.imageVerified = false;
         sessionChanged();
         N("连接已清除");
       }
@@ -327,9 +525,24 @@ export function AI({ close }: { close: () => void }) {
     }
   }
 
+  const privacy = describeDeploymentPrivacy();
+  const isConnectedSameSelection =
+    !!session.token &&
+    session.service === service &&
+    session.model === (activeProvider?.visionOnly ? "" : model) &&
+    session.visionModel ===
+      (visionModel.trim() || activeProvider?.defaultVisionModel || model);
+  const badges = computeCapabilityBadges({
+    connected: isConnectedSameSelection,
+    visionOnlyProvider: !!activeProvider?.visionOnly,
+    model: activeProvider?.visionOnly ? "" : model,
+    capabilities: isConnectedSameSelection ? session.capabilities : currentCaps,
+    imageVerified: isConnectedSameSelection && session.imageVerified,
+  });
+
   return (
     <Popup title="AI 服务设置" close={close}>
-      <div className="stack5">
+      <div className="stack5 ai-config-stack5">
         <div className="row5">
           <b>
             {session.token
@@ -339,38 +552,59 @@ export function AI({ close }: { close: () => void }) {
               : "尚未连接服务"}
           </b>
         </div>
-        <p>
-          仅在本机服务会话中使用密钥。测试连接只验证厂商与模型权限，刷新页面需重新连接。
-        </p>
+        <p className="scan-hint">{privacy.aiDialogCopy}</p>
         {providers.length ? (
           <>
-            <select
-              disabled={busy}
-              aria-label="服务商"
-              value={service}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                V(nextId);
-                const found = providers.find((p) => p.id === nextId);
-                if (found) {
-                  M(found.visionOnly ? "" : found.defaultModel);
-                  VM(found.defaultVisionModel || "");
-                }
-              }}
+            <div className="stack5 ai-field-group5">
+              <b>密钥来自哪个渠道</b>
+              <select
+                disabled={busy}
+                aria-label="服务商"
+                value={service}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  V(nextId);
+                  const found = providers.find((p) => p.id === nextId);
+                  if (found) {
+                    M(found.visionOnly ? "" : found.defaultModel);
+                    VM(found.defaultVisionModel || "");
+                  }
+                }}
+              >
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <small className="scan-hint">
+              {providerKeySourceHint(providerId)}
+            </small>
+            <div
+              className="ai-cap-badges5"
+              role="group"
+              aria-label="模型能力状态"
             >
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
+              {badges.map((b) => (
+                <span
+                  key={b.id}
+                  className={`ai-cap-badge5 is-${b.tone}`}
+                  data-cap={b.id}
+                  data-tone={b.tone}
+                >
+                  <b>{b.title}</b>
+                  <small>{b.status}</small>
+                </span>
               ))}
-            </select>
+            </div>
             {activeProvider && (
               <div
-                className="stack5"
+                className="stack5 ai-field-group5"
                 role="group"
                 aria-label="视觉分析模型配置"
               >
-                <b>视觉分析模型（主 · AI 智能识别 / 视觉精校）</b>
+                <b>视觉分析模型（主 · 看图识别 / 局部补丁修正）</b>
                 {activeProvider.visionModels &&
                   activeProvider.visionModels.length > 0 && (
                     <div
@@ -402,16 +636,16 @@ export function AI({ close }: { close: () => void }) {
             )}
             {activeProvider?.visionOnly ? (
               <p className="scan-hint">
-                纯视觉分析服务：仅支持 AI 智能识别与视觉精校，不提供图像生成接口
+                纯视觉分析服务：仅支持 AI 智能识别与局部补丁精修，不提供图像生成接口
               </p>
             ) : (
               activeProvider && (
                 <div
-                  className="stack5"
+                  className="stack5 ai-field-group5"
                   role="group"
                   aria-label="图像重绘模型配置"
                 >
-                  <b>图像重绘模型（可选增强 · AI 修图）</b>
+                  <b>图像重绘模型（可选增强 · 整图重绘）</b>
                   <div className="flow5" role="group" aria-label="预设模型">
                     <button
                       type="button"
@@ -446,13 +680,15 @@ export function AI({ close }: { close: () => void }) {
             <small>
               当前能力：
               {currentCaps.imageGenerate === false
-                ? "纯视觉分析模式（支持 AI 智能识别与视觉精校 · 未启用图像重绘）"
+                ? "纯视觉分析模式（支持看图识别与局部补丁修正 · 未启用整图重绘）"
                 : `视觉分析 + ${
-                    currentCaps.referenceImage ? "支持参考图改绘" : "仅文字生图"
+                    currentCaps.referenceImage
+                      ? "整图重绘（未实际生图前需确认图像模型已开通权限）"
+                      : "仅文字生图（不支持参考图改绘）"
                   }${currentCaps.transparentBg ? " · 支持原生透明底" : ""}`}
             </small>
             <BeamPanel size="line" active={busy} borderRadius={12}>
-              <div className="stack5">
+              <div className="stack5 ai-field-group5">
                 <input
                   ref={key}
                   disabled={busy}
@@ -461,18 +697,45 @@ export function AI({ close }: { close: () => void }) {
                   autoComplete="off"
                   placeholder="API Key"
                 />
+                {busy && (
+                  <div className="flow5">
+                    <span className="fxInlineStatus5" aria-live="polite">
+                      <AiOrbBadge state="connecting" size={20} />
+                      <span>正在验证服务与模型权限…</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stop();
+                        N("已停止等待。已发送的请求仍可能计费。");
+                      }}
+                    >
+                      取消请求
+                    </button>
+                  </div>
+                )}
+                {msg && (
+                  <p role="status" className="ai-connect-status5">
+                    {msg}
+                  </p>
+                )}
                 <div className="flow5">
-                  <button onClick={() => R(!reveal)}>
+                  <button type="button" onClick={() => R(!reveal)}>
                     {reveal ? "隐藏" : "显示"}密钥
                   </button>
                   <button
+                    type="button"
                     disabled={busy}
                     className="solid5"
                     onClick={() => run("test")}
                   >
                     测试连接
                   </button>
-                  <button disabled={busy} onClick={() => run("clear")}>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => run("clear")}
+                  >
                     清除配置
                   </button>
                 </div>
@@ -480,25 +743,15 @@ export function AI({ close }: { close: () => void }) {
             </BeamPanel>
           </>
         ) : (
-          <p>本机服务未就绪，可稍后重试或使用离线识别。</p>
+          <>
+            <p>{privacy.mode === "public_https" ? "AI 网关暂未就绪，可稍后重试或直接使用离线识别。" : "本机服务未就绪，可稍后重试或使用离线识别。"}</p>
+            {msg && (
+              <p role="status" className="ai-connect-status5">
+                {msg}
+              </p>
+            )}
+          </>
         )}
-        {busy && (
-          <div className="flow5">
-            <span className="fxInlineStatus5" aria-live="polite">
-              <AiOrbBadge state="connecting" size={20} />
-              <span>正在验证服务与模型权限…</span>
-            </span>
-            <button
-              onClick={() => {
-                stop();
-                N("已停止等待。已发送的请求仍可能计费。");
-              }}
-            >
-              取消请求
-            </button>
-          </div>
-        )}
-        {msg && <p role="status">{msg}</p>}
       </div>
     </Popup>
   );

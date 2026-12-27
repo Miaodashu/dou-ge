@@ -1181,3 +1181,263 @@ test("AC-05: centered 12x12 subject on a 24x24 pegboard aligns back to [6..17, 6
     restore();
   }
 });
+
+test("scan-guard AC-02, AC-03, AC-04 & AC-05: enforceProtectedCells across all passes/modes, stray-proof subject box, stratified sampling, ruler spacing, and 12-colour budget projection", async () => {
+  const { outputFiles: repairFiles } = buildSync({
+    stdin: {
+      contents:
+        "export * from './scan-repair-ai';export * from '../algorithm/color';export * from '../algorithm/draft-repair'",
+      resolveDir: fileURLToPath(new URL("../src/studio", import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const {
+    computeSubjectGridBox,
+    computeRulerTicks,
+    detectLockedPaletteConflicts,
+    gridFromRepairedImages,
+    localRepair,
+    applyGridPatches,
+    projectGridToPaletteBudget,
+    sampleSuspectCellsStratified,
+    repairScannedGrid: repairGridFull,
+    paletteRgb,
+  } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(repairFiles[0].contents).toString("base64")
+  );
+
+  // 1. AC-03: 9x9 protection invariant across localRepair, repairScannedGrid,
+  //    gridFromRepairedImages, and applyGridPatches in BOTH local_guarded & full_redraw!
+  const cols = 9,
+    rows = 9;
+  const A12 = idx("A12");
+  const F15 = idx("F15");
+  const A4 = idx("A4");
+  const base9 = new Array(cols * rows).fill(-1);
+  rect(base9, cols, 1, 1, 7, 7, A12);
+
+  // Manual empty at (3,3) surrounded by 8 occupied neighbours (classic pinhole trap!)
+  const manualEmptyIdx = 3 * cols + 3;
+  base9[manualEmptyIdx] = -1;
+  // Manual H7 colour anchor at (2,2), while allowedPaletteIds = [F15, A4] excludes H7!
+  const manualAnchorIdx = 2 * cols + 2;
+  base9[manualAnchorIdx] = BLACK;
+
+  // Locked non-suspect cell at (6,6), suspect cell at (4,4)
+  const lockedCleanIdx = 6 * cols + 6;
+  const suspectTargetIdx = 4 * cols + 4;
+  base9[lockedCleanIdx] = YELLOW;
+  const mask9 = new Uint8Array(cols * rows);
+  mask9[suspectTargetIdx] = 1;
+
+  const manualEmptyCells = [manualEmptyIdx];
+  const manualAnchors = [{ cellIndex: manualAnchorIdx, paletteId: BLACK }];
+  const restrictiveAllowed = [F15, A4];
+
+  const conflicts = detectLockedPaletteConflicts(
+    manualAnchors,
+    restrictiveAllowed,
+  );
+  assert.equal(conflicts.count, 1);
+  assert.deepEqual(conflicts.codes, ["H7"]);
+
+  for (const scope of ["local_guarded", "full_redraw"]) {
+    // 1a. repairScannedGrid with strict 1-colour cap + fillNeighbours: 5
+    const repDirect = repairGridFull(base9, cols, rows, paletteOklab, {
+      maxColors: 1,
+      strictMaxColors: true,
+      fillNeighbours: 5,
+      suspectMask: mask9,
+      repairScope: scope,
+      manualEmptyCells,
+      manualAnchors,
+    });
+    assert.equal(
+      repDirect.grid[manualEmptyIdx],
+      -1,
+      `repairScannedGrid (${scope}) must never fill manual empty cell`,
+    );
+    assert.equal(
+      repDirect.grid[manualAnchorIdx],
+      BLACK,
+      `repairScannedGrid (${scope}) must never fold manual H7 anchor`,
+    );
+    if (scope === "local_guarded") {
+      for (let i = 0; i < cols * rows; i++) {
+        if (mask9[i] === 0) {
+          assert.equal(
+            repDirect.grid[i],
+            base9[i],
+            `repairScannedGrid local_guarded leaked on cell ${i}`,
+          );
+        }
+      }
+    }
+
+    // 1b. localRepair with restrictive allowedPaletteIds [F15, A4] & maxColors: 1
+    const locOut = localRepair({
+      warped: "",
+      cols,
+      rows,
+      grid: base9,
+      allowedPaletteIds: restrictiveAllowed,
+      maxColors: 1,
+      suspectMask: mask9,
+      repairScope: scope,
+      manualEmptyCells,
+      manualAnchors,
+    });
+    assert.equal(
+      locOut.grid[manualEmptyIdx],
+      -1,
+      `localRepair (${scope}) must keep manual empty -1`,
+    );
+    assert.equal(
+      locOut.grid[manualAnchorIdx],
+      BLACK,
+      `localRepair (${scope}) must never remap locked H7 into F15/A4`,
+    );
+    assert.equal(locOut.lockedConflicts?.count, 1);
+    if (scope === "local_guarded") {
+      assert.equal(
+        locOut.grid[lockedCleanIdx],
+        YELLOW,
+        "localRepair local_guarded must not remap locked non-suspect cell",
+      );
+      for (let i = 0; i < cols * rows; i++) {
+        if (mask9[i] === 0) assert.equal(locOut.grid[i], base9[i]);
+      }
+    }
+
+    // 1c. gridFromRepairedImages attempting to fill (3,3) with A12 and overwrite (2,2) with F15
+    const modelAttempt = base9.map((v, idxCell) => {
+      if (idxCell === manualEmptyIdx) return A12;
+      if (idxCell === manualAnchorIdx) return F15;
+      if (idxCell === suspectTargetIdx) return A4;
+      return v >= 0 ? F15 : -1;
+    });
+    const restore = installMockModel({ grid: modelAttempt, paletteRgb });
+    try {
+      const aiOut = await gridFromRepairedImages(["mock://overwrite-attempt"], {
+        warped: "",
+        cols,
+        rows,
+        grid: base9,
+        allowedPaletteIds: restrictiveAllowed,
+        maxColors: 2,
+        suspectMask: mask9,
+        repairScope: scope,
+        manualEmptyCells,
+        manualAnchors,
+        baselineScore: 0,
+      });
+      assert.equal(aiOut.grid[manualEmptyIdx], -1);
+      assert.equal(aiOut.grid[manualAnchorIdx], BLACK);
+      if (scope === "local_guarded") {
+        for (let i = 0; i < cols * rows; i++) {
+          if (mask9[i] === 0) assert.equal(aiOut.grid[i], base9[i]);
+        }
+      }
+    } finally {
+      restore();
+    }
+
+    // 1d. applyGridPatches attempting to overwrite manual locks & locked non-suspects
+    const patchOut = applyGridPatches(
+      [
+        { col: 4, row: 4, mardCode: "F15" }, // (3,3) 0-based -> manualEmptyIdx -> must skip!
+        { col: 3, row: 3, mardCode: "F15" }, // (2,2) 0-based -> manualAnchorIdx -> must skip!
+        { col: 5, row: 5, mardCode: "A4" }, // (4,4) 0-based -> suspectTargetIdx -> should apply!
+      ],
+      {
+        cols,
+        rows,
+        grid: base9,
+        allowedPaletteIds: restrictiveAllowed,
+        suspectMask: mask9,
+        repairScope: scope,
+        manualEmptyCells,
+        manualAnchors,
+      },
+    );
+    assert.equal(patchOut.grid[manualEmptyIdx], -1);
+    assert.equal(patchOut.grid[manualAnchorIdx], BLACK);
+    assert.equal(patchOut.grid[suspectTargetIdx], A4);
+    assert.equal(patchOut.skippedLocked, 2);
+  }
+
+  // 2. AC-02: 24x24 centered [6..17, 6..17] subject with isolated edge noise at (0,0) & (23,23)
+  const c24 = 24,
+    r24 = 24;
+  const noisyRef = new Array(c24 * r24).fill(-1);
+  for (let y = 6; y <= 17; y++) {
+    for (let x = 6; x <= 17; x++) {
+      noisyRef[y * c24 + x] = (x + y) % 2 === 0 ? BLACK : F15;
+    }
+  }
+  noisyRef[0] = YELLOW; // isolated corner glare noise!
+  noisyRef[23 * c24 + 23] = YELLOW; // opposite corner glare noise!
+
+  const cleanBox = computeSubjectGridBox(noisyRef, c24, r24, {
+    ignoreIsolatedStrays: true,
+  });
+  assert.deepEqual(cleanBox, { minCol: 6, minRow: 6, maxCol: 17, maxRow: 17 });
+
+  // 3. AC-04: Stratified 8x8 bucket sampling covers upper & lower halves evenly (>= 35% each)
+  const bigCols = 40,
+    bigRows = 60;
+  const coreSuspects = [];
+  const allSuspects = [];
+  for (let y = 0; y < bigRows; y++) {
+    for (let x = 0; x < bigCols; x += 3) {
+      const idxCell = y * bigCols + x;
+      allSuspects.push(idxCell);
+      if (x % 6 === 0) coreSuspects.push(idxCell);
+    }
+  }
+  assert.ok(allSuspects.length > 600);
+  const sampled = sampleSuspectCellsStratified({
+    coreCells: coreSuspects,
+    suspectCells: allSuspects,
+    cols: bigCols,
+    rows: bigRows,
+    limit: 240,
+  });
+  assert.equal(sampled.length, 240);
+  assert.equal(new Set(sampled).size, 240);
+  const lowerHalfCount = sampled.filter(
+    (idxCell) => Math.floor(idxCell / bigCols) >= bigRows / 2,
+  ).length;
+  const upperHalfCount = sampled.length - lowerHalfCount;
+  assert.ok(
+    lowerHalfCount >= 240 * 0.35 && upperHalfCount >= 240 * 0.35,
+    `expected balanced upper/lower coverage, got upper=${upperHalfCount} lower=${lowerHalfCount}`,
+  );
+
+  // Ruler tick spacing never overlaps on dense boards (e.g. 98 cols at 9px/cell)
+  const ticks98 = computeRulerTicks(98, 9);
+  assert.equal(ticks98[0], 1);
+  assert.equal(ticks98.at(-1), 98);
+  for (let k = 1; k < ticks98.length; k++) {
+    assert.ok(
+      (ticks98[k] - ticks98[k - 1]) * 9 >= 12,
+      `ruler ticks ${ticks98[k - 1]} and ${ticks98[k]} sit too close`,
+    );
+  }
+
+  // 4. AC-05: projectGridToPaletteBudget maps 13th colour into 12-colour budget while preserving manual anchors
+  const base12 = Array.from({ length: 16 }, (_, i) => i % 12);
+  const cand13 = base12.slice();
+  cand13[14] = 25; // 13th colour
+  cand13[15] = BLACK; // manual anchor
+  const projected12 = projectGridToPaletteBudget(cand13, base12, 12, {
+    cols: 4,
+    rows: 4,
+    manualAnchors: [{ cellIndex: 15, paletteId: BLACK }],
+  });
+  assert.equal(projected12[15], BLACK);
+  assert.ok(new Set(projected12.filter((v) => v >= 0)).size <= 12);
+});

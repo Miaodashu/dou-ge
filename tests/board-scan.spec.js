@@ -757,7 +757,7 @@ test("the no-key fallback hands over a prompt sized for this board", async ({
   expect(overflow.inner).toBeLessThanOrEqual(1);
 });
 
-test("grid calibration accepts empty pegs and arbitrary palette anchors", async ({
+test("grid calibration decouples single-cell erase/paint from previewed global background calibration", async ({
   page: p,
 }) => {
   await p.goto("/");
@@ -768,17 +768,34 @@ test("grid calibration accepts empty pegs and arbitrary palette anchors", async 
   // No pick mode: the grid must not intercept taps.
   await expect(grid).toHaveAttribute("data-picking", "false");
 
-  await dialog.getByRole("button", { name: /吸取空钉位/ }).click();
+  // Single-cell erase (`点格擦空`) only clears the tapped cell with zero spillover.
+  await dialog.getByRole("button", { name: /^点格擦空/ }).click();
   await expect(grid).toHaveAttribute("data-picking", "true");
-  await cells.nth(0).click();
+  await cells.nth(1).click();
   await expect(
-    dialog.getByRole("button", { name: /吸取空钉位（1）/ }),
+    dialog.getByRole("button", { name: "点格擦空（1）", exact: true }),
   ).toBeVisible();
-  await expect(cells.nth(0)).toHaveAttribute("data-seed", "true");
+  await expect(cells.nth(1)).toHaveAttribute("data-seed", "true");
+  await expect(dialog.locator(".scan-stats")).toContainText(
+    `${BEADS - 1} 颗`,
+  );
+
+  // Global background calibration previews impact before mutating the board.
+  await dialog.getByRole("button", { name: /^吸取背景校准全盘/ }).click();
+  await cells.nth(0).click();
+  const preview = dialog.getByRole("region", { name: "背景校准预览确认" });
+  await expect(preview).toContainText("以此格校准全盘背景将改变");
+  await btn(preview, "应用全盘校准").click();
+  await expect(
+    dialog.getByRole("button", { name: "吸取背景校准全盘（1）", exact: true }),
+  ).toBeVisible();
 
   await btn(dialog, "清除标定").click();
   await expect(
-    dialog.getByRole("button", { name: /吸取空钉位（1）/ }),
+    dialog.getByRole("button", { name: "点格擦空（1）", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "吸取背景校准全盘（1）", exact: true }),
   ).toHaveCount(0);
 
   // Any MARD code can be used as a colour anchor, not only H1/H7.
@@ -903,6 +920,7 @@ test("re-scanning a multi-board work resets to the first board without crashing"
   await btn(dialog, "开始识别").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   await btn(dialog, "进入像素编辑").click();
+  await btn(dialog, "覆盖原作品").click();
   await saved(p);
 
   await flow.getByRole("button", { name: "跟拼", exact: true }).click();
@@ -1054,11 +1072,11 @@ test("AC-07: dual photo modes and connecting AI inside the wizard keep the photo
 
   const kinds = dialog.getByRole("group", { name: "实拍类型" });
   const wip = kinds.getByRole("button", {
-    name: "钉板垫板图（半成品）",
+    name: "还在钉板上（半成品）",
     exact: true,
   });
   const ironed = kinds.getByRole("button", {
-    name: "已熨烫成品图",
+    name: "已经熨烫好（成品）",
     exact: true,
   });
   await expect(wip).toHaveAttribute("aria-pressed", "true");
@@ -1732,6 +1750,9 @@ for (const change of ["改尺寸", "扣库后改规格", "未扣库改规格"]) 
     await dialog.locator('input[type=file]').setInputFiles(boardFile);
     await btn(dialog, "开始识别").click();
     await btn(dialog, "进入像素编辑").click();
+    if (change === "未扣库改规格") {
+      await btn(dialog, "覆盖原作品").click();
+    }
     await saved(p);
     await p.reload();
     const after = await db(p);
@@ -2260,9 +2281,9 @@ test("AC-01, AC-03, AC-04 & AC-05: pure-vision VLM Grid Patch locks high-confide
   await dialog.getByLabel("限定色号池").fill("H7 F5 A4");
   await btn(dialog, "锁定色号串").click();
 
-  // Calibrate cell 0 as emptySeed and cell 1 as H7 anchor -> must never be overwritten!
+  // Calibrate cell 0 as manual empty and cell 1 as H7 anchor -> must never be overwritten!
   const cells = dialog.locator(".scan-grid > span");
-  await dialog.getByRole("button", { name: /吸取空钉位/ }).click();
+  await dialog.getByRole("button", { name: /^点格擦空/ }).click();
   await cells.nth(0).click();
   await dialog.getByRole("button", { name: "指认黑豆 H7", exact: true }).click();
   await cells.nth(1).click();
@@ -2397,4 +2418,503 @@ test("AC-07: libraries.dev PixelMosaicStageLoader, ThinkingOrb & BorderBeam moun
   // Reduced motion & high contrast silences decorative beams
   await p.emulateMedia({ reducedMotion: "reduce", contrast: "more" });
   await expect(actionBeam).toHaveAttribute("data-fx-beam-action", "idle");
+});
+
+// --- scan-guard-and-onboarding v1 acceptance suite (AC-01 .. AC-06) ---------
+
+function customBoardPhoto(cols, rows, cellCodes, frame = 520) {
+  const canvas = createCanvas(frame, frame);
+  const ctx = canvas.getContext("2d");
+  const inset = Math.round(frame * 0.04);
+  const cellW = (frame - inset * 2) / cols;
+  const cellH = (frame - inset * 2) / rows;
+  ctx.fillStyle = "#faf8f4";
+  ctx.fillRect(0, 0, frame, frame);
+  for (let cy = 0; cy < rows; cy++) {
+    for (let cx = 0; cx < cols; cx++) {
+      const code = cellCodes[cy * cols + cx];
+      const px = inset + cx * cellW;
+      const py = inset + cy * cellH;
+      const r = Math.min(cellW, cellH);
+      if (code === -1 || !code) {
+        ctx.fillStyle = "#e6e2d8";
+        ctx.fillRect(px, py, cellW, cellH);
+        ctx.beginPath();
+        ctx.arc(px + cellW / 2, py + cellH / 2, r * 0.15, 0, Math.PI * 2);
+        ctx.fillStyle = "#efebe2";
+        ctx.fill();
+        continue;
+      }
+      ctx.fillStyle = palette[code];
+      ctx.beginPath();
+      ctx.arc(px + cellW / 2, py + cellH / 2, r * 0.47, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(px + cellW / 2, py + cellH / 2, r * 0.14, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fill();
+    }
+  }
+  return canvas.toBuffer("image/png");
+}
+
+function customFlatChart(cols, rows, cellCodes, cell = 12, margin = 20) {
+  const cw = cols * cell + margin * 2;
+  const ch = rows * cell + margin * 2;
+  const canvas = createCanvas(cw, ch);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, cw, ch);
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const code = cellCodes[y * cols + x];
+      if (code === -1 || !code) continue;
+      ctx.fillStyle = palette[code];
+      ctx.beginPath();
+      ctx.arc(
+        margin + x * cell + cell / 2,
+        margin + y * cell + cell / 2,
+        cell * 0.4,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+    }
+  }
+  return canvas.toBuffer("image/png");
+}
+
+test("scan-guard AC-01, AC-04 & AC-06: accepted external import survives 0-suspect shortcut, 429, 502 HTML, blank fallback & cancel, and stacks sequential repairs with step-by-step undo", async ({
+  page: p,
+}) => {
+  let mode = "ok";
+  let generateCount = 0;
+  let patchCount = 0;
+  let releaseSlow;
+
+  await p.route("**/api/studio/*", async (r) => {
+    const name = r.request().url().split("/").at(-1);
+    if (name === "options") {
+      return r.fulfill({ json: { services: ["OpenAI"], providers: [OPENAI_PROVIDER] } });
+    }
+    if (name === "test") {
+      return r.fulfill({
+        json: {
+          token: "mock-token",
+          capabilities: EDIT_CAPS,
+          visionModel: "gpt-4o-mini",
+          model: "gpt-image-1",
+        },
+      });
+    }
+    if (name === "generate") {
+      generateCount++;
+      if (mode === "429") {
+        return r.fulfill({ status: 429, json: { error: "测试限流" } });
+      }
+      if (mode === "502_html") {
+        return r.fulfill({
+          status: 502,
+          contentType: "text/html; charset=utf-8",
+          body: "<html><body>502 Bad Gateway</body></html>",
+        });
+      }
+      if (mode === "blank") {
+        return r.fulfill({
+          json: { image: "data:image/png;base64," + flatChart(BLANK).toString("base64") },
+        });
+      }
+      if (mode === "slow") {
+        await new Promise((resolve) => {
+          releaseSlow = resolve;
+        });
+        await r.abort("aborted").catch(() => {});
+        return;
+      }
+    }
+    if (name === "patch") {
+      patchCount++;
+      return r.fulfill({
+        json: { patches: [{ col: 1, row: 1, mardCode: "F5" }], note: "" },
+      });
+    }
+    return r.fulfill({ json: { ok: true } });
+  });
+
+  await p.goto("/");
+  await connectAI(p);
+  acceptDialogs(p);
+  const dialog = await scanBoard(p);
+
+  // Import external flat chart (`repairKind === "ai"`, 52 beads, 2 colours)
+  await dialog.locator(".scan-spell summary").click();
+  await dialog.getByLabel("导入外部白底平涂图").setInputFiles({
+    name: "flat.png",
+    mimeType: "image/png",
+    buffer: paddedFlatChart(REPAIR_CHART, 12, 24),
+  });
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+  await expect(dialog.locator(".scan-stats")).toContainText("结构整齐度");
+  await expect(btn(dialog, "再修一次")).toBeVisible();
+  await expect(btn(dialog, "撤销修图")).toBeVisible();
+
+  // AC-04: REPAIR_CHART has 0 suspect cells in `local_guarded` -> zero network calls!
+  await btn(dialog, "再修一次").click();
+  await expect(dialog.getByRole("alert")).toContainText("没有待检查的可疑格");
+  expect(generateCount).toBe(0);
+  await btn(dialog, "AI 补丁精修").click();
+  expect(patchCount).toBe(0);
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+
+  // Switch to `全图重绘` so retry requests hit the network and exercise failure paths
+  await btn(dialog, "全图重绘").click();
+
+  // 1) HTTP 429 rate limit preserves the 52-bead imported chart & undo button
+  mode = "429";
+  await btn(dialog, "再修一次").click();
+  await expect(dialog.getByRole("alert")).toContainText("测试限流");
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+  await expect(btn(dialog, "撤销修图")).toBeVisible();
+
+  // 2) AC-06: HTTP 502 HTML gateway response reports gateway error (not "本机 AI 服务不可用") and preserves draft
+  mode = "502_html";
+  await btn(dialog, "再修一次").click();
+  await expect(dialog.getByRole("alert")).toContainText("服务网关或上游响应异常（HTTP 502）");
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+  await expect(btn(dialog, "撤销修图")).toBeVisible();
+
+  // 3) Unusable blank model output (`fellBack: true`) preserves the 52-bead imported chart
+  mode = "blank";
+  await btn(dialog, "再修一次").click();
+  await expect(dialog.getByRole("alert")).toContainText("保留本地识别结果");
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+  await expect(btn(dialog, "撤销修图")).toBeVisible();
+
+  // 4) User cancellation mid-flight preserves the 52-bead imported chart
+  mode = "slow";
+  await btn(dialog, "再修一次").click();
+  await expect(btn(dialog, "取消请求")).toBeVisible();
+  await btn(dialog, "取消请求").click();
+  releaseSlow?.();
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+  await expect(btn(dialog, "撤销修图")).toBeVisible();
+
+  // 5) Sequential stacking: `AI 补丁精修` starts from the 52-bead chart (not 40-bead initial scan!) -> 53 beads
+  mode = "ok";
+  await btn(dialog, "AI 补丁精修").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(`${REPAIR_BEADS + 1} 颗`);
+  await expect(btn(dialog, "退回初稿")).toBeVisible();
+
+  // Step-by-step undo: 53 -> 52 -> 40
+  await btn(dialog, "撤销修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+  await btn(dialog, "撤销修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+});
+
+test("scan-guard AC-02: retake overwrite guard, save-as-new copy, unsaved close prompt, photo swap reset with prev-size restore, and 24x24 centered import", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+
+  // 1. Save an initial 8x8 work (40 beads), then reopen retake
+  let dialog = await scanBoard(p);
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const originalWork = (await db(p)).works[0];
+  expect(originalWork.grid).toEqual(TRUTH_IDS);
+
+  await btn(p, "显示").click();
+  await btn(p, "重新框选实拍照片").click();
+  dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.locator('input[type="file"]').setInputFiles(boardFile);
+  await btn(dialog, "开始识别").click();
+  await dialog.locator(".scan-spell summary").click();
+  await dialog.getByLabel("导入外部白底平涂图").setInputFiles({
+    name: "flat.png",
+    mimeType: "image/png",
+    buffer: paddedFlatChart(REPAIR_CHART, 12, 24),
+  });
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+
+  // Unsaved edits trigger inline close guard rather than discarding silently
+  await btn(dialog, "关闭").click();
+  const closeGuard = dialog.getByRole("region", { name: "未保存修改提醒" });
+  await expect(closeGuard).toBeVisible();
+  await btn(closeGuard, "继续核对").click();
+  await expect(closeGuard).toHaveCount(0);
+
+  // Clicking `进入像素编辑` on same-size retake opens inline overwrite confirmation; choose save-as-new
+  await btn(dialog, "进入像素编辑").click();
+  const overwriteGuard = dialog.getByRole("region", { name: "覆盖原作品确认" });
+  await expect(overwriteGuard).toBeVisible();
+  await btn(overwriteGuard, "另存为新作品（保留原稿）").click();
+  await saved(p);
+
+  const afterWorks = (await db(p)).works;
+  expect(afterWorks).toHaveLength(2);
+  expect(afterWorks.find((w) => w.id === originalWork.id).grid).toEqual(
+    TRUTH_IDS,
+  );
+  expect(
+    afterWorks[0].grid.filter((v) => v >= 0),
+  ).toHaveLength(REPAIR_BEADS);
+
+  // 2. Photo replacement clears stale state and offers `沿用上张尺寸`, plus 24x24 centered subject import
+  await p.getByRole("button", { name: "返回作品库" }).click();
+  await btn(p, "首页").click();
+  await btn(p, "实拍还原").click();
+  dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("10");
+  await dialog.getByLabel("高（格）").fill("12");
+  await dialog.locator('input[type="file"]').setInputFiles(boardFile);
+  await btn(dialog, "开始识别").click();
+  await dialog.getByRole("button", { name: /^点格擦空/ }).click();
+  await dialog.locator(".scan-grid > span").nth(0).click();
+  await expect(
+    dialog.getByRole("button", { name: "点格擦空（1）", exact: true }),
+  ).toBeVisible();
+
+  // Switch to a new 24x24 photo with a centered [6..17, 6..17] subject + (0,0) stray noise
+  const centered24 = new Array(24 * 24).fill(-1);
+  for (let y = 6; y <= 17; y++) {
+    for (let x = 6; x <= 17; x++) {
+      centered24[y * 24 + x] = "H7";
+    }
+  }
+  centered24[0] = "F5"; // isolated corner glare speck
+
+  await btn(dialog, "换照片").click();
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "centered24.png",
+    mimeType: "image/png",
+    buffer: customBoardPhoto(24, 24, centered24, 600),
+  });
+  await expect(dialog.getByLabel("列数")).toHaveValue("29");
+  const restoreSizeBtn = dialog.getByRole("button", {
+    name: "沿用上张尺寸 10×12",
+    exact: true,
+  });
+  await expect(restoreSizeBtn).toBeVisible();
+  await restoreSizeBtn.click();
+  await expect(dialog.getByLabel("列数")).toHaveValue("10");
+  await expect(dialog.getByLabel("行数")).toHaveValue("12");
+
+  await dialog.getByLabel("列数").fill("24");
+  await dialog.getByLabel("列数").press("Enter");
+  await dialog.getByLabel("行数").fill("24");
+  await dialog.getByLabel("行数").press("Enter");
+  await btn(dialog, "开始识别").click();
+  await expect(
+    dialog.getByRole("button", { name: "点格擦空（1）", exact: true }),
+  ).toHaveCount(0);
+
+  // Import a 12x12 flat chart in default `对齐当前主体框（修补同构图）` mode
+  const subject12 = new Array(12 * 12).fill(-1);
+  for (let y = 0; y < 12; y++) {
+    for (let x = 0; x < 12; x++) {
+      subject12[y * 12 + x] = (x + y) % 2 === 0 ? "H7" : "F5";
+    }
+  }
+  await dialog.locator(".scan-spell summary").click();
+  await expect(
+    btn(dialog, "对齐当前主体框（修补同构图）"),
+  ).toHaveAttribute("aria-pressed", "true");
+  await dialog.getByLabel("导入外部白底平涂图").setInputFiles({
+    name: "sub12.png",
+    mimeType: "image/png",
+    buffer: customFlatChart(12, 12, subject12, 16, 28),
+  });
+  await expect(dialog.locator(".scan-stats")).toContainText("144 颗　2 色");
+
+  // Switch to `全幅独立导入（全新构图）` and import a full-board 24x24 bevelled chart
+  const full24 = new Array(24 * 24).fill(-1);
+  for (let y = 0; y < 24; y++) {
+    for (let x = 0; x < 24; x++) {
+      if (
+        x + y < 3 ||
+        23 - x + y < 3 ||
+        x + (23 - y) < 3 ||
+        23 - x + (23 - y) < 3
+      ) {
+        continue;
+      }
+      full24[y * 24 + x] = (x + y) % 2 === 0 ? "H7" : "F5";
+    }
+  }
+  const full24Beads = full24.filter((c) => c !== -1).length;
+  await btn(dialog, "全幅独立导入（全新构图）").click();
+  await dialog.getByLabel("导入外部白底平涂图").setInputFiles({
+    name: "full24.png",
+    mimeType: "image/png",
+    buffer: customFlatChart(24, 24, full24, 12, 20),
+  });
+  await expect(dialog.locator(".scan-stats")).toContainText(
+    `${full24Beads} 颗　2 色`,
+  );
+});
+
+test("scan-guard AC-03 & AC-04: watermark inspect decoupled from local inpaint, and locked cell/palette conflict banner protects manual H7", async ({
+  page: p,
+}) => {
+  await mockAI(p, flatChart(REPAIR_CHART), [], {
+    providers: [DEEPSEEK_PROVIDER],
+    caps: VISION_ONLY_CAPS,
+    visionModel: "deepseek-flash",
+    analysis: {
+      estimatedCols: 8,
+      estimatedRows: 8,
+      backgroundType: "pegboard",
+      watermarkRegions: [[0, 0, 0.5, 0.5]],
+      dominantColors: [
+        { name: "黑", hex: "#111111", mardCode: "H7", weight: 0.5 },
+        { name: "红", hex: "#e10328", mardCode: "F5", weight: 0.5 },
+      ],
+    },
+    // (1,1) is an empty high-confidence corner cell inside watermarkRegions [0..0.5, 0..0.5]
+    patches: [{ col: 1, row: 1, mardCode: "F5" }],
+  });
+
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+  await connectInConfig(config, "sk-wm-decouple-123456");
+  await btn(config, "关闭").click();
+
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles(boardFile);
+  acceptDialogs(p);
+  await btn(dialog, "AI 智能识别").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+
+  // Turn OFF local watermark inpaint while keeping `允许局部检查水印区` ON
+  await dialog.getByRole("button", { name: /^本机自动填补水印/ }).click();
+  await expect(
+    dialog.getByRole("button", { name: /^本机自动填补水印/ }),
+  ).toHaveAttribute("aria-pressed", "false");
+  await expect(btn(dialog, "允许局部检查水印区")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+
+  // Patch inside watermark region applies cleanly in `local_guarded` (not locked out!)
+  await btn(dialog, "AI 补丁精修").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("AI 补丁精修后");
+
+  // Lock cell 2 as H7 via `点格改色`, then restrict palette pool to `F5 A4` (excludes H7)
+  await dialog.getByLabel("校色锚点色号").selectOption("H7");
+  await dialog.getByRole("button", { name: /^点格改色 H7/ }).click();
+  await dialog.locator(".scan-grid > span").nth(2).click();
+  await dialog.getByLabel("限定色号池").fill("F5 A4");
+  await btn(dialog, "锁定色号串").click();
+
+  const conflictBar = dialog.getByRole("region", { name: "锁定色号冲突提示" });
+  await expect(conflictBar).toContainText("1 处人工锁定色号（H7）");
+
+  await btn(dialog, "本机结构修补").click();
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid[2]).toBe(BLACK_ID);
+});
+
+test("scan-guard AC-05 & AC-06: 390x844 step scroll-to-top + focus, 12-colour 13th-colour graceful fallback, 3-tier AI badges & 1440x900 status above buttons", async ({
+  page: p,
+}) => {
+  const generateBodies = [];
+  await mockAI(p, flatChart(REPAIR_CHART), generateBodies, {
+    providers: [DEEPSEEK_PROVIDER, VOLCENGINE_PROVIDER],
+    caps: (payload) =>
+      payload?.service === "DeepSeek" || !payload?.model
+        ? VISION_ONLY_CAPS
+        : EDIT_CAPS,
+    visionModel: (payload) =>
+      payload?.visionModel || "deepseek-v4-1-flash-261214",
+    // (3,2) is an interior pinhole suspect cell; M15 is outside the folded 12-colour board
+    patches: [{ col: 3, row: 2, mardCode: "M15" }],
+  });
+
+  // 1. 1440x900: verify 3-tier capability badges & connection status row fully visible ABOVE buttons
+  await p.setViewportSize({ width: 1440, height: 900 });
+  await p.goto("/");
+  await btn(p, "实拍还原").click();
+  let dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await btn(dialog, "配置 AI 服务").click();
+  const config = p.getByRole("dialog", { name: "AI 服务设置" });
+
+  await config.getByLabel("服务商").selectOption("Volcengine");
+  const badgeGroup = config.getByRole("group", { name: "模型能力状态" });
+  await expect(badgeGroup).toContainText("看图识别");
+  await expect(badgeGroup).toContainText("局部补丁修正");
+  await expect(badgeGroup).toContainText("整图重绘");
+  await expect(badgeGroup).toContainText("未验证（需开通图像模型权限）");
+
+  await connectInConfig(config, "ark-test-1440-secret");
+  expect(generateBodies).toHaveLength(0);
+
+  const statusRow = config.getByRole("status");
+  const testBtn = btn(config, "测试连接");
+  const configBox = await config.boundingBox();
+  const statusBox = await statusRow.boundingBox();
+  const testBtnBox = await testBtn.boundingBox();
+  expect(statusBox.height).toBeGreaterThanOrEqual(20);
+  expect(statusBox.y + statusBox.height).toBeLessThanOrEqual(testBtnBox.y + 4);
+  expect(statusBox.y).toBeGreaterThanOrEqual(configBox.y);
+  expect(statusBox.y + statusBox.height).toBeLessThanOrEqual(
+    configBox.y + configBox.height,
+  );
+  await btn(config, "关闭").click();
+  await btn(dialog, "关闭").click();
+
+  // 2. 390x844: Step 1 dual cards fit cleanly, and Step 2 -> Step 3 scrolls `.sheet5` back to top & focuses heading
+  await p.setViewportSize({ width: 390, height: 844 });
+  await btn(p, "实拍还原").click();
+  dialog = p.getByRole("dialog", { name: "实拍还原" });
+  let over = await overflowOf(dialog);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles(boardFile);
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+
+  await dialog.evaluate((el) => {
+    el.scrollTop = 220;
+  });
+  await btn(dialog, "开始识别").click();
+  const heading3 = dialog.getByRole("heading", { name: /核对豆稿/ });
+  await expect(heading3).toBeVisible();
+  expect(await dialog.evaluate((el) => el.scrollTop)).toBe(0);
+  await expect(heading3).toBeFocused();
+  await expect(dialog.locator(".scan-stats")).toBeInViewport();
+
+  // 3. 12-colour cap + 13th colour patch offers inline projection & relax-cap options instead of dead-end error
+  await dialog.getByLabel("限色归并到 12 色").check();
+  await expect(dialog.locator(".scan-stats")).toContainText("12 色");
+
+  acceptDialogs(p);
+  await btn(dialog, "AI 补丁精修").click();
+  const limitRegion = dialog.getByRole("region", { name: "限色超限处理" });
+  await expect(limitRegion).toContainText("新增颜色超出 12 色上限");
+  await btn(limitRegion, "映射到当前 12 色并应用").click();
+  await expect(limitRegion).toHaveCount(0);
+  await expect(dialog.locator(".scan-stats")).toContainText("AI 补丁精修后");
+  await expect(dialog.locator(".scan-stats")).toContainText("12 色");
+
+  // Also verify `放开 12 色上限并应用`
+  await btn(dialog, "撤销修图").click();
+  await btn(dialog, "AI 补丁精修").click();
+  await expect(limitRegion).toBeVisible();
+  await btn(limitRegion, "放开 12 色上限并应用").click();
+  await expect(dialog.getByLabel("限色归并到 12 色")).not.toBeChecked();
+  await expect(dialog.locator(".scan-stats")).toContainText("AI 补丁精修后");
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid[10]).toBe(Object.keys(palette).indexOf("M15"));
 });

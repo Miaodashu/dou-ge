@@ -18,6 +18,8 @@ export function PreselectedPaletteBar({
   hasWatermarkRegions,
   watermarkRepair,
   onToggleWatermarkRepair,
+  inspectWatermarkRegions = true,
+  onToggleInspectWatermarkRegions,
   inpaintedCount,
 }: {
   enabled: boolean;
@@ -35,6 +37,8 @@ export function PreselectedPaletteBar({
   hasWatermarkRegions: boolean;
   watermarkRepair: boolean;
   onToggleWatermarkRepair: (next: boolean) => void;
+  inspectWatermarkRegions?: boolean;
+  onToggleInspectWatermarkRegions?: (next: boolean) => void;
   inpaintedCount: number;
 }) {
   const [pinnedId, setPinnedId] = useState<number | null>(null);
@@ -118,16 +122,29 @@ export function PreselectedPaletteBar({
             </button>
           )}
           {hasWatermarkRegions && (
-            <button
-              type="button"
-              aria-pressed={watermarkRepair}
-              onClick={() => onToggleWatermarkRepair(!watermarkRepair)}
-            >
-              去水印/反光修复
-              {watermarkRepair && inpaintedCount > 0
-                ? `（已消 ${inpaintedCount} 格）`
-                : ""}
-            </button>
+            <>
+              <button
+                type="button"
+                aria-pressed={watermarkRepair}
+                onClick={() => onToggleWatermarkRepair(!watermarkRepair)}
+              >
+                本机自动填补水印
+                {watermarkRepair && inpaintedCount > 0
+                  ? `（已消 ${inpaintedCount} 格）`
+                  : ""}
+              </button>
+              {onToggleInspectWatermarkRegions && (
+                <button
+                  type="button"
+                  aria-pressed={inspectWatermarkRegions}
+                  onClick={() =>
+                    onToggleInspectWatermarkRegions(!inspectWatermarkRegions)
+                  }
+                >
+                  允许局部检查水印区
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

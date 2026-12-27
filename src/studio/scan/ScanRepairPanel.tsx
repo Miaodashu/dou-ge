@@ -2,6 +2,8 @@ import type { RepairOutcome, RepairScope } from "../scan-repair-ai";
 import { externalSpell } from "../prompt-registry";
 import { BeamAction, BeamPanel } from "../fx";
 
+export type ExternalImportMode = "align_subject" | "full_canvas";
+
 export function ScanRepairPanel({
   cols,
   rows,
@@ -12,6 +14,7 @@ export function ScanRepairPanel({
   hasWarp,
   repaired,
   repairKind,
+  repairDepth = 0,
   repairScope,
   setRepairScope,
   suspectCount,
@@ -28,10 +31,13 @@ export function ScanRepairPanel({
   invalidate,
   runLocalRepair,
   runRepair,
+  undoLastRepair,
   retune,
   copiedSpell,
   setCopiedSpell,
   externalBusy,
+  externalImportMode = "align_subject",
+  setExternalImportMode,
   importExternalChart,
 }: {
   cols: number;
@@ -43,6 +49,7 @@ export function ScanRepairPanel({
   hasWarp: boolean;
   repaired: RepairOutcome | null;
   repairKind: "ai" | "ai_patch" | "local" | null;
+  repairDepth?: number;
   repairScope: RepairScope;
   setRepairScope: (scope: RepairScope) => void;
   suspectCount: number;
@@ -59,13 +66,16 @@ export function ScanRepairPanel({
   invalidate: () => void;
   runLocalRepair: () => void;
   runRepair: () => void;
+  undoLastRepair: () => void;
   retune: () => void;
   copiedSpell: boolean;
   setCopiedSpell: (copied: boolean) => void;
   externalBusy: boolean;
+  externalImportMode?: ExternalImportMode;
+  setExternalImportMode?: (mode: ExternalImportMode) => void;
   importExternalChart: (file?: File) => void;
 }) {
-  const anyWorking = analyzing || patching || busy;
+  const anyWorking = analyzing || patching || busy || externalBusy;
   const spellText = externalSpell("repair", cols, rows, confirmedColorLabels);
 
   return (
@@ -101,8 +111,8 @@ export function ScanRepairPanel({
             </div>
             <span className="scan-hint">
               {repairScope === "local_guarded"
-                ? `锁定高置信格 · 仅修 ${suspectCount} 个可疑格`
-                : "允许整盘替换重排（适合严重糊图）"}
+                ? `锁定高置信格 · 连同周围一起检查 ${suspectCount} 格`
+                : "允许整盘重排（人工锁定的空位与色号仍保持不变）"}
             </span>
           </div>
 
@@ -162,7 +172,7 @@ export function ScanRepairPanel({
                   ? "再修一次"
                   : "AI 修图"}
             </button>
-            {(busy || patching) && canCancel && (
+            {(busy || patching || externalBusy) && canCancel && (
               <button
                 type="button"
                 className="line5"
@@ -175,9 +185,16 @@ export function ScanRepairPanel({
               </button>
             )}
             {repaired && (
-              <button type="button" className="line5" onClick={retune}>
-                {repairKind === "local" ? "撤销修补" : "撤销修图"}
-              </button>
+              <>
+                <button type="button" className="line5" onClick={undoLastRepair}>
+                  {repairKind === "local" ? "撤销修补" : "撤销修图"}
+                </button>
+                {repairDepth > 1 && (
+                  <button type="button" className="line5" onClick={retune}>
+                    退回初稿
+                  </button>
+                )}
+              </>
             )}
             <span className="scan-hint">
               {repaired && repairKind === "ai_patch"
@@ -192,8 +209,8 @@ export function ScanRepairPanel({
                       ? repairKind === "local"
                         ? "已在本机补洞、折叠近色；不联网，可随时撤销"
                         : repaired.fellBack
-                          ? "AI 结果不如本地识别，已保留本地豆稿；可再试一次"
-                          : `已按 AI 结果更新 ${repaired.changedCells.length} 格${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
+                          ? "AI 结果不如当前稿，已保留当前豆稿；可再试一次"
+                          : `已按导入或 AI 结果更新 ${repaired.changedCells.length} 格${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
                       : "推荐「AI 补丁精修」（零漂移秒回）；「本机结构修补」免费离线"}
             </span>
           </div>
@@ -217,31 +234,65 @@ export function ScanRepairPanel({
           onFocus={(e) => e.currentTarget.select()}
           aria-label="外部生图咒语"
         />
-        <button
-          type="button"
-          className="line5"
-          onClick={() => {
-            navigator.clipboard?.writeText(spellText).then(
-              () => setCopiedSpell(true),
-              () => setCopiedSpell(false),
-            );
-          }}
-        >
-          {copiedSpell ? "已复制" : "复制咒语"}
-        </button>
-        <label className="line5 scan-import5">
-          <input
-            type="file"
-            accept="image/*"
-            aria-label="导入外部白底平涂图"
-            hidden
-            onChange={(e) => {
-              void importExternalChart(e.target.files?.[0]);
-              e.currentTarget.value = "";
+        {setExternalImportMode && (
+          <div className="scan-row scan-import-mode-row">
+            <span>导入落格方式</span>
+            <div
+              className="scan-chips"
+              role="group"
+              aria-label="外部图纸落格方式"
+            >
+              <button
+                type="button"
+                disabled={anyWorking}
+                aria-pressed={externalImportMode === "align_subject"}
+                onClick={() => setExternalImportMode("align_subject")}
+              >
+                对齐当前主体框（修补同构图）
+              </button>
+              <button
+                type="button"
+                disabled={anyWorking}
+                aria-pressed={externalImportMode === "full_canvas"}
+                onClick={() => setExternalImportMode("full_canvas")}
+              >
+                全幅独立导入（全新构图）
+              </button>
+            </div>
+          </div>
+        )}
+        <div className="scan-row">
+          <button
+            type="button"
+            className="line5"
+            onClick={() => {
+              navigator.clipboard?.writeText(spellText).then(
+                () => setCopiedSpell(true),
+                () => setCopiedSpell(false),
+              );
             }}
-          />
-          {externalBusy ? "正在落格…" : "导入白底平涂图落格"}
-        </label>
+          >
+            {copiedSpell ? "已复制" : "复制咒语"}
+          </button>
+          <label
+            className={
+              "line5 scan-import5" + (anyWorking ? " is-disabled" : "")
+            }
+          >
+            <input
+              type="file"
+              accept="image/*"
+              aria-label="导入外部白底平涂图"
+              disabled={anyWorking}
+              hidden
+              onChange={(e) => {
+                void importExternalChart(e.target.files?.[0]);
+                e.currentTarget.value = "";
+              }}
+            />
+            {externalBusy ? "正在落格…" : "导入白底平涂图落格"}
+          </label>
+        </div>
       </details>
     </>
   );

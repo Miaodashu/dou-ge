@@ -45,7 +45,7 @@ import { NewWork, type Draft } from "./NewWork";
 import { BoardScan } from "./BoardScan";
 import { Canvas } from "./Canvas";
 import { Output, Follow, Prepare, Store } from "./Make";
-import { AI, canConfigureAI } from "./AI";
+import { AI, canConfigureAI, describeDeploymentPrivacy } from "./AI";
 import { Lab } from "./Lab";
 import { BeamAction } from "./fx";
 import orbitExample from "../assets/workbench-orbit.png?inline";
@@ -596,10 +596,7 @@ export function Studio() {
                       <h2>AI 实拍还原服务</h2>
                       {canConfigureAI ? (
                         <>
-                          <p>
-                            可选连接自己的多模态 AI 服务，用于实拍图的视觉分析与原图正交重绘；
-                            未配置时仍可使用完全离线的本机自动锁相识别。
-                          </p>
+                          <p>{describeDeploymentPrivacy().settingsCopy}</p>
                           <button
                             className="solid5"
                             onClick={() => setAiSettingsOpen(true)}
@@ -608,10 +605,7 @@ export function Studio() {
                           </button>
                         </>
                       ) : (
-                        <p>
-                          此处为静态预览，不接受 API
-                          Key，也不会外发照片或提示词。要连接 AI 服务，请在本机运行完整项目。
-                        </p>
+                        <p>{describeDeploymentPrivacy().settingsCopy}</p>
                       )}
                     </div>
                     <div className="panel5">
@@ -805,13 +799,33 @@ export function Studio() {
           spec={scan.old?.spec}
           initialSize={scan.old?.cfg}
           specLocked={specLocked}
+          retakeWorkName={scan.old?.name}
           stock={db.stock}
-          create={(grid, w, h, warped, spec) => {
+          create={(grid, w, h, warped, spec, saveOptions) => {
             const old = scan.old;
-            const work = old && old.cfg.w === w && old.cfg.h === h &&
+            const saveAsNew = saveOptions?.saveAsNew === true;
+            const work =
+              !saveAsNew &&
+              old &&
+              old.cfg.w === w &&
+              old.cfg.h === h &&
               (!specLocked || old.spec === spec)
-              ? { ...revise(old, grid), cfg: config(w, h), stage: "创作" as const, board: 0 }
-              : createWork(old?.name ?? "实拍还原 " + w + "×" + h, config(w, h), grid, "实拍还原");
+                ? {
+                    ...revise(old, grid),
+                    cfg: config(w, h),
+                    stage: "创作" as const,
+                    board: 0,
+                  }
+                : createWork(
+                    old
+                      ? saveAsNew
+                        ? old.name + " 副本"
+                        : old.name
+                      : "实拍还原 " + w + "×" + h,
+                    config(w, h),
+                    grid,
+                    "实拍还原",
+                  );
             if (spec !== work.spec) work.ready = [];
             work.ref = warped ?? work.ref;
             work.layer = {

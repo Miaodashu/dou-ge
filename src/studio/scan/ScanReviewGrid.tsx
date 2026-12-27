@@ -2,7 +2,13 @@ import { useMemo } from "react";
 import { paletteHex } from "../../algorithm/color";
 import type { AnchorCalibration } from "../../algorithm/board-scan";
 
-export type PickMode = "none" | "empty" | "color" | "inpaint";
+export type PickMode =
+  | "none"
+  | "erase_cell"
+  | "paint_cell"
+  | "calibrate_empty"
+  | "calibrate_color"
+  | "inpaint";
 
 export function ScanReviewGrid({
   previewCells,
@@ -37,7 +43,11 @@ export function ScanReviewGrid({
     () => new Set(anchors.map((a) => a.cellIndex)),
     [anchors],
   );
-  const cellPickActive = pickMode === "empty" || pickMode === "color";
+  const cellPickActive =
+    pickMode === "erase_cell" ||
+    pickMode === "paint_cell" ||
+    pickMode === "calibrate_empty" ||
+    pickMode === "calibrate_color";
   return (
     <div
       className="scan-grid"

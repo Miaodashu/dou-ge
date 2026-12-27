@@ -13,6 +13,64 @@
 // nothing recoloured where there is no local evidence.
 import { structure } from "./structure";
 
+export type ProtectedAnchor = {
+  cellIndex: number;
+  paletteId: number;
+};
+
+export type ProtectedCellsInput = {
+  baseGrid: readonly number[];
+  cols: number;
+  rows: number;
+  suspectMask?: Uint8Array;
+  repairScope?: "local_guarded" | "full_redraw";
+  manualEmptyCells?: readonly number[];
+  manualAnchors?: readonly ProtectedAnchor[];
+};
+
+export function enforceProtectedCells(
+  candidate: readonly number[],
+  spec: ProtectedCellsInput,
+): number[] {
+  const n = Math.max(0, Math.floor(spec.cols) * Math.floor(spec.rows));
+  const out = new Array<number>(n).fill(-1);
+  for (let i = 0; i < n && i < candidate.length; i++) {
+    const v = candidate[i];
+    out[i] = Number.isInteger(v) && v >= 0 ? v : -1;
+  }
+  if (spec.repairScope === "local_guarded" && spec.suspectMask) {
+    for (let i = 0; i < n && i < spec.suspectMask.length; i++) {
+      if (spec.suspectMask[i] === 0) {
+        const base = spec.baseGrid[i];
+        out[i] =
+          base !== undefined && Number.isInteger(base) && base >= 0 ? base : -1;
+      }
+    }
+  }
+  if (spec.manualEmptyCells) {
+    for (const idx of spec.manualEmptyCells) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < n) {
+        out[idx] = -1;
+      }
+    }
+  }
+  if (spec.manualAnchors) {
+    for (const a of spec.manualAnchors) {
+      if (
+        a &&
+        Number.isInteger(a.cellIndex) &&
+        a.cellIndex >= 0 &&
+        a.cellIndex < n &&
+        Number.isInteger(a.paletteId) &&
+        a.paletteId >= 0
+      ) {
+        out[a.cellIndex] = a.paletteId;
+      }
+    }
+  }
+  return out;
+}
+
 export type RepairOptions = {
   // Merge every colour beyond the first `maxColors` into its nearest surviving
   // neighbour, measured perceptually. A hand-designed chart is typically 10-16
@@ -33,6 +91,11 @@ export type RepairOptions = {
   // fraction of the draft, which means the classifier is broadly unsure rather
   // than locally wrong and a structural patch would be guesswork.
   maxChangeRatio?: number;
+  // Optional protection specification enforced both mid-pass and at completion.
+  suspectMask?: Uint8Array;
+  repairScope?: "local_guarded" | "full_redraw";
+  manualEmptyCells?: readonly number[];
+  manualAnchors?: readonly ProtectedAnchor[];
 };
 
 export type RepairReport = {
@@ -90,6 +153,53 @@ export function repairScannedGrid(
     out[i] = Number.isInteger(v) && v >= 0 ? v : -1;
   }
 
+  const hasProtection = Boolean(
+    (options.repairScope === "local_guarded" && options.suspectMask) ||
+      (options.manualEmptyCells && options.manualEmptyCells.length > 0) ||
+      (options.manualAnchors && options.manualAnchors.length > 0),
+  );
+  const manualEmptySet = new Set<number>();
+  if (options.manualEmptyCells) {
+    for (const idx of options.manualEmptyCells) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < n) {
+        manualEmptySet.add(idx);
+        out[idx] = -1;
+      }
+    }
+  }
+  const manualAnchorMap = new Map<number, number>();
+  const manualAnchorPalettes = new Set<number>();
+  if (options.manualAnchors) {
+    for (const a of options.manualAnchors) {
+      if (
+        a &&
+        Number.isInteger(a.cellIndex) &&
+        a.cellIndex >= 0 &&
+        a.cellIndex < n &&
+        Number.isInteger(a.paletteId) &&
+        a.paletteId >= 0
+      ) {
+        manualAnchorMap.set(a.cellIndex, a.paletteId);
+        manualAnchorPalettes.add(a.paletteId);
+        manualEmptySet.delete(a.cellIndex);
+        out[a.cellIndex] = a.paletteId;
+      }
+    }
+  }
+  const isCellLocked = (i: number): boolean => {
+    if (manualEmptySet.has(i) || manualAnchorMap.has(i)) return true;
+    if (
+      options.repairScope === "local_guarded" &&
+      options.suspectMask &&
+      i < options.suspectMask.length &&
+      options.suspectMask[i] === 0
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const baseNormalized = out.slice();
+
   const countColors = (g: readonly number[]) => {
     const s = new Set<number>();
     for (const v of g) if (v >= 0) s.add(v);
@@ -120,7 +230,12 @@ export function repairScannedGrid(
     const beads = out.reduce((t, v) => t + (v >= 0 ? 1 : 0), 0);
     const counts = new Map<number, number>();
     for (const v of out) if (v >= 0) counts.set(v, (counts.get(v) ?? 0) + 1);
-    const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const ranked = [...counts.entries()].sort((a, b) => {
+      const aPinned = manualAnchorPalettes.has(a[0]) ? 1 : 0;
+      const bPinned = manualAnchorPalettes.has(b[0]) ? 1 : 0;
+      if (aPinned !== bPinned) return bPinned - aPinned;
+      return b[1] - a[1];
+    });
     const keep = new Set<number>();
     for (const [id] of ranked) {
       if (keep.size >= maxColors) break;
@@ -150,32 +265,18 @@ export function repairScannedGrid(
         remap.set(id, best);
         continue;
       }
-      // Distinct enough to be its own plastic. Keep it if it clears a noise
-      // floor, so a couple of misread pixels cannot smuggle in an extra colour.
-      //
-      // The floor has to be relative, not absolute: on a 2000-bead draft a
-      // 10-cell colour is a plausible accent, while on a 200-bead draft 10 cells
-      // is 5% and certainly real. An absolute count of 4 let every speck of
-      // classifier noise through on the large fixture and left 25 colours.
-      //
-      // An explicit small budget must not fold a shade into a colour it does not
-      // resemble. With `maxColors: 1` the body colour owns the one seed, and a
-      // genuinely different accent is still far from it -- folding it there would
-      // turn the whole chart monochrome. So `maxColors` seeds how many colours
-      // start out safe from folding; anything beyond that has to earn survival by
-      // being either a near-duplicate (folded) or a distinct shade above the noise
-      // floor (kept as its own cluster representative).
       const noiseFloor = Math.max(6, Math.round(beads * 0.006));
       if (best < 0 || count >= noiseFloor) keep.add(id);
       else remap.set(id, best);
     }
     for (let i = 0; i < n; i++) {
+      if (isCellLocked(i)) continue;
       const m = remap.get(out[i]);
       if (m !== undefined) out[i] = m;
     }
   }
 
-  const colorsAfter = countColors(out);
+  const colorsAfterFold = countColors(out);
 
   // --- Pass 2: structural fill and drop --------------------------------------
   //
@@ -215,6 +316,7 @@ export function repairScannedGrid(
   const source = out.slice();
 
   for (let i = 0; i < n; i++) {
+    if (isCellLocked(i)) continue;
     const { beads } = tally(source, i);
     if (source[i] >= 0 && dropIsolated > 0 && beads <= dropIsolated)
       dropPlan.push(i);
@@ -227,7 +329,7 @@ export function repairScannedGrid(
   for (let round = 0; round < 3 && filled < fillBudget; round++) {
     const roundPlan: { i: number; id: number }[] = [];
     for (let i = 0; i < n; i++) {
-      if (working[i] >= 0) continue;
+      if (working[i] >= 0 || isCellLocked(i)) continue;
       const { beads, votes } = tally(working, i);
       if (beads < fillNeighbours) continue;
       let best = -1;
@@ -258,13 +360,25 @@ export function repairScannedGrid(
     dropped++;
   }
 
+  const finalOut = hasProtection
+    ? enforceProtectedCells(out, {
+        baseGrid: baseNormalized,
+        cols: w,
+        rows: h,
+        suspectMask: options.suspectMask,
+        repairScope: options.repairScope,
+        manualEmptyCells: options.manualEmptyCells,
+        manualAnchors: options.manualAnchors,
+      })
+    : out;
+
   return {
-    grid: out,
+    grid: finalOut,
     filled,
     dropped,
-    mergedColors: Math.max(0, colorsBefore - colorsAfter),
+    mergedColors: Math.max(0, colorsBefore - colorsAfterFold),
     colorsBefore,
-    colorsAfter: countColors(out),
+    colorsAfter: countColors(finalOut),
   };
 }
 
@@ -428,6 +542,97 @@ export function buildSuspectMask(input: SuspectMaskInput): SuspectMaskResult {
     suspectCells,
     lockedCount: n - suspectCells.length,
   };
+}
+
+// Stratified 8x8 spatial bucket sampling when total suspect cells exceed `limit`
+// (default 240). Core suspects always precede buffer-ring suspects, and bucket
+// rows alternate top/bottom halves so the lower half of a dense board is never
+// starved by row-major truncation.
+export function sampleSuspectCellsStratified(input: {
+  coreCells: readonly number[];
+  suspectCells: readonly number[];
+  cols: number;
+  rows: number;
+  limit?: number;
+}): number[] {
+  const cols = Math.max(1, Math.floor(input.cols));
+  const rows = Math.max(1, Math.floor(input.rows));
+  const n = cols * rows;
+  const limit = Math.max(1, Math.floor(input.limit ?? 240));
+
+  const seenCore = new Set<number>();
+  const coreList: number[] = [];
+  for (const idx of input.coreCells) {
+    if (Number.isInteger(idx) && idx >= 0 && idx < n && !seenCore.has(idx)) {
+      seenCore.add(idx);
+      coreList.push(idx);
+    }
+  }
+  const seenBuffer = new Set<number>();
+  const bufferList: number[] = [];
+  for (const idx of input.suspectCells) {
+    if (
+      Number.isInteger(idx) &&
+      idx >= 0 &&
+      idx < n &&
+      !seenCore.has(idx) &&
+      !seenBuffer.has(idx)
+    ) {
+      seenBuffer.add(idx);
+      bufferList.push(idx);
+    }
+  }
+
+  if (coreList.length + bufferList.length <= limit) {
+    return [...coreList, ...bufferList];
+  }
+
+  const GRID_B = 8;
+  const ROW_ORDER = [0, 4, 1, 5, 2, 6, 3, 7];
+  const COL_ORDER = [0, 4, 2, 6, 1, 5, 3, 7];
+  const bucketOrder: number[] = [];
+  for (const by of ROW_ORDER) {
+    for (const bx of COL_ORDER) {
+      bucketOrder.push(by * GRID_B + bx);
+    }
+  }
+
+  const bucketOf = (idx: number): number => {
+    const gx = idx % cols;
+    const gy = (idx - gx) / cols;
+    const bx = Math.min(GRID_B - 1, Math.floor((gx * GRID_B) / cols));
+    const by = Math.min(GRID_B - 1, Math.floor((gy * GRID_B) / rows));
+    return by * GRID_B + bx;
+  };
+
+  const out: number[] = [];
+  const drainRoundRobin = (pool: readonly number[]) => {
+    if (out.length >= limit || pool.length === 0) return;
+    const buckets: number[][] = Array.from(
+      { length: GRID_B * GRID_B },
+      () => [],
+    );
+    for (const idx of pool) {
+      buckets[bucketOf(idx)].push(idx);
+    }
+    const cursors = new Int32Array(GRID_B * GRID_B);
+    let remaining = pool.length;
+    while (out.length < limit && remaining > 0) {
+      for (const b of bucketOrder) {
+        if (out.length >= limit) break;
+        const pos = cursors[b];
+        if (pos < buckets[b].length) {
+          out.push(buckets[b][pos]);
+          cursors[b] = pos + 1;
+          remaining--;
+        }
+      }
+    }
+  };
+
+  drainRoundRobin(coreList);
+  drainRoundRobin(bufferList);
+  return out;
 }
 
 // Score how buildable a draft is, so the UI can show whether the repair helped

@@ -9,6 +9,7 @@ import { gzipSync } from "node:zlib";
 import { Readable } from "node:stream";
 import { EventEmitter, getEventListeners } from "node:events";
 import {
+  composeDualImageFallback,
   createProviderRegistry,
   sanitizeVisionAnalysis,
   sanitizeVisionPatch,
@@ -2161,4 +2162,122 @@ test("AC-04 & AC-06: sanitizeVisionPatch and POST /api/studio/patch enforce 1-ba
   assert.match(promptText, /12 列 × 16 行/);
   assert.match(promptText, /H7 #000000/);
   assert.match(promptText, /\(3,4=H1\)/);
+});
+
+test("scan-guard AC-04: leading bracket/brace chatter is skipped cleanly and dual-image HTTP 400 fallback stitches both images side-by-side", async (t) => {
+  // 1. Leading `[说明]` and `{注: ...}` prose before the real JSON payload must not crash
+  const noisyAnalysis = sanitizeVisionAnalysis(
+    '[识别说明] 环境观察 {注: 暖黄台灯} 结论如下：{"estimatedCols":56,"estimatedRows":67,"backgroundType":"plain","confidence":0.91}',
+  );
+  assert.equal(noisyAnalysis.estimatedCols, 56);
+  assert.equal(noisyAnalysis.estimatedRows, 67);
+
+  const noisyPatchObj = sanitizeVisionPatch(
+    '[校对说明] 参照 {注: 第 2 行} 修正：{"patches":[{"col":3,"row":2,"mardCode":"F5"}]}',
+    { cols: 8, rows: 8 },
+  );
+  assert.deepEqual(noisyPatchObj.patches, [
+    { col: 3, row: 2, mardCode: "F5" },
+  ]);
+
+  const noisyPatchArr = sanitizeVisionPatch(
+    '[校对说明] 坐标列表：[{"col":4,"row":5,"mardCode":"H7"}]',
+    { cols: 8, rows: 8 },
+  );
+  assert.deepEqual(noisyPatchArr.patches, [
+    { col: 4, row: 5, mardCode: "H7" },
+  ]);
+
+  // 2. Dual-image 400 fallback stitches Image 1 (left, #3479ab) & Image 2 (right, #fa9e48)
+  const img1Bytes = makeRealPng(24, 24); // #3479ab
+  const img2Bytes = makeRealJpeg(24, 24); // #fa9e48
+  const directStitch = await composeDualImageFallback([
+    { bytes: img1Bytes, mime: "image/png" },
+    { bytes: img2Bytes, mime: "image/jpeg" },
+  ]);
+  assert.equal(directStitch.merged, true);
+  const stitchInfo = inspectImageBytes(directStitch.image.bytes);
+  assert.equal(stitchInfo.ok, true);
+  assert.equal(stitchInfo.mime, "image/png");
+  assert.ok(
+    stitchInfo.width >= 24 * 2 + 12,
+    `expected side-by-side width >= 60, got ${stitchInfo.width}`,
+  );
+
+  // End-to-end through /api/studio/patch when multi-image requests return 400
+  const { loadImage } = await import("@napi-rs/canvas");
+  const seenBodies = [];
+  const args = await startStudio(async (url, init = {}) => {
+    if (init.method === "GET") {
+      return Response.json({ data: [{ id: "ok" }] });
+    }
+    const body = JSON.parse(init.body);
+    seenBodies.push(body);
+    const imageParts = (body.messages?.[0]?.content ?? []).filter(
+      (p) => p.type === "image_url",
+    );
+    if (imageParts.length > 1) {
+      return Response.json(
+        { error: "only 1 image_url is supported" },
+        { status: 400 },
+      );
+    }
+    return Response.json({
+      choices: [
+        {
+          message: {
+            content:
+              '[单图对照完成] {"patches":[{"col":2,"row":2,"mardCode":"H7"}]}',
+          },
+        },
+      ],
+    });
+  });
+  t.after(() => args.server.close());
+
+  for (const service of ["DeepSeek", "DashScope"]) {
+    seenBodies.length = 0;
+    const connected = await args.call("test", {
+      service,
+      model: "",
+      visionModel: service === "DeepSeek" ? "deepseek-flash" : "qwen3-vl-plus",
+      key: "sk-dual-fallback-test-123456",
+    });
+    assert.equal(connected.status, 200);
+
+    const patched = await args.call(
+      "patch",
+      {
+        confirm: true,
+        cols: 8,
+        rows: 8,
+        warpedImage: "data:image/png;base64," + img1Bytes.toString("base64"),
+        draftImage: "data:image/jpeg;base64," + img2Bytes.toString("base64"),
+      },
+      connected.doc.token,
+    );
+    assert.equal(patched.status, 200, patched.doc.error);
+    assert.deepEqual(patched.doc.patches, [
+      { col: 2, row: 2, mardCode: "H7" },
+    ]);
+    assert.equal(seenBodies.length, 3, `${service} should try 2-img twice then 1-img stitched`);
+
+    const finalContent = seenBodies[2].messages[0].content;
+    assert.equal(finalContent.length, 2, "1 text + 1 stitched image_url");
+    assert.match(finalContent[0].text, /LEFT.*RIGHT/);
+    const dataUrl = finalContent[1].image_url.url;
+    assert.match(dataUrl, /^data:image\/png;base64,/);
+
+    const b64 = dataUrl.slice("data:image/png;base64,".length);
+    const decoded = await loadImage(Buffer.from(b64, "base64"));
+    const probeCanvas = createCanvas(decoded.width, decoded.height);
+    const pctx = probeCanvas.getContext("2d");
+    pctx.drawImage(decoded, 0, 0);
+    // Left half centre (x=12, y=headerH+12=38) -> blue (#3479ab: R<90, B>140)
+    const leftPx = pctx.getImageData(12, 38, 1, 1).data;
+    assert.ok(leftPx[2] > leftPx[0] + 60, "left half must preserve Image 1 pixels");
+    // Right half centre (x=24+16+12=52, y=38) -> orange (#fa9e48: R>200, B<110)
+    const rightPx = pctx.getImageData(52, 38, 1, 1).data;
+    assert.ok(rightPx[0] > rightPx[2] + 90, "right half must preserve Image 2 pixels");
+  }
 });

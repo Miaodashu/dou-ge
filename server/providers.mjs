@@ -26,87 +26,210 @@ try {
   MARD_CODES = new Set();
 }
 
-// Extract the first balanced `{ ... }` object from model prose, respecting
-// double-quoted strings and backslash escapes. `indexOf("{")`..`lastIndexOf("}")`
-// broke whenever the model appended a trailing `{extra}` note or a brace inside
-// the JSON strings.
-function extractBalancedJsonObject(input) {
-  const start = input.indexOf("{");
-  if (start < 0) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < input.length; i++) {
-    const ch = input[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
+// Extract all balanced `{ ... }` or `[ ... ]` blocks from model prose,
+// respecting double-quoted strings and backslash escapes. Scanning all blocks
+// rather than stopping at the first bracket prevents leading notes like
+// `[校对说明]` or `{注: 暖光}` from crashing JSON.parse before the real payload.
+function extractBalancedBlocks(input, openChar, closeChar) {
+  const blocks = [];
+  let cursor = 0;
+  while (cursor < input.length) {
+    const start = input.indexOf(openChar, cursor);
+    if (start < 0) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let matchedEnd = -1;
+    for (let i = start; i < input.length; i++) {
+      const ch = input[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
       }
-      continue;
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === openChar) {
+        depth++;
+      } else if (ch === closeChar) {
+        depth--;
+        if (depth === 0) {
+          matchedEnd = i + 1;
+          break;
+        }
+      }
     }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === "{") {
-      depth++;
-    } else if (ch === "}") {
-      depth--;
-      if (depth === 0) return input.slice(start, i + 1);
+    if (matchedEnd > start) {
+      blocks.push({ start, text: input.slice(start, matchedEnd) });
+      cursor = matchedEnd;
+    } else {
+      cursor = start + 1;
     }
   }
-  return null;
+  return blocks;
 }
 
-function extractBalancedJsonArray(input) {
-  const start = input.indexOf("[");
-  if (start < 0) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < input.length; i++) {
-    const ch = input[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
+function parseFirstValidJsonObject(input) {
+  for (const block of extractBalancedBlocks(input, "{", "}")) {
+    try {
+      const val = JSON.parse(block.text);
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        return { found: true, value: val };
       }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === "[") {
-      depth++;
-    } else if (ch === "]") {
-      depth--;
-      if (depth === 0) return input.slice(start, i + 1);
+    } catch {
+      // Skip non-JSON prose braces and continue scanning.
     }
   }
-  return null;
+  return { found: false, value: null };
 }
 
-// Clean whatever a vision model said into the shape the client expects. This
-// function must never throw: malformed model output is expected, not a bug.
+function parseFirstValidPatchPayload(input) {
+  const candidates = [];
+  for (const block of extractBalancedBlocks(input, "{", "}")) {
+    try {
+      const val = JSON.parse(block.text);
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        candidates.push({ start: block.start, kind: "obj", value: val });
+      }
+    } catch {
+      // Ignore prose braces.
+    }
+  }
+  for (const block of extractBalancedBlocks(input, "[", "]")) {
+    try {
+      const val = JSON.parse(block.text);
+      if (Array.isArray(val)) {
+        candidates.push({ start: block.start, kind: "arr", value: val });
+      }
+    } catch {
+      // Ignore prose brackets such as `[校对说明]`.
+    }
+  }
+  candidates.sort((a, b) => a.start - b.start);
+  if (candidates.length === 0) return { found: false, value: null };
+
+  const preferred = candidates.find((c) => {
+    if (c.kind === "obj") return Array.isArray(c.value.patches);
+    return (
+      c.value.length === 0 ||
+      c.value.some(
+        (item) =>
+          item &&
+          typeof item === "object" &&
+          ("col" in item || "row" in item || "mardCode" in item),
+      )
+    );
+  });
+  const chosen = preferred ?? candidates[0];
+  return {
+    found: true,
+    value: chosen.kind === "arr" ? { patches: chosen.value } : chosen.value,
+  };
+}
+
+let cachedCanvasLib = undefined;
+async function loadCanvasLib() {
+  if (cachedCanvasLib !== undefined) return cachedCanvasLib;
+  try {
+    cachedCanvasLib = await import("@napi-rs/canvas");
+  } catch {
+    cachedCanvasLib = null;
+  }
+  return cachedCanvasLib;
+}
+
+// Stitch two validated reference images (Image 1: rectified photo with rulers;
+// Image 2: current bead draft with cyan suspect boxes & rulers) side-by-side
+// when an OpenAI-compatible or DashScope endpoint rejects multi-image arrays
+// with HTTP 400, so the model never loses the second draft reference image.
+export async function composeDualImageFallback(imageList) {
+  if (!Array.isArray(imageList) || imageList.length < 2) {
+    return { image: imageList?.[0] ?? null, merged: false };
+  }
+  const lib = await loadCanvasLib();
+  if (!lib?.createCanvas || !lib?.loadImage) {
+    return { image: imageList[0], merged: false };
+  }
+  try {
+    const [im1, im2] = await Promise.all([
+      lib.loadImage(imageList[0].bytes),
+      lib.loadImage(imageList[1].bytes),
+    ]);
+    if (im1.width <= 0 || im1.height <= 0 || im2.width <= 0 || im2.height <= 0) {
+      return { image: imageList[0], merged: false };
+    }
+    const gap = 16;
+    const headerH = 26;
+    const rawTotalW = im1.width + gap + im2.width;
+    const rawMaxH = Math.max(im1.height, im2.height);
+    const scale = Math.min(
+      1,
+      2048 / Math.max(1, rawTotalW),
+      (1080 - headerH) / Math.max(1, rawMaxH),
+    );
+    const w1 = Math.max(1, Math.round(im1.width * scale));
+    const h1 = Math.max(1, Math.round(im1.height * scale));
+    const w2 = Math.max(1, Math.round(im2.width * scale));
+    const h2 = Math.max(1, Math.round(im2.height * scale));
+    const totalW = w1 + gap + w2;
+    const totalH = headerH + Math.max(h1, h2);
+
+    const canvas = lib.createCanvas(totalW, totalH);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, totalW, totalH);
+
+    ctx.fillStyle = "#1d2939";
+    ctx.fillRect(0, 0, totalW, headerH);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "600 12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("LEFT: Image 1 (Photo)", w1 * 0.5, headerH * 0.5);
+    ctx.fillText(
+      "RIGHT: Image 2 (Draft)",
+      w1 + gap + w2 * 0.5,
+      headerH * 0.5,
+    );
+
+    ctx.fillStyle = "#d0d5dd";
+    ctx.fillRect(w1 + Math.floor(gap / 2) - 1, headerH, 2, totalH - headerH);
+
+    ctx.drawImage(im1, 0, headerH, w1, h1);
+    ctx.drawImage(im2, w1 + gap, headerH, w2, h2);
+
+    const pngBytes = canvas.toBuffer("image/png");
+    return {
+      image: { bytes: pngBytes, mime: "image/png" },
+      merged: true,
+    };
+  } catch {
+    return { image: imageList[0], merged: false };
+  }
+}
+
+const DUAL_STITCH_PROMPT_NOTE =
+  "\n[单图并排对照说明：因接口限制，图 1（左侧 LEFT：正交拉直实拍图）与图 2（右侧 RIGHT：当前识别豆稿与青色可疑框）已左右并排合成为同一张对照图，两侧 1-based 行列标尺完全一致，请左右比对输出补丁 JSON。]";
+
+// Clean whatever a vision model said into the shape the client expects.
 export function sanitizeVisionAnalysis(raw) {
   let parsed = raw;
   if (typeof raw === "string") {
     let text = raw.trim();
     // Tolerate Markdown code fences and prose around the JSON object.
     text = text.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "");
-    const json = extractBalancedJsonObject(text);
-    if (!json) {
+    const extracted = parseFirstValidJsonObject(text);
+    if (!extracted.found) {
       throw new Error("视觉模型返回了无法解析的内容");
     }
-    parsed = JSON.parse(json);
+    parsed = extracted.value;
   }
   const obj =
     parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
@@ -235,21 +358,11 @@ export function sanitizeVisionPatch(
   if (typeof raw === "string") {
     let text = raw.trim();
     text = text.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
-    const arrStart = text.indexOf("[");
-    const objStart = text.indexOf("{");
-    if (arrStart >= 0 && (objStart < 0 || arrStart < objStart)) {
-      const arrJson = extractBalancedJsonArray(text);
-      if (!arrJson) {
-        throw new Error("视觉模型返回了无法解析的补丁内容");
-      }
-      parsed = { patches: JSON.parse(arrJson) };
-    } else {
-      const json = extractBalancedJsonObject(text);
-      if (!json) {
-        throw new Error("视觉模型返回了无法解析的补丁内容");
-      }
-      parsed = JSON.parse(json);
+    const extracted = parseFirstValidPatchPayload(text);
+    if (!extracted.found) {
+      throw new Error("视觉模型返回了无法解析的补丁内容");
     }
+    parsed = extracted.value;
   }
 
   const maxCol =
@@ -505,11 +618,11 @@ function createOpenAICompatibleAdapter({
           : image
             ? [image]
             : [];
-      const makeMessages = (imgs) => [
+      const makeMessages = (imgs, textPrompt = prompt) => [
         {
           role: "user",
           content: [
-            { type: "text", text: prompt },
+            { type: "text", text: textPrompt },
             ...imgs.map((img) => ({
               type: "image_url",
               image_url: {
@@ -522,7 +635,7 @@ function createOpenAICompatibleAdapter({
       ];
       const useThinkingControl =
         id === "DeepSeek" || /deepseek/i.test(String(model || ""));
-      const send = ({ imgs, withJsonFormat, withThinking }) =>
+      const send = ({ imgs, textPrompt = prompt, withJsonFormat, withThinking }) =>
         sendRequest(request, cleanBase + "/chat/completions", {
           method: "POST",
           headers: {
@@ -531,7 +644,7 @@ function createOpenAICompatibleAdapter({
           },
           body: JSON.stringify({
             model,
-            messages: makeMessages(imgs),
+            messages: makeMessages(imgs, textPrompt),
             ...(withJsonFormat
               ? { response_format: { type: "json_object" } }
               : {}),
@@ -559,8 +672,12 @@ function createOpenAICompatibleAdapter({
       }
       if (res.status === 400 && imageList.length > 1) {
         await res.body?.cancel();
+        const fallback = await composeDualImageFallback(imageList);
         res = await send({
-          imgs: [imageList[0]],
+          imgs: fallback.image ? [fallback.image] : [imageList[0]],
+          textPrompt: fallback.merged
+            ? prompt + DUAL_STITCH_PROMPT_NOTE
+            : prompt,
           withJsonFormat: false,
           withThinking: false,
         });
@@ -1097,11 +1214,11 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
           : image
             ? [image]
             : [];
-      const makeMessages = (imgs) => [
+      const makeMessages = (imgs, textPrompt = prompt) => [
         {
           role: "user",
           content: [
-            { type: "text", text: prompt },
+            { type: "text", text: textPrompt },
             ...imgs.map((img) => ({
               type: "image_url",
               image_url: {
@@ -1118,7 +1235,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
         : /qwen/i.test(modelId)
           ? { enable_thinking: false }
           : {};
-      const send = (imgs, options = {}) =>
+      const send = (imgs, options = {}, textPrompt = prompt) =>
         sendRequest(request, `${compatBase}/chat/completions`, {
           method: "POST",
           headers: {
@@ -1127,7 +1244,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
           },
           body: JSON.stringify({
             model,
-            messages: makeMessages(imgs),
+            messages: makeMessages(imgs, textPrompt),
             ...options,
             temperature: 0.1,
             max_tokens: 4096,
@@ -1145,7 +1262,12 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
       }
       if (res.status === 400 && imageList.length > 1) {
         await res.body?.cancel();
-        res = await send([imageList[0]]);
+        const fallback = await composeDualImageFallback(imageList);
+        res = await send(
+          fallback.image ? [fallback.image] : [imageList[0]],
+          {},
+          fallback.merged ? prompt + DUAL_STITCH_PROMPT_NOTE : prompt,
+        );
       }
       if (!res.ok) {
         throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });

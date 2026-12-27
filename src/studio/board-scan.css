@@ -66,6 +66,196 @@
 
 /* --- step 1 ------------------------------------------------------------- */
 
+/* --- step 1: side-by-side kind cards ----------------------------------- */
+
+.scan-step-title:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.scan-kind-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.scan-kind-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--edge);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.scan-kind-card[aria-pressed="true"] {
+  border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 10%, #fff);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--green) 42%, transparent);
+}
+
+.scan-kind-illust {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  color: var(--ink);
+}
+
+.scan-kind-card[aria-pressed="true"] .scan-kind-illust {
+  color: var(--green);
+}
+
+.scan-kind-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.scan-kind-copy b {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.scan-kind-copy small {
+  font-size: 11px;
+  line-height: 1.35;
+  color: color-mix(in srgb, var(--ink) 64%, transparent);
+}
+
+@media (max-width: 420px) {
+  .scan-kind-card {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 8px 9px;
+  }
+  .scan-kind-illust {
+    width: 28px;
+    height: 28px;
+  }
+}
+
+.scan-calibration-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.scan-inline-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(254, 243, 199, 0.45);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.scan-inline-confirm button {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.scan-import-mode-row {
+  margin-bottom: 8px;
+}
+
+.scan-import5.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+  cursor: default;
+}
+
+/* AI Config dialog compact spacing & 3-tier capability badges */
+.ai-config-stack5 {
+  gap: 8px;
+  min-width: 0;
+}
+
+.ai-field-group5 {
+  gap: 6px;
+  min-width: 0;
+}
+
+.ai-cap-badges5 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+
+.ai-cap-badge5 {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  background: rgba(0, 0, 0, 0.025);
+  min-width: 0;
+}
+
+.ai-cap-badge5 b {
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.ai-cap-badge5 small {
+  font-size: 11px;
+  line-height: 1.3;
+  color: color-mix(in srgb, var(--ink) 70%, transparent);
+}
+
+.ai-cap-badge5.is-ok {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.09);
+}
+
+.ai-cap-badge5.is-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.ai-cap-badge5.is-off {
+  opacity: 0.78;
+}
+
+.ai-connect-status5 {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(14, 138, 214, 0.28);
+  background: rgba(14, 138, 214, 0.08);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+@media (max-width: 440px) {
+  .ai-cap-badges5 {
+    grid-template-columns: 1fr;
+  }
+}
+
 .scan-drop {
   display: flex;
   align-items: center;

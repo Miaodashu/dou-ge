@@ -368,7 +368,7 @@ export function GridSizeBar({
             onClick={onAutoLock}
             disabled={autoLockDisabled}
           >
-            自动锁相格数
+            自动数行列
           </button>
         )}
         {extraActions}

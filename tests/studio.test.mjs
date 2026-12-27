@@ -700,3 +700,78 @@ test("AC-07: fx wrappers degrade cleanly without WebGL or DOM globals in Node", 
   );
   assert.match(btnHtml, /AI 补丁精修/);
 });
+
+test("scan-guard AC-06: AI capability badges, non-JSON gateway errors, and hostname-aware privacy copy", async () => {
+  const ai = await bundleStudio("src/studio/AI.tsx");
+
+  // 1. Hostname-aware privacy copy never falsely claims local-only on public HTTPS domains
+  const loopback = ai.describeDeploymentPrivacy("127.0.0.1", false);
+  assert.equal(loopback.mode, "loopback");
+  assert.match(loopback.aiDialogCopy, /本机回环/);
+  assert.match(loopback.uploadStepCopy, /不落盘/);
+
+  const publicSite = ai.describeDeploymentPrivacy("douge.pengonline.com", false);
+  assert.equal(publicSite.mode, "public_https");
+  assert.match(publicSite.aiDialogCopy, /HTTPS 网关转发至您所选的模型服务商/);
+  assert.ok(!/本机回环/.test(publicSite.aiDialogCopy));
+  assert.ok(!/本机回环/.test(publicSite.uploadStepCopy));
+
+  const staticPreview = ai.describeDeploymentPrivacy("douge.pengonline.com", true);
+  assert.equal(staticPreview.mode, "static_preview");
+
+  // 2. Non-JSON gateway errors distinguish 502/504/413 from unstarted local service
+  assert.match(
+    ai.classifyNonJsonGatewayError(502, "douge.pengonline.com"),
+    /服务网关或上游响应异常（HTTP 502）.*已保留当前豆稿/,
+  );
+  assert.match(
+    ai.classifyNonJsonGatewayError(413, "douge.pengonline.com"),
+    /HTTP 413/,
+  );
+  assert.match(
+    ai.classifyNonJsonGatewayError(200, "127.0.0.1"),
+    /本机 AI 服务未就绪/,
+  );
+  assert.match(
+    ai.classifyNonJsonGatewayError(200, "douge.pengonline.com"),
+    /未启用 AI 网关服务/,
+  );
+
+  // 3. Three-tier capability badges (`看图识别` / `局部补丁修正` / `整图重绘`)
+  const pureVision = ai.computeCapabilityBadges({
+    connected: true,
+    visionOnlyProvider: true,
+    model: "",
+    capabilities: {
+      visionAnalyze: true,
+      imageGenerate: false,
+      referenceImage: false,
+      transparentBg: false,
+    },
+    imageVerified: false,
+  });
+  assert.deepEqual(
+    pureVision.map((b) => [b.title, b.tone]),
+    [
+      ["看图识别", "ok"],
+      ["局部补丁修正", "ok"],
+      ["整图重绘", "off"],
+    ],
+  );
+
+  const unverifiedRedraw = ai.computeCapabilityBadges({
+    connected: true,
+    visionOnlyProvider: false,
+    model: "doubao-seededit-3-0-i2i-250628",
+    capabilities: {
+      visionAnalyze: true,
+      imageGenerate: true,
+      referenceImage: true,
+      transparentBg: false,
+    },
+    imageVerified: false,
+  });
+  assert.equal(unverifiedRedraw[2].title, "整图重绘");
+  assert.equal(unverifiedRedraw[2].tone, "warn");
+  assert.match(unverifiedRedraw[2].status, /未验证/);
+});

@@ -1,4 +1,6 @@
+import type { RefObject } from "react";
 import type { BoardScanKind } from "../../algorithm/board-scan";
+import { describeDeploymentPrivacy } from "../AI";
 import {
   readImagePixels,
   validateImageFile,
@@ -51,30 +53,146 @@ export async function loadImageFile(file: File, signal: AbortSignal) {
 type KindProps = {
   kind: BoardScanKind;
   changeKind: (kind: BoardScanKind) => void;
+  compact?: boolean;
 };
-export function ScanKindPicker({ kind, changeKind }: KindProps) {
+
+export function ScanKindPicker({
+  kind,
+  changeKind,
+  compact = false,
+}: KindProps) {
+  if (compact) {
+    return (
+      <>
+        <span>实拍类型</span>
+        <div className="scan-chips" role="group" aria-label="实拍类型">
+          <button
+            type="button"
+            aria-pressed={kind === "pegboard_wip"}
+            onClick={() => changeKind("pegboard_wip")}
+          >
+            还在钉板上（半成品）
+          </button>
+          <button
+            type="button"
+            aria-pressed={kind === "ironed_piece"}
+            onClick={() => changeKind("ironed_piece")}
+          >
+            已经熨烫好（成品）
+          </button>
+        </div>
+      </>
+    );
+  }
+
   return (
-    <>
-      <span>实拍类型</span>
-      <div className="scan-chips" role="group" aria-label="实拍类型">
-        <button
-          type="button"
-          aria-pressed={kind === "pegboard_wip"}
-          onClick={() => changeKind("pegboard_wip")}
+    <div className="scan-kind-cards" role="group" aria-label="实拍类型">
+      <button
+        type="button"
+        className="scan-kind-card"
+        aria-label="还在钉板上（半成品）"
+        aria-describedby="scan-kind-wip-desc"
+        aria-pressed={kind === "pegboard_wip"}
+        onClick={() => changeKind("pegboard_wip")}
+      >
+        <svg
+          className="scan-kind-illust"
+          viewBox="0 0 40 40"
+          aria-hidden="true"
         >
-          钉板垫板图（半成品）
-        </button>
-        <button
-          type="button"
-          aria-pressed={kind === "ironed_piece"}
-          onClick={() => changeKind("ironed_piece")}
+          <rect
+            x="3"
+            y="3"
+            width="34"
+            height="34"
+            rx="6"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+          />
+          <circle cx="13" cy="13" r="4.2" fill="currentColor" />
+          <circle cx="13" cy="13" r="1.4" fill="var(--paper, #fff)" />
+          <circle
+            cx="27"
+            cy="13"
+            r="2"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+          />
+          <circle
+            cx="13"
+            cy="27"
+            r="2"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+          />
+          <circle cx="27" cy="27" r="4.2" fill="currentColor" />
+          <circle cx="27" cy="27" r="1.4" fill="var(--paper, #fff)" />
+        </svg>
+        <span className="scan-kind-copy">
+          <b>还在钉板上（半成品）</b>
+          <small id="scan-kind-wip-desc">可见空钉柱 · 垫板摆豆图</small>
+        </span>
+      </button>
+      <button
+        type="button"
+        className="scan-kind-card"
+        aria-label="已经熨烫好（成品）"
+        aria-describedby="scan-kind-ironed-desc"
+        aria-pressed={kind === "ironed_piece"}
+        onClick={() => changeKind("ironed_piece")}
+      >
+        <svg
+          className="scan-kind-illust"
+          viewBox="0 0 40 40"
+          aria-hidden="true"
         >
-          已熨烫成品图
-        </button>
-      </div>
-    </>
+          <rect
+            x="6"
+            y="6"
+            width="13"
+            height="13"
+            rx="3"
+            fill="currentColor"
+          />
+          <rect
+            x="21"
+            y="6"
+            width="13"
+            height="13"
+            rx="3"
+            fill="currentColor"
+            opacity="0.72"
+          />
+          <rect
+            x="6"
+            y="21"
+            width="13"
+            height="13"
+            rx="3"
+            fill="currentColor"
+            opacity="0.72"
+          />
+          <rect
+            x="21"
+            y="21"
+            width="13"
+            height="13"
+            rx="3"
+            fill="currentColor"
+          />
+        </svg>
+        <span className="scan-kind-copy">
+          <b>已经熨烫好（成品）</b>
+          <small id="scan-kind-ironed-desc">已烫融脱板 · 桌面或切割垫</small>
+        </span>
+      </button>
+    </div>
   );
 }
+
 export function ScanUploadStep({
   kind,
   changeKind,
@@ -84,10 +202,13 @@ export function ScanUploadStep({
   cols,
   rows,
   specChoice,
+  prevPhotoSize,
+  headingRef,
   pick,
   onContinue,
   onSize,
   onSpec,
+  onRestorePrevSize,
 }: KindProps & {
   busy: boolean;
   hasPhoto: boolean;
@@ -95,21 +216,22 @@ export function ScanUploadStep({
   cols: number;
   rows: number;
   specChoice: string;
+  prevPhotoSize?: { w: number; h: number; spec: string } | null;
+  headingRef?: RefObject<HTMLHeadingElement | null>;
   pick: (file?: File) => void;
   onContinue: () => void;
   onSize: (w: number, h: number) => void;
   onSpec: (spec: string) => void;
+  onRestorePrevSize?: () => void;
 }) {
+  const privacy = describeDeploymentPrivacy();
   return (
     <section className="scan-step">
-      <h3>1　选择照片</h3>
-      <p className="scan-hint">
-        本机自动锁相识别完全离线、不上传图片；点击「AI 智能识别」或「AI
-        修图」时会先确认再通过本机回环网关发往你配置的厂商，原图与密钥不会落盘。
-      </p>
-      <div className="scan-row">
-        <ScanKindPicker kind={kind} changeKind={changeKind} />
-      </div>
+      <h3 ref={headingRef} tabIndex={-1} className="scan-step-title">
+        1　选择照片与类型
+      </h3>
+      <p className="scan-hint">{privacy.uploadStepCopy}</p>
+      <ScanKindPicker kind={kind} changeKind={changeKind} />
       <label className="scan-drop">
         <input
           type="file"
@@ -147,6 +269,13 @@ export function ScanUploadStep({
               {p.label}
             </button>
           ))}
+          {prevPhotoSize &&
+            onRestorePrevSize &&
+            (prevPhotoSize.w !== cols || prevPhotoSize.h !== rows) && (
+              <button type="button" onClick={onRestorePrevSize}>
+                沿用上张尺寸 {prevPhotoSize.w}×{prevPhotoSize.h}
+              </button>
+            )}
         </div>
       </div>
       <div className="scan-row">

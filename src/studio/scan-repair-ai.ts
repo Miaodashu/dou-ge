@@ -21,12 +21,60 @@ import {
 import {
   craftScore,
   diffGridCells,
+  enforceProtectedCells,
   repairScannedGrid,
+  sampleSuspectCellsStratified,
+  type ProtectedAnchor,
 } from "../algorithm/draft-repair";
 import { loadImage, readImagePixels } from "./image-io";
 import type { CraftPrompt, RepairFacts } from "./prompt-registry";
 
+export {
+  enforceProtectedCells,
+  sampleSuspectCellsStratified,
+  type ProtectedAnchor,
+};
+
 export type RepairScope = "local_guarded" | "full_redraw";
+
+export type LockedPaletteConflict = {
+  count: number;
+  paletteIds: number[];
+  codes: string[];
+};
+
+export function detectLockedPaletteConflicts(
+  manualAnchors: readonly ProtectedAnchor[] | undefined,
+  allowedPaletteIds: readonly number[] | undefined,
+): LockedPaletteConflict {
+  if (
+    !manualAnchors ||
+    manualAnchors.length === 0 ||
+    !allowedPaletteIds ||
+    allowedPaletteIds.length === 0
+  ) {
+    return { count: 0, paletteIds: [], codes: [] };
+  }
+  const allowSet = new Set(allowedPaletteIds);
+  const conflictIds: number[] = [];
+  const seen = new Set<number>();
+  let count = 0;
+  for (const a of manualAnchors) {
+    if (!a || !Number.isInteger(a.paletteId) || a.paletteId < 0) continue;
+    if (!allowSet.has(a.paletteId)) {
+      count++;
+      if (!seen.has(a.paletteId)) {
+        seen.add(a.paletteId);
+        conflictIds.push(a.paletteId);
+      }
+    }
+  }
+  return {
+    count,
+    paletteIds: conflictIds,
+    codes: conflictIds.map((id) => paletteCodes[id]).filter(Boolean),
+  };
+}
 
 export type SubjectGridBox = {
   minCol: number;
@@ -55,10 +103,15 @@ export type RepairInput = {
   suspectMask?: Uint8Array;
   repairScope?: RepairScope;
   referenceSubjectBox?: SubjectGridBox | null;
-  // When false (e.g. external flat chart import), skip reference subject-box
-  // mapping and phase nudges so standard evenly-spaced charts sample at exact
-  // cell centres without touching bead-rim antialiasing.
+  // When false (e.g. full-canvas external flat chart import), skip reference
+  // subject-box mapping and phase nudges.
   alignToReference?: boolean;
+  // When false, align to `referenceSubjectBox` if present without running
+  // sub-cell phase nudges (ideal for front-on external flat charts).
+  enablePhaseNudge?: boolean;
+  // Unconditional user locks preserved in both local_guarded and full_redraw.
+  manualEmptyCells?: readonly number[];
+  manualAnchors?: readonly ProtectedAnchor[];
 };
 
 export type RepairOutcome = {
@@ -79,20 +132,108 @@ export type RepairOutcome = {
   changedCells: number[];
   // Present when a model call failed or was rejected, so the UI can say why.
   reason?: string;
+  // Non-empty when user-locked colour anchors sit outside `allowedPaletteIds`.
+  lockedConflicts?: LockedPaletteConflict;
 };
 
 export function computeSubjectGridBox(
   grid: readonly number[],
   cols: number,
   rows: number,
+  options: { ignoreIsolatedStrays?: boolean } = {},
 ): SubjectGridBox | null {
+  const n = cols * rows;
+  if (n <= 0) return null;
+
+  let totalBeads = 0;
+  for (let i = 0; i < n && i < grid.length; i++) {
+    if ((grid[i] ?? -1) >= 0) totalBeads++;
+  }
+  if (totalBeads === 0) return null;
+
+  let keepMask: Uint8Array | null = null;
+  if (options.ignoreIsolatedStrays !== false && totalBeads >= 16) {
+    const visited = new Uint8Array(n);
+    const comps: number[][] = [];
+    for (let i = 0; i < n && i < grid.length; i++) {
+      if ((grid[i] ?? -1) < 0 || visited[i]) continue;
+      const comp: number[] = [];
+      const queue = [i];
+      visited[i] = 1;
+      for (let head = 0; head < queue.length; head++) {
+        const cur = queue[head];
+        comp.push(cur);
+        const cx = cur % cols;
+        const cy = (cur - cx) / cols;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+            const ni = ny * cols + nx;
+            if (visited[ni] || (grid[ni] ?? -1) < 0) continue;
+            visited[ni] = 1;
+            queue.push(ni);
+          }
+        }
+      }
+      comps.push(comp);
+    }
+
+    const maxSize = comps.reduce((m, c) => (c.length > m ? c.length : m), 0);
+    if (maxSize >= 8) {
+      const solidSet = new Uint8Array(n);
+      for (const comp of comps) {
+        if (comp.length >= 3) {
+          for (const idx of comp) solidSet[idx] = 1;
+        }
+      }
+      const nextMask = new Uint8Array(n);
+      nextMask.set(solidSet);
+      for (const comp of comps) {
+        if (comp.length >= 3) continue;
+        let nearSolid = false;
+        for (const idx of comp) {
+          const cx = idx % cols;
+          const cy = (idx - cx) / cols;
+          for (
+            let ny = Math.max(0, cy - 2);
+            ny <= Math.min(rows - 1, cy + 2) && !nearSolid;
+            ny++
+          ) {
+            for (
+              let nx = Math.max(0, cx - 2);
+              nx <= Math.min(cols - 1, cx + 2);
+              nx++
+            ) {
+              if (solidSet[ny * cols + nx]) {
+                nearSolid = true;
+                break;
+              }
+            }
+          }
+          if (nearSolid) break;
+        }
+        if (nearSolid) {
+          for (const idx of comp) nextMask[idx] = 1;
+        }
+      }
+      let keptCount = 0;
+      for (let i = 0; i < n; i++) if (nextMask[i]) keptCount++;
+      if (keptCount > 0) keepMask = nextMask;
+    }
+  }
+
   let minCol = cols;
   let minRow = rows;
   let maxCol = -1;
   let maxRow = -1;
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
-      if ((grid[y * cols + x] ?? -1) < 0) continue;
+      const idx = y * cols + x;
+      if ((grid[idx] ?? -1) < 0) continue;
+      if (keepMask && !keepMask[idx]) continue;
       if (x < minCol) minCol = x;
       if (x > maxCol) maxCol = x;
       if (y < minRow) minRow = y;
@@ -136,6 +277,80 @@ export function remapGridToAllowed(
     }
   }
   return out;
+}
+
+// Project a candidate grid with excess colours down to `maxColors` (e.g. 12),
+// prioritising colours already established in `baseGrid`, while keeping any
+// manual colour anchors untouched.
+export function projectGridToPaletteBudget(
+  grid: readonly number[],
+  baseGrid: readonly number[],
+  maxColors: number,
+  options: {
+    cols?: number;
+    rows?: number;
+    suspectMask?: Uint8Array;
+    repairScope?: RepairScope;
+    manualEmptyCells?: readonly number[];
+    manualAnchors?: readonly ProtectedAnchor[];
+  } = {},
+): number[] {
+  const cap = Math.max(1, Math.floor(maxColors));
+  const baseCounts = new Map<number, number>();
+  for (const v of baseGrid) {
+    if (v >= 0) baseCounts.set(v, (baseCounts.get(v) ?? 0) + 1);
+  }
+  const candCounts = new Map<number, number>();
+  for (const v of grid) {
+    if (v >= 0) candCounts.set(v, (candCounts.get(v) ?? 0) + 1);
+  }
+  const anchorSet = new Set<number>(
+    (options.manualAnchors ?? [])
+      .map((a) => a.paletteId)
+      .filter((id) => Number.isInteger(id) && id >= 0),
+  );
+
+  const allIds = [...new Set([...baseCounts.keys(), ...candCounts.keys()])];
+  allIds.sort((a, b) => {
+    const aPin = anchorSet.has(a) ? 1 : 0;
+    const bPin = anchorSet.has(b) ? 1 : 0;
+    if (aPin !== bPin) return bPin - aPin;
+    const aBase = baseCounts.has(a) ? 1 : 0;
+    const bBase = baseCounts.has(b) ? 1 : 0;
+    if (aBase !== bBase) return bBase - aBase;
+    return (
+      (candCounts.get(b) ?? 0) +
+      (baseCounts.get(b) ?? 0) -
+      ((candCounts.get(a) ?? 0) + (baseCounts.get(a) ?? 0)) || a - b
+    );
+  });
+
+  const keep = allIds.slice(0, cap);
+  const projected = remapGridToAllowed(grid, keep);
+  if (options.cols && options.rows) {
+    return enforceProtectedCells(projected, {
+      baseGrid,
+      cols: options.cols,
+      rows: options.rows,
+      suspectMask: options.suspectMask,
+      repairScope: options.repairScope,
+      manualEmptyCells: options.manualEmptyCells,
+      manualAnchors: options.manualAnchors,
+    });
+  }
+  if (options.manualEmptyCells) {
+    for (const idx of options.manualEmptyCells) {
+      if (idx >= 0 && idx < projected.length) projected[idx] = -1;
+    }
+  }
+  if (options.manualAnchors) {
+    for (const a of options.manualAnchors) {
+      if (a.cellIndex >= 0 && a.cellIndex < projected.length) {
+        projected[a.cellIndex] = a.paletteId;
+      }
+    }
+  }
+  return projected;
 }
 
 // Derive the facts the prompt builder needs from the current draft.
@@ -288,6 +503,7 @@ export type SampleLatticeOptions = {
   suspectMask?: Uint8Array;
   localOverflow?: boolean;
   alignToReference?: boolean;
+  enablePhaseNudge?: boolean;
 };
 
 function sampleSubGridAtOffset(
@@ -512,7 +728,12 @@ export function sampleImageData(
     0,
   );
 
-  if (!allowAlign || !options.referenceGrid || options.localOverflow) {
+  if (
+    !allowAlign ||
+    options.enablePhaseNudge === false ||
+    !options.referenceGrid ||
+    options.localOverflow
+  ) {
     return baseSample;
   }
 
@@ -772,6 +993,8 @@ function evaluate(
     maxColors: effectiveMaxColorsFor(input),
     strictMaxColors: input.maxColors !== undefined,
     fillNeighbours: 5,
+    manualEmptyCells: input.manualEmptyCells,
+    manualAnchors: input.manualAnchors,
   });
 
   if (scope === "local_guarded" && input.suspectMask) {
@@ -786,12 +1009,15 @@ function evaluate(
     if (anchorCount >= 8 && anchorScore < 0.45) {
       return null;
     }
-    const fused = Array.from(input.grid, (v) => (v >= 0 ? v : -1));
-    for (let i = 0; i < cols * rows && i < input.suspectMask.length; i++) {
-      if (input.suspectMask[i]) {
-        fused[i] = cleaned.grid[i];
-      }
-    }
+    const fused = enforceProtectedCells(cleaned.grid, {
+      baseGrid: input.grid,
+      cols,
+      rows,
+      suspectMask: input.suspectMask,
+      repairScope: "local_guarded",
+      manualEmptyCells: input.manualEmptyCells,
+      manualAnchors: input.manualAnchors,
+    });
     if (!candidateIsPlausible(fused, input.grid, cols, rows, context)) {
       return null;
     }
@@ -805,16 +1031,22 @@ function evaluate(
     };
   }
 
-  if (
-    !candidateIsPlausible(cleaned.grid, input.grid, cols, rows, context)
-  ) {
+  const guardedFull = enforceProtectedCells(cleaned.grid, {
+    baseGrid: input.grid,
+    cols,
+    rows,
+    repairScope: "full_redraw",
+    manualEmptyCells: input.manualEmptyCells,
+    manualAnchors: input.manualAnchors,
+  });
+  if (!candidateIsPlausible(guardedFull, input.grid, cols, rows, context)) {
     return null;
   }
-  const score = craftScore(cleaned.grid, cols, rows);
+  const score = craftScore(guardedFull, cols, rows);
   return {
-    grid: cleaned.grid,
+    grid: guardedFull,
     score: score.total,
-    colors: cleaned.colorsAfter,
+    colors: countDistinctColors(guardedFull),
     beads: score.beads,
     anchorScore: 1,
   };
@@ -833,20 +1065,29 @@ export function localRepair(input: RepairInput): RepairOutcome {
       maxColors: effectiveMaxColorsFor(input),
       strictMaxColors: input.maxColors !== undefined,
       fillNeighbours: 5,
+      suspectMask: input.suspectMask,
+      repairScope: input.repairScope,
+      manualEmptyCells: input.manualEmptyCells,
+      manualAnchors: input.manualAnchors,
     },
   );
-  let finalGrid = repaired.grid;
-  if (input.repairScope === "local_guarded" && input.suspectMask) {
-    finalGrid = Array.from(constrained);
-    for (
-      let i = 0;
-      i < input.cols * input.rows && i < input.suspectMask.length;
-      i++
-    ) {
-      if (input.suspectMask[i]) finalGrid[i] = repaired.grid[i];
-    }
-  }
+  // Post-condition guard runs AFTER both `remapGridToAllowed` and `maxColors`
+  // folding so locked high-confidence cells (in `local_guarded`) and manual
+  // empty/colour anchors (in every mode) are 100% preserved.
+  const finalGrid = enforceProtectedCells(repaired.grid, {
+    baseGrid: input.grid,
+    cols: input.cols,
+    rows: input.rows,
+    suspectMask: input.suspectMask,
+    repairScope: input.repairScope,
+    manualEmptyCells: input.manualEmptyCells,
+    manualAnchors: input.manualAnchors,
+  });
   const after = craftScore(finalGrid, input.cols, input.rows);
+  const lockedConflicts = detectLockedPaletteConflicts(
+    input.manualAnchors,
+    input.allowedPaletteIds,
+  );
   return {
     grid: finalGrid,
     image: "",
@@ -857,6 +1098,7 @@ export function localRepair(input: RepairInput): RepairOutcome {
     candidates: 0,
     fellBack: false,
     changedCells: diffGridCells(input.grid, finalGrid),
+    ...(lockedConflicts.count > 0 ? { lockedConflicts } : {}),
   };
 }
 
@@ -885,26 +1127,44 @@ export async function gridFromRepairedImages(
   const baseline =
     input.baselineScore ?? Math.max(before.total, local.scoreAfter);
 
+  const lockedConflicts = detectLockedPaletteConflicts(
+    input.manualAnchors,
+    input.allowedPaletteIds,
+  );
+  const conflictField = lockedConflicts.count > 0 ? { lockedConflicts } : {};
+  const protectCopy = (cand: readonly number[]) =>
+    enforceProtectedCells(cand, {
+      baseGrid: input.grid,
+      cols,
+      rows,
+      suspectMask: input.suspectMask,
+      repairScope: scope,
+      manualEmptyCells: input.manualEmptyCells,
+      manualAnchors: input.manualAnchors,
+    });
+
   if (scope === "local_guarded" && input.suspectMask) {
     let suspectCount = 0;
     for (let i = 0; i < cols * rows && i < input.suspectMask.length; i++) {
       if (input.suspectMask[i]) suspectCount++;
     }
     if (suspectCount === 0) {
-      const copy = Array.from(input.grid, (v) => (v >= 0 ? v : -1));
+      const copy = protectCopy(input.grid);
+      const copyScore = craftScore(copy, cols, rows);
       return {
         grid: copy,
         image: "",
         scoreBefore: before.total,
-        scoreAfter: before.total,
+        scoreAfter: copyScore.total,
         colors: countDistinctColors(copy),
-        beads: before.beads,
+        beads: copyScore.beads,
         candidates: images.filter(Boolean).length,
         fellBack: true,
-        changedCells: [],
+        changedCells: diffGridCells(input.grid, copy),
         reason:
           input.failureReason ??
           "当前没有待修复的可疑格，已保留高置信原稿；如需整盘重绘请切换「全图重绘」",
+        ...conflictField,
       };
     }
   }
@@ -943,6 +1203,7 @@ export async function gridFromRepairedImages(
       suspectMask: input.suspectMask,
       localOverflow,
       alignToReference: input.alignToReference,
+      enablePhaseNudge: input.enablePhaseNudge,
     });
     const result = evaluate(raw, input, cols, rows, context, scope);
     if (
@@ -958,9 +1219,7 @@ export async function gridFromRepairedImages(
 
   if (!best) {
     const safeCopy =
-      scope === "local_guarded"
-        ? Array.from(input.grid, (v) => (v >= 0 ? v : -1))
-        : local.grid;
+      scope === "local_guarded" ? protectCopy(input.grid) : local.grid;
     const safeAfter = craftScore(safeCopy, cols, rows);
     return {
       grid: safeCopy,
@@ -977,63 +1236,75 @@ export async function gridFromRepairedImages(
         (candidates
           ? "AI 返回的图纸与实拍高置信锚点差距过大，已保留本地识别结果"
           : "AI 修图没有返回可用图片，已保留本地识别结果"),
+      ...conflictField,
     };
   }
 
   if (scope === "local_guarded") {
-    const changedCells = diffGridCells(input.grid, best.grid);
+    const guardedBest = protectCopy(best.grid);
+    const changedCells = diffGridCells(input.grid, guardedBest);
     if (changedCells.length === 0) {
+      const kept = protectCopy(input.grid);
       return {
-        grid: Array.from(input.grid, (v) => (v >= 0 ? v : -1)),
+        grid: kept,
         image: "",
         scoreBefore: before.total,
         scoreAfter: before.total,
-        colors: countDistinctColors(input.grid),
-        beads: before.beads,
-        candidates,
-        fellBack: true,
-        changedCells: [],
-        reason: input.failureReason ?? "AI 局部精修未发现需要改动的可疑格，已保留本地豆稿",
-      };
-    }
-    if (input.baselineScore !== 0 && best.score < before.total - 4) {
-      return {
-        grid: Array.from(input.grid, (v) => (v >= 0 ? v : -1)),
-        image: "",
-        scoreBefore: before.total,
-        scoreAfter: before.total,
-        colors: countDistinctColors(input.grid),
+        colors: countDistinctColors(kept),
         beads: before.beads,
         candidates,
         fellBack: true,
         changedCells: [],
         reason:
           input.failureReason ??
-          "AI 局部精修后结构可拼性下降，已保留本地识别结果",
+          "AI 局部精修未发现需要改动的可疑格，已保留本地豆稿",
+        ...conflictField,
+      };
+    }
+    const guardedScore = craftScore(guardedBest, cols, rows);
+    if (input.baselineScore !== 0 && guardedScore.total < before.total - 4) {
+      const kept = protectCopy(input.grid);
+      return {
+        grid: kept,
+        image: "",
+        scoreBefore: before.total,
+        scoreAfter: before.total,
+        colors: countDistinctColors(kept),
+        beads: before.beads,
+        candidates,
+        fellBack: true,
+        changedCells: [],
+        reason:
+          input.failureReason ??
+          "AI 局部精修后结构整齐度下降，已保留本地识别结果",
+        ...conflictField,
       };
     }
     return {
-      grid: best.grid,
+      grid: guardedBest,
       image: bestImage,
       scoreBefore: before.total,
-      scoreAfter: best.score,
-      colors: best.colors,
-      beads: best.beads,
+      scoreAfter: guardedScore.total,
+      colors: countDistinctColors(guardedBest),
+      beads: guardedScore.beads,
       candidates,
       fellBack: false,
       changedCells,
+      ...conflictField,
     };
   }
 
   const totalCells = cols * rows;
-  const candFill = totalCells ? best.beads / totalCells : 0;
-  const candBorderFill = borderFillOf(best.grid, cols, rows);
+  const guardedFullBest = protectCopy(best.grid);
+  const fullScore = craftScore(guardedFullBest, cols, rows);
+  const candFill = totalCells ? fullScore.beads / totalCells : 0;
+  const candBorderFill = borderFillOf(guardedFullBest, cols, rows);
   const bypassBaseline =
     localOverflow &&
     (candBorderFill < refBorderFill * 0.6 ||
       (candFill <= 0.8 && (candFill < refFill || candFill <= 0.5)));
 
-  if (!bypassBaseline && best.score <= baseline) {
+  if (!bypassBaseline && fullScore.total <= baseline) {
     return {
       ...local,
       scoreBefore: before.total,
@@ -1043,19 +1314,21 @@ export async function gridFromRepairedImages(
       reason:
         input.failureReason ??
         "AI 修图结果未超过本地基准，已保留本地豆稿",
+      ...conflictField,
     };
   }
 
   return {
-    grid: best.grid,
+    grid: guardedFullBest,
     image: bestImage,
     scoreBefore: before.total,
-    scoreAfter: best.score,
-    colors: best.colors,
-    beads: best.beads,
+    scoreAfter: fullScore.total,
+    colors: countDistinctColors(guardedFullBest),
+    beads: fullScore.beads,
     candidates,
     fellBack: false,
-    changedCells: diffGridCells(input.grid, best.grid),
+    changedCells: diffGridCells(input.grid, guardedFullBest),
+    ...conflictField,
   };
 }
 
@@ -1069,6 +1342,8 @@ export function applyGridPatches(
     allowedPaletteIds?: readonly number[];
     suspectMask?: Uint8Array;
     repairScope?: RepairScope;
+    manualEmptyCells?: readonly number[];
+    manualAnchors?: readonly ProtectedAnchor[];
   },
 ): RepairOutcome & {
   appliedCount: number;
@@ -1076,11 +1351,28 @@ export function applyGridPatches(
   skippedInvalid: number;
 } {
   const { cols, rows } = input;
+  const n = cols * rows;
   const scope: RepairScope = input.repairScope ?? "local_guarded";
   const allowedSet =
     input.allowedPaletteIds && input.allowedPaletteIds.length > 0
       ? new Set(input.allowedPaletteIds)
       : null;
+
+  const manualLockedSet = new Set<number>();
+  if (input.manualEmptyCells) {
+    for (const idx of input.manualEmptyCells) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < n) {
+        manualLockedSet.add(idx);
+      }
+    }
+  }
+  if (input.manualAnchors) {
+    for (const a of input.manualAnchors) {
+      if (a && Number.isInteger(a.cellIndex) && a.cellIndex >= 0 && a.cellIndex < n) {
+        manualLockedSet.add(a.cellIndex);
+      }
+    }
+  }
 
   const next = Array.from(input.grid, (v) => (v >= 0 ? v : -1));
   let appliedCount = 0;
@@ -1098,10 +1390,11 @@ export function applyGridPatches(
     }
     const idx = (item.row - 1) * cols + (item.col - 1);
     if (
-      scope === "local_guarded" &&
-      input.suspectMask &&
-      idx < input.suspectMask.length &&
-      input.suspectMask[idx] === 0
+      manualLockedSet.has(idx) ||
+      (scope === "local_guarded" &&
+        input.suspectMask &&
+        idx < input.suspectMask.length &&
+        input.suspectMask[idx] === 0)
     ) {
       skippedLocked++;
       continue;
@@ -1132,17 +1425,41 @@ export function applyGridPatches(
     appliedCount++;
   }
 
-  const before = craftScore(input.grid, cols, rows);
-  const after = craftScore(next, cols, rows);
-  const changedCells = diffGridCells(input.grid, next);
+  const guardedNext = enforceProtectedCells(next, {
+    baseGrid: input.grid,
+    cols,
+    rows,
+    suspectMask: input.suspectMask,
+    repairScope: scope,
+    manualEmptyCells: input.manualEmptyCells,
+    manualAnchors: input.manualAnchors,
+  });
+  const baseGuarded = enforceProtectedCells(input.grid, {
+    baseGrid: input.grid,
+    cols,
+    rows,
+    suspectMask: input.suspectMask,
+    repairScope: scope,
+    manualEmptyCells: input.manualEmptyCells,
+    manualAnchors: input.manualAnchors,
+  });
+
+  const before = craftScore(baseGuarded, cols, rows);
+  const after = craftScore(guardedNext, cols, rows);
+  const changedCells = diffGridCells(baseGuarded, guardedNext);
+  const lockedConflicts = detectLockedPaletteConflicts(
+    input.manualAnchors,
+    input.allowedPaletteIds,
+  );
+  const conflictField = lockedConflicts.count > 0 ? { lockedConflicts } : {};
 
   if (changedCells.length === 0) {
     return {
-      grid: Array.from(input.grid, (v) => (v >= 0 ? v : -1)),
+      grid: baseGuarded,
       image: "",
       scoreBefore: before.total,
       scoreAfter: before.total,
-      colors: countDistinctColors(input.grid),
+      colors: countDistinctColors(baseGuarded),
       beads: before.beads,
       candidates: 1,
       fellBack: true,
@@ -1154,15 +1471,16 @@ export function applyGridPatches(
         patches.length > 0 && skippedLocked > 0 && appliedCount === 0
           ? "AI 建议的坐标均位于已锁定的高置信格内，已保护原稿未改动；如需全盘放开可切「全图重绘」"
           : "AI 未发现需修改的可疑格，已保留当前豆稿",
+      ...conflictField,
     };
   }
 
   return {
-    grid: next,
+    grid: guardedNext,
     image: "",
     scoreBefore: before.total,
     scoreAfter: after.total,
-    colors: countDistinctColors(next),
+    colors: countDistinctColors(guardedNext),
     beads: after.beads,
     candidates: 1,
     fellBack: false,
@@ -1170,7 +1488,45 @@ export function applyGridPatches(
     appliedCount,
     skippedLocked,
     skippedInvalid,
+    ...conflictField,
   };
+}
+
+// Compute non-overlapping 1-based ruler ticks for a given cell pixel pitch.
+export function computeRulerTicks(
+  total: number,
+  cellPx: number,
+  minGapPx = 22,
+): number[] {
+  const n = Math.max(0, Math.floor(total));
+  if (n <= 0) return [];
+  if (n === 1) return [1];
+  const pitch = Math.max(1, cellPx);
+  const steps = [1, 2, 5, 10, 20];
+  let step = 20;
+  for (const s of steps) {
+    if (s * pitch >= minGapPx) {
+      step = s;
+      break;
+    }
+  }
+  const ticks: number[] = [1];
+  for (let t = step; t < n; t += step) {
+    if (t <= 1) continue;
+    const prev = ticks[ticks.length - 1];
+    if ((t - prev) * pitch >= Math.min(16, minGapPx * 0.72)) {
+      ticks.push(t);
+    }
+  }
+  const last = ticks[ticks.length - 1];
+  if (last !== n) {
+    if ((n - last) * pitch < 16 && ticks.length > 1) {
+      ticks[ticks.length - 1] = n;
+    } else if ((n - last) * pitch >= 12) {
+      ticks.push(n);
+    }
+  }
+  return ticks;
 }
 
 // Render a 1:1 aligned pair of ruler-annotated images (`<= 1024px` max edge)
@@ -1259,21 +1615,19 @@ export async function renderPatchReferencePair(input: {
       }
     }
 
-    // 1-based ruler labels
-    const colStep = cols <= 16 ? 1 : cols <= 40 ? 2 : 5;
-    const rowStep = rows <= 16 ? 1 : rows <= 40 ? 2 : 5;
+    // 1-based ruler labels (collision-safe spacing)
+    const colTicks = computeRulerTicks(cols, cellPx);
+    const rowTicks = computeRulerTicks(rows, cellPx);
     ctx.fillStyle = "#1d2939";
     ctx.font = "600 10px system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    for (let c = 1; c <= cols; c++) {
-      if (c !== 1 && c !== cols && c % colStep !== 0) continue;
+    for (const c of colTicks) {
       const cx = pad + (c - 0.5) * cellPx;
       ctx.fillText(String(c), cx, pad * 0.5);
       ctx.fillText(String(c), cx, totalH - pad * 0.5);
     }
-    for (let r = 1; r <= rows; r++) {
-      if (r !== 1 && r !== rows && r % rowStep !== 0) continue;
+    for (const r of rowTicks) {
       const cy = pad + (r - 0.5) * cellPx;
       ctx.fillText(String(r), pad * 0.5, cy);
       ctx.fillText(String(r), totalW - pad * 0.5, cy);
