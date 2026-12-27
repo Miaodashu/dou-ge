@@ -2918,3 +2918,25 @@ test("scan-guard AC-05 & AC-06: 390x844 step scroll-to-top + focus, 12-colour 13
   const [work] = (await db(p)).works;
   expect(work.grid[10]).toBe(Object.keys(palette).indexOf("M15"));
 });
+
+test("scan-accuracy-v2 AC-02 & AC-05 (P3-01): auto-count residual gate preserves aligned 8x8 recall, and colour anchor on empty cell occupies immediately without repair", async ({
+  page: p,
+}) => {
+  await p.goto("/");
+  const dialog = await scanBoard(p);
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格　46 颗");
+
+  // AC-02: clicking `自动数行列` on the already-aligned 8x8 board keeps exact 8x8 & 46 beads without recall collapse
+  await btn(dialog, "自动数行列").click();
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格　46 颗");
+
+  // AC-05 (P3-01): cell 0 is a bare empty peg; clicking `指认白豆 H1` on cell 0 occupies it immediately as H1 (46 -> 47 beads) without running any repair!
+  await btn(dialog, "指认白豆 H1").click();
+  await dialog.locator(".scan-grid > span").nth(0).click();
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格　47 颗");
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [work] = (await db(p)).works;
+  expect(work.grid[0]).toBe(Object.keys(palette).indexOf("H1"));
+});

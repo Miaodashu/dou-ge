@@ -10,7 +10,8 @@ const { outputFiles } = buildSync({
       "export * from './board-scan';export * from './color';export * from './image-rotate';" +
       "export { defaultQuadCorners, projectPoint, inverseProjectPoint, projectGridLines } from './homography';" +
       "export * from '../studio/image-io';export * from '../studio/scan-repair-ai';" +
-      "export * from '../studio/GridSizeBar';export * from '../studio/OrthoGridCalibrator'",
+      "export * from '../studio/GridSizeBar';export * from '../studio/OrthoGridCalibrator';" +
+      "export * from '../studio/scan/scan-geometry'",
     resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
   },
   bundle: true,
@@ -31,6 +32,8 @@ const {
   extractBoardFeatures,
   resolveBoardGrid,
   alignLatticePhase,
+  evaluateLatticeResidual,
+  shouldAcceptLatticeCalibration,
   reconcileVlmAndLatticeDims,
   parsePaletteCodePool,
   buildPreselectedPalette,
@@ -54,6 +57,8 @@ const {
   calibrationCropPixels,
   latticeToCalibration,
   cornerLoupeWindow,
+  resampleRectRgba,
+  scanGeometry,
 } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
@@ -1968,4 +1973,429 @@ test("AC-06: parsePaletteCodePool and buildPreselectedPalette collapse lighting 
   for (const c of yellowCells) {
     assert.equal(constrained.grid[c], accentId, "A4 accent bead must survive");
   }
+});
+
+// --- scan-accuracy-v2 unit suite (AC-02 .. AC-05) -------------------------
+
+test("scan-accuracy-v2 AC-02: Residual Improvement Gate keeps >=99% recall & precision on already-aligned pegboard/ironed grids while still correcting true 0.35-cell phase shifts", (t) => {
+  globalThis.document = { createElement: () => createCanvas(1, 1) };
+  t.after(() => {
+    delete globalThis.document;
+  });
+
+  // 1) Positive guard A: 29x29 pegboard with 2-cell empty bare-peg border
+  // (Previously collapsed from 100% -> 67.3% / 54.7% because snapExpected did not restore empty margins!)
+  const w = 29;
+  const h = 29;
+  const cellPx = 24;
+  const { grid, truth } = makeWipBoard(w, h, 0.4, 12345);
+  const flat = renderBoard({
+    grid,
+    w,
+    h,
+    cellPx,
+    shading: false,
+    warm: false,
+    highlight: false,
+  });
+
+  const locked = alignLatticePhase(flat.rgba, flat.width, flat.height, {
+    expectedCols: w,
+    expectedRows: h,
+  });
+  assert.equal(locked.cols, w);
+  assert.equal(locked.rows, h);
+  assert.ok(Math.abs(locked.phaseX) < 0.5, `phaseX=${locked.phaseX}`);
+  assert.ok(Math.abs(locked.phaseY) < 0.5, `phaseY=${locked.phaseY}`);
+
+  // Even free-running candidate (25x25) is rejected by shouldAcceptLatticeCalibration on aligned 29x29
+  const freeLock = alignLatticePhase(flat.rgba, flat.width, flat.height, {});
+  assert.equal(
+    shouldAcceptLatticeCalibration(
+      flat.rgba,
+      flat.width,
+      flat.height,
+      w,
+      h,
+      freeLock,
+    ),
+    false,
+    "aligned 29x29 must reject shrinking to inner 25x25 motif span",
+  );
+
+  const cal = latticeToCalibration(locked, flat.width, flat.height);
+  const crop = calibrationCropPixels(cal, flat.width, flat.height);
+  const resampled = resampleRectRgba(
+    flat.rgba,
+    flat.width,
+    flat.height,
+    crop.x0,
+    crop.y0,
+    crop.rw,
+    crop.rh,
+    w * cellPx,
+    h * cellPx,
+  );
+  const resPeg = resolveBoardGrid(
+    extractBoardFeatures(resampled, w, h, cellPx),
+    w,
+    h,
+    { emptySensitivity: 50 },
+  );
+  let tp = 0,
+    fp = 0,
+    fn = 0;
+  for (let i = 0; i < w * h; i++) {
+    const exp = truth[i] >= 0;
+    const got = resPeg.occupied[i] === 1;
+    if (exp && got) tp++;
+    else if (!exp && got) fp++;
+    else if (exp && !got) fn++;
+  }
+  assert.ok(tp / (tp + fn) >= 0.99, `aligned pegboard recall ${tp / (tp + fn)}`);
+  assert.ok(
+    tp / (tp + fp) >= 0.99,
+    `aligned pegboard precision ${tp / (tp + fp)}`,
+  );
+
+  // 2) Positive guard B: 29x29 ironed_piece with 3-cell empty margin through scanGeometry
+  const ironIds = ["A5", "C3", "E1", "F5", "H1", "H7"].map(idx);
+  const fxIron = renderLatticeFixture({
+    cols: w,
+    rows: h,
+    cellPx,
+    margins: { left: 0, top: 0, right: 0, bottom: 0 },
+    shape: (i, j) => i >= 3 && i < w - 3 && j >= 3 && j < h - 3,
+    colorAt: (i, j) => ironIds[(i * 5 + j * 7) % ironIds.length],
+  });
+  const corners = [
+    { x: 0, y: 0 },
+    { x: fxIron.width, y: 0 },
+    { x: fxIron.width, y: fxIron.height },
+    { x: 0, y: fxIron.height },
+  ];
+  const geoIron = scanGeometry({
+    pixels: fxIron,
+    corners,
+    targetCols: w,
+    targetRows: h,
+    cal: ZERO_CALIBRATION,
+    getOrthoBase: () => fxIron,
+    options: { scanKind: "ironed_piece", emptySensitivity: 50 },
+  });
+  const resIron = resolveBoardGrid(geoIron.features, w, h, {
+    scanKind: "ironed_piece",
+    emptySensitivity: 50,
+  });
+  let tpI = 0,
+    fpI = 0,
+    fnI = 0;
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      const exp = i >= 3 && i < w - 3 && j >= 3 && j < h - 3;
+      const got = resIron.occupied[j * w + i] === 1;
+      if (exp && got) tpI++;
+      else if (!exp && got) fpI++;
+      else if (exp && !got) fnI++;
+    }
+  }
+  assert.ok(
+    tpI / (tpI + fnI) >= 0.99,
+    `aligned ironed recall ${tpI / (tpI + fnI)}`,
+  );
+  assert.ok(
+    tpI / (tpI + fpI) >= 0.99,
+    `aligned ironed precision ${tpI / (tpI + fpI)}`,
+  );
+
+  // 3) Negative / true-offset check: genuine 0.35-cell phase offset IS accepted & corrected!
+  const wShift = 20;
+  const hShift = 20;
+  const fxShifted = renderLatticeFixture({
+    cols: wShift,
+    rows: hShift,
+    cellPx,
+    margins: { left: 0.35, top: 0.35, right: 0.35, bottom: 0.35 },
+    shape: () => true,
+    colorAt: (i, j) => ironIds[(i * 7 + j * 11) % ironIds.length],
+  });
+  const lockedShifted = alignLatticePhase(
+    fxShifted.rgba,
+    fxShifted.width,
+    fxShifted.height,
+    { expectedCols: wShift, expectedRows: hShift },
+  );
+  const baseRes = evaluateLatticeResidual(
+    fxShifted.rgba,
+    fxShifted.width,
+    fxShifted.height,
+    {
+      cols: wShift,
+      rows: hShift,
+      phaseX: 0,
+      phaseY: 0,
+      pitchX: fxShifted.width / wShift,
+      pitchY: fxShifted.height / hShift,
+    },
+  );
+  const candRes = evaluateLatticeResidual(
+    fxShifted.rgba,
+    fxShifted.width,
+    fxShifted.height,
+    lockedShifted,
+  );
+  assert.ok(
+    candRes.cost < baseRes.cost - 0.0008,
+    `true 0.35-cell shift must reduce residual cost (${baseRes.cost} -> ${candRes.cost})`,
+  );
+  assert.equal(
+    shouldAcceptLatticeCalibration(
+      fxShifted.rgba,
+      fxShifted.width,
+      fxShifted.height,
+      wShift,
+      hShift,
+      lockedShifted,
+    ),
+    true,
+  );
+  assert.ok(
+    Math.abs(lockedShifted.phaseX - fxShifted.ox) / lockedShifted.pitchX < 0.12,
+  );
+  assert.ok(
+    Math.abs(lockedShifted.phaseY - fxShifted.oy) / lockedShifted.pitchY < 0.12,
+  );
+});
+
+test("scan-accuracy-v2 AC-03: plain/hand-held ironed_piece suppresses smooth skin & shadowed wall border regions while keeping open-edge H1 and border H7 beads", () => {
+  const w = 20;
+  const h = 20;
+  const cellPx = 24;
+  const width = w * cellPx;
+  const height = h * cellPx;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const truth = new Array(w * h).fill(-1);
+  const cx = (w - 1) / 2;
+  const cy = (h - 1) / 2;
+  const shapeIds = [idx("F5"), idx("A8"), idx("G16"), idx("H7")];
+
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      if (Math.hypot(i - cx, j - cy) <= 6.2) {
+        truth[j * w + i] = shapeIds[(i * 3 + j * 5) % shapeIds.length];
+      }
+    }
+  }
+  // Place an open-edge H1 white bead and top-border H7 black beads
+  const edgeWhiteIdx = 10 * w + 16;
+  truth[edgeWhiteIdx] = WHITE;
+  truth[0 * w + 9] = BLACK;
+  truth[0 * w + 10] = BLACK;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = Math.floor(x / cellPx);
+      const j = Math.floor(y / cellPx);
+      const id = truth[j * w + i];
+      // Multi-region smooth background: upper wall [212,202,190], lower-left warm hand skin [224,172,146], right shadow [138,130,122]
+      let r = 212,
+        g = 202,
+        b = 190;
+      if (x < width * 0.48 && y > height * 0.52) {
+        const t = Math.min(1, (y / height - 0.52) / 0.25);
+        r = 212 * (1 - t) + 224 * t;
+        g = 202 * (1 - t) + 172 * t;
+        b = 190 * (1 - t) + 146 * t;
+      } else if (x > width * 0.62) {
+        const t = Math.min(1, (x / width - 0.62) / 0.28);
+        r = 212 * (1 - t) + 138 * t;
+        g = 202 * (1 - t) + 130 * t;
+        b = 190 * (1 - t) + 122 * t;
+      }
+      if (id >= 0) {
+        const [pr, pg, pb] = paletteRgb[id];
+        const fx = x - (i + 0.5) * cellPx;
+        const fy = y - (j + 0.5) * cellPx;
+        const d = Math.hypot(fx, fy);
+        if (d < cellPx * 0.45) {
+          const k =
+            d < cellPx * 0.16
+              ? 0.55
+              : d > cellPx * 0.37
+                ? 1 - 0.32 * ((d - cellPx * 0.37) / (cellPx * 0.08))
+                : 1;
+          r = pr * k;
+          g = pg * k;
+          b = pb * k;
+        }
+      }
+      const o = (y * width + x) * 4;
+      rgba[o] = Math.round(r);
+      rgba[o + 1] = Math.round(g);
+      rgba[o + 2] = Math.round(b);
+      rgba[o + 3] = 255;
+    }
+  }
+
+  const features = extractBoardFeatures(rgba, w, h, cellPx);
+  const res = resolveBoardGrid(features, w, h, {
+    scanKind: "ironed_piece",
+    emptySensitivity: 50,
+  });
+
+  let bgTotal = 0;
+  let bgFp = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (truth[i] >= 0) continue;
+    bgTotal++;
+    if (res.occupied[i]) bgFp++;
+  }
+  assert.ok(
+    bgFp / bgTotal <= 0.02,
+    `hand/shadow plain background leak ${(bgFp / bgTotal).toFixed(4)} must stay <= 2%`,
+  );
+  assert.equal(res.occupied[edgeWhiteIdx], 1, "open-edge H1 white bead must survive");
+  assert.equal(res.occupied[9], 1, "top-border H7 bead (9,0) must survive");
+  assert.equal(res.occupied[10], 1, "top-border H7 bead (10,0) must survive");
+});
+
+test("scan-accuracy-v2 AC-04 & AC-05: dynamic black/white levels separate veiled H7 from H6/H16, never pull pastel/H6-only boards to black, and enforce P3-01 anchor occupancy", () => {
+  // 1) Positive: simulated camera diffuse veiling glare lifting H7 -> L~0.205 and H6 -> L~0.285
+  const w = 18;
+  const h = 18;
+  const cellPx = 24;
+  const grid = new Array(w * h).fill(-1);
+  const h6Id = idx("H6");
+  const f15Id = idx("F15");
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      const i = y * w + x;
+      grid[i] = x < 7 ? BLACK : x < 11 ? h6Id : x < 14 ? f15Id : WHITE;
+    }
+  }
+  const rendered = renderBoard({
+    grid,
+    w,
+    h,
+    cellPx,
+    shading: false,
+    warm: false,
+    highlight: false,
+  });
+  // Add realistic plastic diffuse reflection (+20 RGB floor + warmish dark glint, 0.90 highlight roll-off)
+  for (let p = 0; p < rendered.rgba.length; p += 4) {
+    rendered.rgba[p] = Math.min(255, Math.round(rendered.rgba[p] * 0.86 + 22));
+    rendered.rgba[p + 1] = Math.min(
+      255,
+      Math.round(rendered.rgba[p + 1] * 0.86 + 19),
+    );
+    rendered.rgba[p + 2] = Math.min(
+      255,
+      Math.round(rendered.rgba[p + 2] * 0.86 + 19),
+    );
+  }
+  const veiledFeats = extractBoardFeatures(rendered.rgba, w, h, cellPx);
+  const withoutLevels = resolveBoardGrid(veiledFeats, w, h, {
+    emptySensitivity: 50,
+    levelsNormalization: false,
+    clusterConvergence: false,
+  });
+  const withLevels = resolveBoardGrid(veiledFeats, w, h, {
+    emptySensitivity: 50,
+  });
+
+  let h7Before = 0,
+    h7After = 0,
+    h6After = 0,
+    h7Total = 0,
+    h6Total = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (grid[i] === BLACK) {
+      h7Total++;
+      if (withoutLevels.grid[i] === BLACK) h7Before++;
+      if (withLevels.grid[i] === BLACK) h7After++;
+    } else if (grid[i] === h6Id) {
+      h6Total++;
+      if (withLevels.grid[i] === h6Id) h6After++;
+    }
+  }
+  assert.equal(h7Before, 0, "veiled H7 without levels was trapped in H16/H6");
+  assert.ok(
+    h7After / h7Total >= 0.95,
+    `levels normalization must restore H7 (${h7After}/${h7Total})`,
+  );
+  assert.ok(
+    h6After / h6Total >= 0.9,
+    `bimodal valley knee must keep H6 distinct from H7 (${h6After}/${h6Total})`,
+  );
+
+  // 2) Negative anti-overfitting guard A: pastel-only board (zero dark beads) -> 0 false blacks
+  const pastelIds = ["H1", "A1", "A2", "C1", "G16"].map(idx);
+  const pastelGrid = new Array(16 * 16).fill(-1);
+  for (let y = 2; y < 14; y++) {
+    for (let x = 2; x < 14; x++) {
+      pastelGrid[y * 16 + x] = pastelIds[(x + y) % pastelIds.length];
+    }
+  }
+  const pastelImg = renderLatticeFixture({
+    cols: 16,
+    rows: 16,
+    cellPx,
+    margins: { left: 0, top: 0, right: 0, bottom: 0 },
+    shape: (i, j) => i >= 2 && i < 14 && j >= 2 && j < 14,
+    table: [176, 182, 188],
+    colorAt: (i, j) => pastelGrid[j * 16 + i],
+  });
+  const pastelRes = resolveBoardGrid(
+    extractBoardFeatures(pastelImg.rgba, 16, 16, cellPx),
+    16,
+    16,
+    { scanKind: "ironed_piece", emptySensitivity: 50 },
+  );
+  const darkSet = new Set([BLACK, h6Id, idx("H16")]);
+  assert.equal(
+    pastelRes.grid.filter((id) => darkSet.has(id)).length,
+    0,
+    "pastel-only board must never map any bead to H7/H6/H16",
+  );
+
+  // 3) Negative anti-overfitting guard B: H6-only dark-grey board without H7 -> 0 false H7
+  const h6OnlyGrid = new Array(16 * 16).fill(-1);
+  const h6Mix = [h6Id, idx("A5"), idx("C3"), idx("E1")];
+  for (let y = 2; y < 14; y++) {
+    for (let x = 2; x < 14; x++) {
+      h6OnlyGrid[y * 16 + x] = h6Mix[(x * 3 + y) % h6Mix.length];
+    }
+  }
+  const h6OnlyImg = renderBoard({
+    grid: h6OnlyGrid,
+    w: 16,
+    h: 16,
+    cellPx,
+    shading: false,
+    warm: false,
+    highlight: false,
+  });
+  const h6OnlyRes = resolveBoardGrid(
+    extractBoardFeatures(h6OnlyImg.rgba, 16, 16, cellPx),
+    16,
+    16,
+    { emptySensitivity: 50 },
+  );
+  assert.equal(
+    h6OnlyRes.grid.filter((id) => id === BLACK).length,
+    0,
+    "H6-only board without H7 must never be pulled into H7",
+  );
+
+  // 4) P3-01: explicit colour anchor on an empty-classified cell immediately occupies & locks colour
+  const emptyCell = 0; // top-left bare peg cell
+  assert.equal(withLevels.occupied[emptyCell], 0);
+  const anchored = resolveBoardGrid(veiledFeats, w, h, {
+    emptySensitivity: 50,
+    anchors: [{ cellIndex: emptyCell, paletteId: WHITE }],
+  });
+  assert.equal(anchored.occupied[emptyCell], 1);
+  assert.equal(anchored.grid[emptyCell], WHITE);
+  assert.equal(anchored.lowConfidenceCells.includes(emptyCell), false);
 });

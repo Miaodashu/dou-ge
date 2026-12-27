@@ -25,6 +25,8 @@ export type * from "./board-scan-types";
 export { extractBoardFeatures } from "./board-scan-features";
 export {
   alignLatticePhase,
+  evaluateLatticeResidual,
+  shouldAcceptLatticeCalibration,
   reconcileVlmAndLatticeDims,
 } from "./board-scan-lattice";
 export { validBoardSize, assertBoardSize } from "./board-scan-shared";

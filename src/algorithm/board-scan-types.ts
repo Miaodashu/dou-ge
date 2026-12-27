@@ -33,6 +33,8 @@ export type BoardScanOptions = {
   estimatedColorCount?: number;
   watermarkInpaint?: boolean;
   spatialCoherence?: boolean;
+  levelsNormalization?: boolean;
+  clusterConvergence?: boolean;
   scanKind?: BoardScanKind;
   backgroundType?: BoardScanBackgroundType;
   // Watermark boxes in normalised [xmin, ymin, xmax, ymax] (0..1) coordinates.
@@ -94,6 +96,16 @@ export type PhaseAlignmentOptions = {
   scanKind?: BoardScanKind;
   subjectBox?: readonly [number, number, number, number];
   ignoreRegions?: readonly (readonly [number, number, number, number])[];
+};
+
+export type LatticeResidualStats = {
+  valid: boolean;
+  meanVar: number;
+  meanSeam: number;
+  pitchAniso: number;
+  oobCells: number;
+  cost: number;
+  fgCount: number;
 };
 
 export type BoardScanResult = {

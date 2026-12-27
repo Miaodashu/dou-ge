@@ -21,6 +21,7 @@ import {
   validBoardSize,
   computeHomography,
   reconcileVlmAndLatticeDims,
+  shouldAcceptLatticeCalibration,
   warpBoardImage,
   isConvexClockwiseQuad,
   type AnchorCalibration,
@@ -799,41 +800,72 @@ export function BoardScan({
             probeH,
           );
       const box = visionAnalysis?.subjectBox;
+      const subjectBox =
+        box && box.length === 4
+          ? ([box[0], box[1], box[2], box[3]] as [
+              number,
+              number,
+              number,
+              number,
+            ])
+          : undefined;
+      const ignoreRegions = mergedWatermarkRegions.length
+        ? mergedWatermarkRegions
+        : undefined;
       const lattice = alignLatticePhase(probeRgba, probeW, probeH, {
         minCols: 4,
         maxCols: 128,
+        expectedCols: snapCalibration && sizeTouched ? cols : undefined,
+        expectedRows: snapCalibration && sizeTouched ? rows : undefined,
         scanKind: kind,
-        subjectBox:
-          box && box.length === 4
-            ? ([box[0], box[1], box[2], box[3]] as [
-                number,
-                number,
-                number,
-                number,
-              ])
-            : undefined,
-        ignoreRegions: mergedWatermarkRegions.length
-          ? mergedWatermarkRegions
-          : undefined,
+        subjectBox,
+        ignoreRegions,
       });
       if (
         lattice.confidence > 0.05 &&
         validBoardSize(lattice.cols, lattice.rows)
       ) {
+        const acceptResidual = shouldAcceptLatticeCalibration(
+          probeRgba,
+          probeW,
+          probeH,
+          cols,
+          rows,
+          lattice,
+          { subjectBox, ignoreRegions },
+        );
+        // Residual Improvement Gate: when dimensions match (or the user already
+        // set dimensions and clicked snap), reject calibrations that do not
+        // improve cell-ring residual over the current grid.
+        const useLocked =
+          lattice.cols === cols && lattice.rows === rows
+            ? acceptResidual
+            : !sizeTouched || acceptResidual;
+        const targetCols = useLocked ? lattice.cols : cols;
+        const targetRows = useLocked ? lattice.rows : rows;
         setSizeTouched(true);
         const nextCal =
-          snapCalibration && isZeroCalibration(calibration)
+          useLocked &&
+          snapCalibration &&
+          isZeroCalibration(calibration) &&
+          acceptResidual
             ? latticeToCalibration(lattice, probeW, probeH)
             : calibration;
         if (nextCal !== calibration) setCalibration(nextCal);
         if (step === 3) {
-          applyScan(lattice.cols, lattice.rows, visionAnalysis, true, {
-            cal: nextCal,
-            keepManualRegions: true,
-          });
+          if (
+            targetCols !== cols ||
+            targetRows !== rows ||
+            nextCal !== calibration
+          ) {
+            applyScan(targetCols, targetRows, visionAnalysis, true, {
+              cal: nextCal,
+              keepManualRegions: true,
+            });
+          }
         } else {
-          setCols(lattice.cols);
-          setRows(lattice.rows);
+          setCols(targetCols);
+          setRows(targetRows);
         }
       } else {
         setError(
@@ -1775,6 +1807,7 @@ export function BoardScan({
         next.delete(i);
         return next;
       });
+      setEmptySeeds((prev) => prev.filter((idx) => idx !== i));
       setAnchors((prev) => [
         ...prev.filter((a) => a.cellIndex !== i),
         { cellIndex: i, paletteId: pid },

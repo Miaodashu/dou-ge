@@ -12,7 +12,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildSync } from "esbuild";
 import { fileURLToPath } from "node:url";
-import { createCanvas, loadImage, ImageData } from "@napi-rs/canvas";
+import { performance } from "node:perf_hooks";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
+import {
+  NEZHA_META,
+  LION_META,
+  parseNezhaSpec,
+  parseLionDanceSpec,
+  scoreBoardScan,
+  ScanModule,
+} from "../scripts/board-scan-eval.mjs";
 
 const { outputFiles } = buildSync({
   stdin: {
@@ -162,7 +171,7 @@ test("rectifying a real photo preserves the board as a bounded image", async () 
   const quad = findBoardQuad(img);
   assert.ok(isConvexClockwiseQuad(quad));
   const cols = 53;
-  const rows = 78;
+  const rows = 98;
   const H = computeHomography(cols, rows, quad);
   const warped = warpBoardImage(
     img.rgba,
@@ -203,7 +212,7 @@ test("a real bead board scans into a full grid without crashing", async () => {
   const img = await readFixture("photo-wip-nezha.jpg");
   const quad = findBoardQuad(img);
   const cols = 53;
-  const rows = 78;
+  const rows = 98;
   const H = computeHomography(cols, rows, quad);
   const cellPx = 16;
   const warped = warpBoardImage(
@@ -278,7 +287,7 @@ test("an ironed piece scans with a different occupancy profile than a WIP board"
     });
   };
 
-  const a = scan(wip, 53, 78, "pegboard_wip");
+  const a = scan(wip, 53, 98, "pegboard_wip");
   const b = scan(ironed, 56, 67, "ironed_piece");
   const count = (r) => {
     let n = 0;
@@ -319,4 +328,218 @@ test("spec sheets ship alongside the photos so future work can score accuracy", 
       `${name}: only ${(frac * 100).toFixed(1)}% of the sheet is white; is this really a spec?`,
     );
   }
+});
+
+test("AC-01: spec parsers recover 53x98 Nezha (3,377 beads, 13 colours) and 56x67 Lion Dance (2,800 beads, 11 colours) with zero legend discrepancy", async () => {
+  const [spNezha, spLion] = await Promise.all([
+    readFixture("spec-nezha.png"),
+    readFixture("spec-lion-dance.jpg"),
+  ]);
+
+  const nezha = parseNezhaSpec(spNezha, { alignToPhotoQuad: true });
+  assert.equal(nezha.cols, 53);
+  assert.equal(nezha.rows, 98);
+  assert.equal(nezha.totalBeads, 3377);
+  assert.equal(nezha.colorCount, 13);
+  assert.equal(
+    nezha.exactLegendMatch,
+    true,
+    `Nezha legend mismatch: ${JSON.stringify(nezha.legendDiffs)}`,
+  );
+
+  const lion = parseLionDanceSpec(spLion);
+  assert.equal(lion.cols, 56);
+  assert.equal(lion.rows, 67);
+  assert.equal(lion.totalBeads, 2800);
+  assert.equal(lion.colorCount, 11);
+  assert.equal(lion.countsByCode.H2, 8);
+  assert.equal(lion.countsByCode.F10, 2);
+  assert.equal(
+    lion.exactLegendMatch,
+    true,
+    `Lion legend mismatch: ${JSON.stringify(lion.legendDiffs)}`,
+  );
+});
+
+test("AC-03, AC-04 & AC-05: real Nezha (53x98) and Lion Dance (56x67) meet occupancy, black/white levels, white-balance gate, palette convergence, and latency bounds", async () => {
+  const [spNezha, spLion, phNezha, phLion] = await Promise.all([
+    readFixture(NEZHA_META.spec),
+    readFixture(LION_META.spec),
+    readFixture(NEZHA_META.photo),
+    readFixture(LION_META.photo),
+  ]);
+  const gtNezha = parseNezhaSpec(spNezha, { alignToPhotoQuad: true }).grid;
+  const gtLion = parseLionDanceSpec(spLion).grid;
+
+  const geoNezha = ScanModule.scanGeometry({
+    pixels: phNezha,
+    corners: NEZHA_META.corners,
+    targetCols: NEZHA_META.cols,
+    targetRows: NEZHA_META.rows,
+    cal: ScanModule.ZERO_CALIBRATION,
+    getOrthoBase: () => null,
+    options: { scanKind: NEZHA_META.kind, emptySensitivity: 50 },
+  });
+
+  const tNezha = performance.now();
+  const resNezha = ScanModule.resolveBoardGrid(
+    geoNezha.features,
+    NEZHA_META.cols,
+    NEZHA_META.rows,
+    { scanKind: NEZHA_META.kind, emptySensitivity: 50 },
+  );
+  const nezhaMs = performance.now() - tNezha;
+  const mNezha = scoreBoardScan(
+    resNezha,
+    gtNezha,
+    NEZHA_META.cols,
+    NEZHA_META.rows,
+  );
+  assert.ok(mNezha.recall >= 0.965, `Nezha recall ${mNezha.recall}`);
+  assert.ok(mNezha.precision >= 0.91, `Nezha precision ${mNezha.precision}`);
+  assert.ok(mNezha.colorExact >= 0.27, `Nezha colorExact ${mNezha.colorExact}`);
+  assert.ok(mNezha.colorClose >= 0.37, `Nezha colorClose ${mNezha.colorClose}`);
+  assert.ok(mNezha.colorsPred <= 55, `Nezha colorsPred ${mNezha.colorsPred}`);
+  assert.ok(nezhaMs < 50, `Nezha resolveBoardGrid took ${nezhaMs.toFixed(1)}ms`);
+  const h7ToH16Entry = mNezha.topConfusions.find((s) =>
+    s.startsWith("H7->H16:"),
+  );
+  const h7ToH16 = h7ToH16Entry ? Number(h7ToH16Entry.split(":")[1]) : 0;
+  assert.ok(h7ToH16 <= 240, `Nezha H7->H16=${h7ToH16} must stay <= 240`);
+
+  // Explicit autoWhiteBalance: true must not collapse Nezha accuracy
+  const resNezhaWb = ScanModule.resolveBoardGrid(
+    geoNezha.features,
+    NEZHA_META.cols,
+    NEZHA_META.rows,
+    {
+      scanKind: NEZHA_META.kind,
+      emptySensitivity: 50,
+      autoWhiteBalance: true,
+    },
+  );
+  const mNezhaWb = scoreBoardScan(
+    resNezhaWb,
+    gtNezha,
+    NEZHA_META.cols,
+    NEZHA_META.rows,
+  );
+  assert.ok(
+    mNezhaWb.colorExact >= 0.26,
+    `Nezha wbTrue colorExact ${mNezhaWb.colorExact}`,
+  );
+
+  // Stock/oracle 13-colour ceiling diagnostic
+  const nezhaOracleIds = Object.keys(NEZHA_META.legend).map((c) =>
+    ScanModule.paletteCodes.indexOf(c),
+  );
+  const mNezhaOra = scoreBoardScan(
+    ScanModule.resolveBoardGrid(
+      geoNezha.features,
+      NEZHA_META.cols,
+      NEZHA_META.rows,
+      {
+        scanKind: NEZHA_META.kind,
+        emptySensitivity: 50,
+        allowedPaletteIds: nezhaOracleIds,
+      },
+    ),
+    gtNezha,
+    NEZHA_META.cols,
+    NEZHA_META.rows,
+  );
+  assert.ok(
+    mNezhaOra.colorExact >= 0.485,
+    `Nezha 13-colour exact ${mNezhaOra.colorExact}`,
+  );
+  assert.ok(
+    mNezhaOra.colorClose >= 0.54,
+    `Nezha 13-colour close ${mNezhaOra.colorClose}`,
+  );
+
+  // Lion Dance (56x67, hand-held ironed piece)
+  const geoLion = ScanModule.scanGeometry({
+    pixels: phLion,
+    corners: LION_META.corners,
+    targetCols: LION_META.cols,
+    targetRows: LION_META.rows,
+    cal: ScanModule.ZERO_CALIBRATION,
+    getOrthoBase: () => null,
+    options: { scanKind: LION_META.kind, emptySensitivity: 50 },
+  });
+  const tLion = performance.now();
+  const resLion = ScanModule.resolveBoardGrid(
+    geoLion.features,
+    LION_META.cols,
+    LION_META.rows,
+    { scanKind: LION_META.kind, emptySensitivity: 50 },
+  );
+  const lionMs = performance.now() - tLion;
+  const mLion = scoreBoardScan(resLion, gtLion, LION_META.cols, LION_META.rows);
+  assert.ok(mLion.fp <= 280, `Lion fp ${mLion.fp} must stay <= 280`);
+  assert.ok(mLion.precision >= 0.9, `Lion precision ${mLion.precision}`);
+  assert.ok(mLion.recall >= 0.92, `Lion recall ${mLion.recall}`);
+  assert.ok(mLion.f1 >= 0.91, `Lion f1 ${mLion.f1}`);
+  assert.ok(mLion.colorExact >= 0.14, `Lion colorExact ${mLion.colorExact}`);
+  assert.ok(mLion.colorClose >= 0.32, `Lion colorClose ${mLion.colorClose}`);
+  assert.ok(mLion.colorsPred <= 58, `Lion colorsPred ${mLion.colorsPred}`);
+  assert.ok(lionMs < 50, `Lion resolveBoardGrid took ${lionMs.toFixed(1)}ms`);
+  const h21ToC14 = mLion.topConfusions.find((s) => s.startsWith("H21->C14:"));
+  assert.equal(h21ToC14, undefined, `Lion cream cyan-shift persisted: ${h21ToC14}`);
+
+  // Outer-frame dark H7 border beads on top/left/right edges (excluding row 66
+  // where the approximate reference quad overhangs ~0.8 cell onto bright palm skin
+  // with wallLab[0] > 0.60) must never be stripped by the border background flood.
+  let verifiedDarkBorderBeads = 0;
+  for (let i = 0; i < LION_META.cols * LION_META.rows; i++) {
+    const x = i % LION_META.cols;
+    const y = Math.floor(i / LION_META.cols);
+    if (
+      (x === 0 ||
+        x === LION_META.cols - 1 ||
+        y === 0 ||
+        y === LION_META.rows - 1) &&
+      gtLion[i] >= 0 &&
+      geoLion.features[i].wallLab[0] < 0.5
+    ) {
+      verifiedDarkBorderBeads++;
+      assert.equal(
+        resLion.occupied[i],
+        1,
+        `Lion border bead at (${x},${y}) must remain occupied`,
+      );
+    }
+  }
+  assert.ok(
+    verifiedDarkBorderBeads >= 10,
+    `Expected >= 10 dark border beads on Lion, got ${verifiedDarkBorderBeads}`,
+  );
+
+  // Stock/oracle 11-colour ceiling diagnostic
+  const lionOracleIds = Object.keys(LION_META.legend).map((c) =>
+    ScanModule.paletteCodes.indexOf(c),
+  );
+  const mLionOra = scoreBoardScan(
+    ScanModule.resolveBoardGrid(
+      geoLion.features,
+      LION_META.cols,
+      LION_META.rows,
+      {
+        scanKind: LION_META.kind,
+        emptySensitivity: 50,
+        allowedPaletteIds: lionOracleIds,
+      },
+    ),
+    gtLion,
+    LION_META.cols,
+    LION_META.rows,
+  );
+  assert.ok(
+    mLionOra.colorExact >= 0.45,
+    `Lion 11-colour exact ${mLionOra.colorExact}`,
+  );
+  assert.ok(
+    mLionOra.colorClose >= 0.47,
+    `Lion 11-colour close ${mLionOra.colorClose}`,
+  );
 });

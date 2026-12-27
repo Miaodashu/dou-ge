@@ -1,27 +1,20 @@
 // Render a three-panel comparison for every real photo in the fixture folder:
-//   [ rectified photo | reconstruction | official spec (when available) ]
+//   [ rectified photo | reconstruction | official spec (parsed ground truth) ]
 //
 // The spec panel is parsed from the exported sheet's own colour chips, so it is
 // independent ground truth rather than anything the scanner produced.
-import { buildSync } from "esbuild";
-import { fileURLToPath } from "node:url";
-import { createCanvas, loadImage, ImageData } from "@napi-rs/canvas";
+import { createCanvas, ImageData } from "@napi-rs/canvas";
 import { writeFileSync, mkdirSync } from "node:fs";
+import {
+  ScanModule,
+  NEZHA_META,
+  LION_META,
+  readFixtureImage,
+  parseNezhaSpec,
+  parseLionDanceSpec,
+  scoreBoardScan,
+} from "./board-scan-eval.mjs";
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const { outputFiles } = buildSync({
-  stdin: {
-    contents: "export * from './board-scan';export * from './color'",
-    resolveDir: fileURLToPath(new URL("../src/algorithm", import.meta.url)),
-  },
-  bundle: true,
-  write: false,
-  format: "esm",
-});
-const M = await import(
-  "data:text/javascript;base64," +
-    Buffer.from(outputFiles[0].contents).toString("base64")
-);
 const {
   isConvexClockwiseQuad,
   computeHomography,
@@ -30,23 +23,10 @@ const {
   resolveBoardGrid,
   detectBoardLattice,
   paletteRgb,
-  paletteOklab,
   rgbToOklab,
-} = M;
-
-async function readImage(p) {
-  const img = await loadImage(p);
-  const c = createCanvas(img.width, img.height);
-  const ctx = c.getContext("2d");
-  ctx.drawImage(img, 0, 0);
-  return {
-    rgba: new Uint8ClampedArray(
-      ctx.getImageData(0, 0, img.width, img.height).data,
-    ),
-    width: img.width,
-    height: img.height,
-  };
-}
+  ZERO_CALIBRATION,
+  scanGeometry,
+} = ScanModule;
 
 // Board quad from the surface mask, using robust diagonal extremes.
 function boardQuad(img, threshold = 0.09) {
@@ -143,24 +123,30 @@ function panelFromGrid(grid, cols, rows, scale) {
 const CASES = [
   {
     name: "nezha-wip",
-    photo: "photo-wip-nezha.jpg",
-    spec: "spec-nezha.png",
-    cols: 53,
-    rows: 78,
-    kind: "pegboard_wip",
+    photo: NEZHA_META.photo,
+    spec: NEZHA_META.spec,
+    parseSpec: (img) => parseNezhaSpec(img, { alignToPhotoQuad: true }),
+    corners: NEZHA_META.corners,
+    cols: NEZHA_META.cols,
+    rows: NEZHA_META.rows,
+    kind: NEZHA_META.kind,
   },
   {
     name: "lion-dance-ironed",
-    photo: "photo-ironed-lion-dance.jpg",
-    spec: "spec-lion-dance.jpg",
-    cols: 56,
-    rows: 67,
-    kind: "ironed_piece",
+    photo: LION_META.photo,
+    spec: LION_META.spec,
+    parseSpec: (img) => parseLionDanceSpec(img),
+    corners: LION_META.corners,
+    cols: LION_META.cols,
+    rows: LION_META.rows,
+    kind: LION_META.kind,
   },
   {
     name: "opera-a-render",
     photo: "photo-render-opera-a.jpg",
     spec: null,
+    parseSpec: null,
+    corners: null,
     cols: 0,
     rows: 0,
     kind: "ironed_piece",
@@ -169,6 +155,8 @@ const CASES = [
     name: "opera-b-render",
     photo: "photo-render-opera-b.jpg",
     spec: null,
+    parseSpec: null,
+    corners: null,
     cols: 0,
     rows: 0,
     kind: "ironed_piece",
@@ -178,11 +166,8 @@ const CASES = [
 mkdirSync(new URL("../preview", import.meta.url), { recursive: true });
 
 for (const cs of CASES) {
-  const img = await readImage(
-    new URL(`../tests/fixtures/board-scan/${cs.photo}`, import.meta.url)
-      .pathname,
-  );
-  let quad = boardQuad(img);
+  const img = await readFixtureImage(cs.photo);
+  let quad = cs.corners ?? boardQuad(img);
   let cols = cs.cols,
     rows = cs.rows;
   if (!quad) {
@@ -190,7 +175,6 @@ for (const cs of CASES) {
     continue;
   }
   if (!cols || !rows) {
-    // No known dimensions: fall back to the automatic lattice estimate.
     const lat = detectBoardLattice(img.rgba, img.width, img.height, {});
     if (!lat.quad) {
       console.log(`${cs.name}: no lattice`);
@@ -203,18 +187,36 @@ for (const cs of CASES) {
       `${cs.name}: auto lattice ${cols}x${rows} (pitch ${lat.pitchX.toFixed(1)}x${lat.pitchY.toFixed(1)}, conf ${lat.confidence.toFixed(2)})`,
     );
   }
-  const H = computeHomography(cols, rows, quad);
-  const cellPx = 14;
-  const warped = warpBoardImage(
-    img.rgba,
-    img.width,
-    img.height,
-    cols,
-    rows,
-    H,
-    cellPx,
-  );
-  const feats = extractBoardFeatures(warped.rgba, cols, rows, cellPx);
+
+  let warped;
+  let feats;
+  if (cs.corners) {
+    const geo = scanGeometry({
+      pixels: img,
+      corners: quad,
+      targetCols: cols,
+      targetRows: rows,
+      cal: ZERO_CALIBRATION,
+      getOrthoBase: () => null,
+      options: { scanKind: cs.kind, emptySensitivity: 50 },
+    });
+    warped = { rgba: geo.rgba, width: geo.width, height: geo.height };
+    feats = geo.features;
+  } else {
+    const H = computeHomography(cols, rows, quad);
+    const cellPx = 14;
+    warped = warpBoardImage(
+      img.rgba,
+      img.width,
+      img.height,
+      cols,
+      rows,
+      H,
+      cellPx,
+    );
+    feats = extractBoardFeatures(warped.rgba, cols, rows, cellPx);
+  }
+
   const res = resolveBoardGrid(feats, cols, rows, {
     scanKind: cs.kind,
     emptySensitivity: 50,
@@ -254,36 +256,27 @@ for (const cs of CASES) {
     pad + 12,
   );
 
-  // 3. official spec (rendered as text panel when it is an image we cannot parse)
-  if (cs.spec) {
-    const sp = await readImage(
-      new URL(`../tests/fixtures/board-scan/${cs.spec}`, import.meta.url)
-        .pathname,
+  // 3. official spec (parsed ground-truth grid + accuracy metrics)
+  let metricsNote = "";
+  if (cs.spec && cs.parseSpec) {
+    const sp = await readFixtureImage(cs.spec);
+    const parsed = cs.parseSpec(sp);
+    const gc = panelFromGrid(parsed.grid, cols, rows, scale);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(gc, pad * 3 + panelW * 2, pad + 18);
+    const m = scoreBoardScan(res, parsed.grid, cols, rows);
+    ctx.font = "11px sans-serif";
+    ctx.fillText(
+      `GT ${parsed.totalBeads} · ex ${(m.colorExact * 100).toFixed(1)}% · cl ${(m.colorClose * 100).toFixed(1)}%`,
+      pad * 3 + panelW * 2,
+      pad + 12,
     );
-    const sc = createCanvas(sp.width, sp.height);
-    sc.getContext("2d").putImageData(
-      new ImageData(sp.rgba, sp.width, sp.height),
-      0,
-      0,
-    );
-    // fit into the panel box, preserving aspect
-    const k = Math.min(panelW / sp.width, panelH / sp.height);
-    const dw = sp.width * k,
-      dh = sp.height * k;
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(
-      sc,
-      pad * 3 + panelW * 2 + (panelW - dw) / 2,
-      pad + 18 + (panelH - dh) / 2,
-      dw,
-      dh,
-    );
-    ctx.fillText("official spec", pad * 3 + panelW * 2, pad + 12);
+    metricsNote = ` | recall ${(m.recall * 100).toFixed(1)}% prec ${(m.precision * 100).toFixed(1)}% exact ${(m.colorExact * 100).toFixed(1)}% close ${(m.colorClose * 100).toFixed(1)}% (${m.colorsPred}/${m.colorsGT} colors)`;
   }
 
   const out = new URL(`../preview/${cs.name}.png`, import.meta.url).pathname;
   writeFileSync(out, cv.toBuffer("image/png"));
   console.log(
-    `${cs.name}: ${occ}/${cols * rows} beads -> preview/${cs.name}.png`,
+    `${cs.name} (${cols}x${rows}): ${occ}/${cols * rows} beads${metricsNote} -> preview/${cs.name}.png`,
   );
 }

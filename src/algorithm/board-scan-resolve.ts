@@ -2,19 +2,19 @@ import { paletteOklab } from "./color";
 import type {
   CellFeature,
   BoardScanKind,
-  DominantColorPrior,
   BoardScanOptions,
   BoardScanResult,
 } from "./board-scan-types";
 import { assertBoardSize } from "./board-scan-shared";
 import {
   labDist,
-  priorTargetLab,
   priorPaletteIds,
   solve3,
   estimateBoardRef,
   buildGainField,
   nearestPalette,
+  normalizeDynamicLevels,
+  estimateNeutralWhiteBalance,
 } from "./board-scan-lighting";
 import {
   classifyWatermarkOccupancy,
@@ -228,7 +228,10 @@ export function resolveBoardGrid(
       const f = features[i];
       const dist = cellDist(i);
       const hasRim = f.rimGrad > rimThreshold;
-      occupied[i] = dist > colorThreshold || hasRim ? 1 : 0;
+      const holeDrop = f.wallLab[0] - f.holeL;
+      const hasHole =
+        Number.isFinite(holeDrop) && holeDrop > 0.065 && f.wallVar < 0.015;
+      occupied[i] = dist > colorThreshold || hasRim || hasHole ? 1 : 0;
     }
     // A cutting mat's printed grid lines give every background cell a strong
     // rim gradient, so the raw classifier fills the entire mat with phantom
@@ -306,6 +309,91 @@ export function resolveBoardGrid(
         if (x < w - 1) seed(idx + 1);
         if (y > 0) seed(idx - w);
         if (y < h - 1) seed(idx + w);
+      }
+      for (let i = 0; i < n; i++) if (reached[i]) occupied[i] = 0;
+    } else {
+      // Plain / hand-held / tabletop ironed piece: suppress border-connected
+      // bead-free smooth background regions (palm skin, shadowed wall, wood
+      // tabletop) whose flat intra-cell texture and low step gradient clearly
+      // distinguish them from the moulded outer bead silhouette.
+      const reached = new Uint8Array(n);
+      const queue: number[] = [];
+      const isFlatSurfaceCell = (idx: number): boolean => {
+        const f = features[idx];
+        // Never treat deep dark outline beads (far darker than the border background plane) as flat background.
+        if (f.wallLab[0] < Math.min(0.42, localBoardL[idx] - 0.28)) {
+          return false;
+        }
+        const holeDrop = Math.abs(f.wallLab[0] - f.holeL);
+        return (
+          f.rimGrad < 0.0095 &&
+          f.wallVar < 0.0009 &&
+          Number.isFinite(holeDrop) &&
+          holeDrop < 0.024
+        );
+      };
+      const borderIndices: number[] = [];
+      for (let x = 0; x < w; x++) {
+        borderIndices.push(x);
+        if (h > 1) borderIndices.push((h - 1) * w + x);
+      }
+      for (let y = 1; y < h - 1; y++) {
+        borderIndices.push(y * w);
+        if (w > 1) borderIndices.push(y * w + w - 1);
+      }
+      const minSupport = Math.max(3, Math.floor(borderIndices.length * 0.02));
+      for (const idx of borderIndices) {
+        if (reached[idx]) continue;
+        if (!occupied[idx]) {
+          reached[idx] = 1;
+          queue.push(idx);
+          continue;
+        }
+        if (!isFlatSurfaceCell(idx)) continue;
+        const lab = features[idx].wallLab;
+        if (Math.hypot(lab[1], lab[2]) >= 0.11) continue;
+        let support = 0;
+        for (const jdx of borderIndices) {
+          if (labDist(lab, features[jdx].wallLab) < 0.065) support++;
+        }
+        if (support >= minSupport) {
+          reached[idx] = 1;
+          queue.push(idx);
+        }
+      }
+      for (let head = 0; head < queue.length; head++) {
+        const cur = queue[head];
+        const cx = cur % w;
+        const cy = Math.floor(cur / w);
+        const curLab = features[cur].wallLab;
+        for (const [dx, dy] of [
+          [-1, 0],
+          [1, 0],
+          [0, -1],
+          [0, 1],
+        ]) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const nb = ny * w + nx;
+          if (reached[nb]) continue;
+          if (!occupied[nb]) {
+            reached[nb] = 1;
+            queue.push(nb);
+            continue;
+          }
+          if (!isFlatSurfaceCell(nb)) continue;
+          const nbLab = features[nb].wallLab;
+          const stepDist = labDist(curLab, nbLab);
+          const chromaStep = Math.hypot(
+            curLab[1] - nbLab[1],
+            curLab[2] - nbLab[2],
+          );
+          if (stepDist < 0.058 && chromaStep < 0.035) {
+            reached[nb] = 1;
+            queue.push(nb);
+          }
+        }
       }
       for (let i = 0; i < n; i++) if (reached[i]) occupied[i] = 0;
     }
@@ -399,6 +487,22 @@ export function resolveBoardGrid(
     }
   }
 
+  // P3-01: Explicit colour calibration anchors mark their cell as occupied
+  // immediately (unless overridden by an explicit emptySeed), so Step 3 colour
+  // anchors take visual effect on missed/pale beads even before running repair.
+  const emptySeedSet = new Set(options.emptySeedCells ?? []);
+  const anchors = (options.anchors ?? []).filter(
+    (a) =>
+      a &&
+      a.cellIndex >= 0 &&
+      a.cellIndex < n &&
+      !!paletteOklab[a.paletteId] &&
+      !emptySeedSet.has(a.cellIndex),
+  );
+  for (const a of anchors) {
+    occupied[a.cellIndex] = 1;
+  }
+
   // Luminance buffer used for shading and for anchor fitting. Already
   // light-normalised above, so the gain estimate below is a second, finer pass
   // that only has to mop up residual model error.
@@ -439,26 +543,32 @@ export function resolveBoardGrid(
     flat.set(luminance);
   }
 
+  // Dynamic black-point & white-point levels normalization (piecewise linear).
+  const { leveledL, darkChromaBoost } =
+    anchors.length < 2 && options.levelsNormalization !== false
+      ? normalizeDynamicLevels(flat, occupied, features, chromaScale)
+      : {
+          leveledL: new Float64Array(flat),
+          darkChromaBoost: new Float64Array(n).fill(1),
+        };
+
   // Anchor calibration: solve a linear L gain and a chroma offset from cells
   // the user identified by hand (for example one white and one black bead).
   let lGain = 1,
     lOffset = 0;
   let aOffset = 0,
     bOffset = 0;
-  const anchors = (options.anchors ?? []).filter(
-    (a) =>
-      a && a.cellIndex >= 0 && a.cellIndex < n && paletteOklab[a.paletteId],
-  );
   if (anchors.length === 1) {
-    const f = features[anchors[0].cellIndex];
+    const idx0 = anchors[0].cellIndex;
+    const f = features[idx0];
     const target = paletteOklab[anchors[0].paletteId];
     // A single anchor cannot separate true tint from lamp cast, so treat the
     // measured chroma as the cast and remove it. Warm indoor light adds a
     // positive b shift that pulls A5 toward A20 and F5 toward F4; subtracting
     // the anchor's own offset sends every cell back toward its true hue.
-    lOffset = target[0] - flat[anchors[0].cellIndex];
-    aOffset = target[1] - f.wallLab[1];
-    bOffset = target[2] - f.wallLab[2];
+    lOffset = target[0] - leveledL[idx0];
+    aOffset = target[1] - f.wallLab[1] * chromaScale[idx0];
+    bOffset = target[2] - f.wallLab[2] * chromaScale[idx0];
   } else if (anchors.length >= 2) {
     let sx = 0,
       sy = 0,
@@ -466,7 +576,7 @@ export function resolveBoardGrid(
       sxy = 0,
       m = 0;
     for (const anchor of anchors) {
-      const measured = flat[anchor.cellIndex];
+      const measured = leveledL[anchor.cellIndex];
       const target = paletteOklab[anchor.paletteId][0];
       sx += measured;
       sy += target;
@@ -484,142 +594,34 @@ export function resolveBoardGrid(
       db = 0;
     for (const anchor of anchors) {
       const f = features[anchor.cellIndex];
+      const scale = chromaScale[anchor.cellIndex];
       const target = paletteOklab[anchor.paletteId];
-      da += target[1] - f.wallLab[1];
-      db += target[2] - f.wallLab[2];
+      da += target[1] - f.wallLab[1] * scale;
+      db += target[2] - f.wallLab[2] * scale;
     }
     aOffset = da / m;
     bOffset = db / m;
-  } else if (
-    options.autoWhiteBalance !== false &&
-    (options.autoWhiteBalance === true || kind === "ironed_piece")
-  ) {
-    // No hand-placed anchors: estimate the indoor lamp cast from the VLM's
-    // intrinsic palette and/or a near-neutral background. Clamped hard (0.06
-    // in Oklab) because an over-correction is worse than the cast: it turns
-    // every orange into red and every cream into yellow.
-    const entries = (options.dominantColors ?? [])
-      .map((prior) => ({ prior, target: priorTargetLab(prior) }))
-      .filter(
-        (
-          e,
-        ): e is {
-          prior: DominantColorPrior;
-          target: [number, number, number];
-        } => !!e.target,
-      );
-    const medianOf = (values: number[]) => {
-      const sorted = values.slice().sort((a, b) => a - b);
-      return sorted[Math.floor(sorted.length / 2)];
-    };
-    const estA: number[] = [];
-    const estB: number[] = [];
-    const midEstA: number[] = [];
-    const midEstB: number[] = [];
-    const neutralL: number[] = [];
-    for (const { target } of entries) {
-      let bestI = -1;
-      let bestD = Infinity;
-      for (let i = 0; i < n; i++) {
-        if (!occupied[i]) continue;
-        const d = labDist(
-          [
-            flat[i],
-            features[i].wallLab[1] * chromaScale[i],
-            features[i].wallLab[2] * chromaScale[i],
-          ],
-          target,
-        );
-        if (d < bestD) {
-          bestD = d;
-          bestI = i;
-        }
-      }
-      if (bestI >= 0 && bestD < 0.16) {
-        const band = Math.min(0.15, bestD + 0.035);
-        const matchL: number[] = [];
-        const matchA: number[] = [];
-        const matchB: number[] = [];
-        for (let i = 0; i < n; i++) {
-          if (!occupied[i]) continue;
-          const ca = features[i].wallLab[1] * chromaScale[i];
-          const cb = features[i].wallLab[2] * chromaScale[i];
-          if (labDist([flat[i], ca, cb], target) <= band) {
-            matchL.push(flat[i]);
-            matchA.push(ca);
-            matchB.push(cb);
-          }
-        }
-        const medL = matchL.length ? medianOf(matchL) : flat[bestI];
-        const medA = matchA.length
-          ? medianOf(matchA)
-          : features[bestI].wallLab[1] * chromaScale[bestI];
-        const medB = matchB.length
-          ? medianOf(matchB)
-          : features[bestI].wallLab[2] * chromaScale[bestI];
-        const da = target[1] - medA;
-        const db = target[2] - medB;
-        estA.push(da);
-        estB.push(db);
-        // Unclipped mid-tone priors (neither blown highlights nor saturated red)
-        // measure the true lamp chromaticity shift without 255-clipping skew.
-        if (target[0] > 0.25 && target[0] < 0.88 && target[1] < 0.16) {
-          midEstA.push(da);
-          midEstB.push(db);
-        }
-        const chroma = Math.hypot(target[1], target[2]);
-        if (chroma < 0.06 && (target[0] > 0.93 || target[0] < 0.2)) {
-          neutralL.push(target[0] - medL);
-        }
-      }
-    }
-    const clampOffset = (v: number) => Math.max(-0.06, Math.min(0.06, v));
-    const castA = clampOffset(-(options.lightingCast?.aOffset ?? 0));
-    const castB = clampOffset(-(options.lightingCast?.bOffset ?? 0));
-    const hasCast = Math.abs(castA) > 1e-4 || Math.abs(castB) > 1e-4;
-    const chosenA = midEstA.length >= 2 ? midEstA : estA;
-    const chosenB = midEstB.length >= 2 ? midEstB : estB;
-    if (chosenA.length) {
-      aOffset = clampOffset(medianOf(chosenA));
-      bOffset = clampOffset(medianOf(chosenB));
-      if (hasCast) {
-        aOffset = clampOffset(aOffset * 0.75 + castA * 0.25);
-        bOffset = clampOffset(bOffset * 0.75 + castB * 0.25);
-      }
-      if (neutralL.length) {
-        lOffset = Math.max(-0.08, Math.min(0.08, medianOf(neutralL)));
-      }
-    } else if (hasCast) {
-      aOffset = castA;
-      bOffset = castB;
-    }
-    // A near-neutral plain table is itself a white reference: its own chroma
-    // *is* the lamp cast. Use it as the primary estimate when the VLM gave no
-    // usable colours, or as a gentle second vote when it did so a single
-    // mismatched prior cannot dominate.
-    if (options.backgroundType !== "grid_mat") {
-      const chroma = Math.hypot(rawBoardRef[1], rawBoardRef[2]);
-      if (chroma > 0.004 && chroma < 0.14) {
-        const bgA = clampOffset(-rawBoardRef[1]);
-        const bgB = clampOffset(-rawBoardRef[2]);
-        if (estA.length) {
-          aOffset = clampOffset(aOffset * 0.75 + bgA * 0.25);
-          bOffset = clampOffset(bOffset * 0.75 + bgB * 0.25);
-        } else {
-          aOffset = bgA;
-          bOffset = bgB;
-        }
-      }
-    }
+  } else {
+    const wb = estimateNeutralWhiteBalance(
+      flat,
+      leveledL,
+      occupied,
+      features,
+      chromaScale,
+      options,
+    );
+    lOffset = wb.lOffset;
+    aOffset = wb.aOffset;
+    bOffset = wb.bOffset;
   }
 
   const corrected: [number, number, number][] = new Array(n);
   for (let i = 0; i < n; i++) {
     const f = features[i];
     corrected[i] = [
-      Math.min(1, Math.max(0, flat[i] * lGain + lOffset)),
-      f.wallLab[1] * chromaScale[i] + aOffset,
-      f.wallLab[2] * chromaScale[i] + bOffset,
+      Math.min(1, Math.max(0, leveledL[i] * lGain + lOffset)),
+      (f.wallLab[1] * chromaScale[i] + aOffset) * darkChromaBoost[i],
+      (f.wallLab[2] * chromaScale[i] + bOffset) * darkChromaBoost[i],
     ];
   }
 
@@ -666,6 +668,11 @@ export function resolveBoardGrid(
   }
 
   const protectedAnchorCells = new Set(anchors.map((a) => a.cellIndex));
+  for (const a of anchors) {
+    grid[a.cellIndex] = a.paletteId;
+    distances[a.cellIndex] = 0;
+  }
+
   const inpaintedWatermarkCells =
     options.watermarkRegions?.length && options.watermarkInpaint !== false
       ? inpaintForegroundWatermarks(
@@ -681,9 +688,67 @@ export function resolveBoardGrid(
         )
       : [];
 
+  let totalOcc = 0;
+  const rawCounts = new Map<number, number>();
+  for (let i = 0; i < n; i++) {
+    if (!occupied[i] || grid[i] < 0) continue;
+    totalOcc++;
+    rawCounts.set(grid[i], (rawCounts.get(grid[i]) ?? 0) + 1);
+  }
+
+  // Lightweight intrinsic cluster convergence: collapse minor lighting-fringe
+  // satellite codes into dominant perceptual neighbours while strictly
+  // protecting high-contrast semantic accents (such as 2-bead eyes/highlights).
+  if (
+    options.clusterConvergence !== false &&
+    !preselected &&
+    !stockAllowed &&
+    !options.dominantColors?.length &&
+    totalOcc >= 64 &&
+    rawCounts.size > 16
+  ) {
+    const anchorIds = new Set(anchors.map((a) => a.paletteId));
+    const sortedCodes = [...rawCounts.entries()].sort((a, b) => b[1] - a[1]);
+    const fringeCap = Math.max(3, Math.round(totalOcc * 0.04));
+    const remap = new Map<number, number>();
+    for (let idx = sortedCodes.length - 1; idx >= 0; idx--) {
+      const [smallId, smallCnt] = sortedCodes[idx];
+      if (anchorIds.has(smallId) || smallCnt > fringeCap) continue;
+      let bestTarget = -1;
+      let bestD = Infinity;
+      for (let j = 0; j < idx; j++) {
+        const [bigId, bigCnt] = sortedCodes[j];
+        const rootBig = remap.get(bigId) ?? bigId;
+        if (bigCnt < smallCnt * 1.6) continue;
+        const d = labDist(paletteOklab[smallId], paletteOklab[rootBig]);
+        if (d <= 0.068 && d < bestD) {
+          bestD = d;
+          bestTarget = rootBig;
+        }
+      }
+      if (bestTarget >= 0) remap.set(smallId, bestTarget);
+    }
+    if (remap.size > 0) {
+      for (let i = 0; i < n; i++) {
+        if (protectedAnchorCells.has(i) || grid[i] < 0) continue;
+        const mapped = remap.get(grid[i]);
+        if (
+          mapped !== undefined &&
+          labDist(corrected[i], paletteOklab[mapped]) <= 0.1
+        ) {
+          grid[i] = mapped;
+        }
+      }
+    }
+  }
+
   if (
     options.spatialCoherence === true ||
-    (options.spatialCoherence !== false && Boolean(preselected))
+    (options.spatialCoherence !== false &&
+      (Boolean(preselected) ||
+        (!options.dominantColors?.length &&
+          totalOcc >= 64 &&
+          options.clusterConvergence !== false)))
   ) {
     smoothPaletteGrid(
       grid,
@@ -733,10 +798,17 @@ export function resolveBoardGrid(
         if (best >= 0) remap.set(id, best);
       }
       for (let i = 0; i < n; i++) {
+        if (protectedAnchorCells.has(i)) continue;
         const mapped = remap.get(grid[i]);
         if (mapped !== undefined) grid[i] = mapped;
       }
     }
+  }
+
+  for (const a of anchors) {
+    occupied[a.cellIndex] = 1;
+    grid[a.cellIndex] = a.paletteId;
+    distances[a.cellIndex] = 0;
   }
 
   // Flag cells whose winning palette entry was not clearly ahead.

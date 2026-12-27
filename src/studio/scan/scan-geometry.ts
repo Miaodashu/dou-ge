@@ -5,6 +5,7 @@ import {
   extractBoardFeatures,
   isConvexClockwiseQuad,
   resolveBoardGrid,
+  shouldAcceptLatticeCalibration,
   warpBoardImage,
   type BoardScanOptions,
   type BoardScanResult,
@@ -156,6 +157,7 @@ export function scanGeometry({
       height: warped.height,
     };
     if (kind === "ironed_piece") {
+      const ignoreRegions = activeRegions.length ? activeRegions : undefined;
       const locked = alignLatticePhase(
         warped.rgba,
         warped.width,
@@ -165,13 +167,21 @@ export function scanGeometry({
           expectedRows: targetRows,
           scanKind: kind,
           subjectBox,
-          ignoreRegions: activeRegions.length ? activeRegions : undefined,
+          ignoreRegions,
         },
       );
       if (
         locked.cols === targetCols &&
         locked.rows === targetRows &&
-        locked.confidence > 0.15
+        shouldAcceptLatticeCalibration(
+          warped.rgba,
+          warped.width,
+          warped.height,
+          targetCols,
+          targetRows,
+          locked,
+          { subjectBox, ignoreRegions },
+        )
       ) {
         const sx = locked.phaseX;
         const sy = locked.phaseY;

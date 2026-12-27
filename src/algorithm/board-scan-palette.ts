@@ -50,6 +50,7 @@ export function buildPreselectedPalette(
     ...options,
     preselectedPaletteIds: undefined,
     maxColors: undefined,
+    clusterConvergence: false,
     spatialCoherence: false,
   });
   const allowed =

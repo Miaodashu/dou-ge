@@ -3,6 +3,7 @@ import type {
   VlmLatticeReconcileInput,
   VlmLatticeReconcileResult,
   AlignedLattice,
+  LatticeResidualStats,
   PhaseAlignmentOptions,
 } from "./board-scan-types";
 import {
@@ -1000,22 +1001,59 @@ export function alignLatticePhase(
     }
   }
 
-  const snapExpected = (
+  const snapExpectedAxis = (
     measured: number,
+    phase: number,
+    pitch: number,
+    spanPx: number,
     expected: number | undefined,
-  ): number => {
+  ): { count: number; phase: number } => {
     if (
       expected &&
       expected > 0 &&
       measured > 0 &&
       Math.abs(measured - expected) / expected <= 0.25
     ) {
-      return Math.max(1, Math.min(maxCols, expected));
+      const snapped = Math.max(1, Math.min(maxCols, expected));
+      let nextPhase = phase;
+      if (snapped > measured && pitch > 0) {
+        const delta = snapped - measured;
+        const kBefore = Math.max(
+          0,
+          Math.min(delta, Math.round(phase / pitch)),
+        );
+        nextPhase = phase - kBefore * pitch;
+      } else if (snapped < measured && pitch > 0 && phase < -0.4 * pitch) {
+        const delta = measured - snapped;
+        const kShift = Math.max(
+          0,
+          Math.min(delta, Math.round(-phase / pitch)),
+        );
+        nextPhase = phase + kShift * pitch;
+      }
+      void spanPx;
+      return { count: snapped, phase: nextPhase };
     }
-    return Math.max(1, Math.min(maxCols, measured));
+    return { count: Math.max(1, Math.min(maxCols, measured)), phase };
   };
-  const finalCols = snapExpected(outCols, options.expectedCols);
-  const finalRows = snapExpected(outRows, options.expectedRows);
+  const snappedX = snapExpectedAxis(
+    outCols,
+    outPhaseX,
+    outPitchX,
+    width,
+    options.expectedCols,
+  );
+  const snappedY = snapExpectedAxis(
+    outRows,
+    outPhaseY,
+    outPitchY,
+    height,
+    options.expectedRows,
+  );
+  const finalCols = snappedX.count;
+  const finalRows = snappedY.count;
+  outPhaseX = snappedX.phase;
+  outPhaseY = snappedY.phase;
 
   const meanEdge = totalEdge / edgeSamples;
   const presence = Math.max(0, Math.min(1, meanEdge / 0.002));
@@ -1044,7 +1082,7 @@ export function alignLatticePhase(
     Math.min(1, presence * (0.55 * periodicity + 0.45 * ringQuality)),
   );
 
-  return {
+  const candidate: AlignedLattice = {
     cols: finalCols,
     rows: finalRows,
     pitchX: outPitchX,
@@ -1053,6 +1091,310 @@ export function alignLatticePhase(
     phaseY: outPhaseY,
     confidence,
   };
+
+  // Residual Improvement Gate: when the caller already supplied expectedCols &
+  // expectedRows on a rectified buffer, only depart from the canonical (0, 0)
+  // lattice if the candidate strictly reduces cell-ring residual variance.
+  if (
+    options.expectedCols &&
+    options.expectedRows &&
+    finalCols === options.expectedCols &&
+    finalRows === options.expectedRows &&
+    !shouldAcceptLatticeCalibration(
+      warpedRgba,
+      width,
+      height,
+      finalCols,
+      finalRows,
+      candidate,
+      {
+        subjectBox: options.subjectBox,
+        ignoreRegions: options.ignoreRegions,
+      },
+    )
+  ) {
+    return {
+      cols: finalCols,
+      rows: finalRows,
+      pitchX: width / finalCols,
+      pitchY: height / finalRows,
+      phaseX: 0,
+      phaseY: 0,
+      confidence,
+    };
+  }
+
+  return candidate;
+}
+
+export function evaluateLatticeResidual(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  lattice: Pick<
+    AlignedLattice,
+    "cols" | "rows" | "phaseX" | "phaseY" | "pitchX" | "pitchY"
+  >,
+  options: {
+    subjectBox?: readonly [number, number, number, number];
+    ignoreRegions?: readonly (readonly [number, number, number, number])[];
+  } = {},
+): LatticeResidualStats {
+  const { cols, rows, phaseX, phaseY, pitchX, pitchY } = lattice;
+  if (
+    !rgba ||
+    width < 8 ||
+    height < 8 ||
+    rgba.length < width * height * 4 ||
+    !(cols > 0) ||
+    !(rows > 0) ||
+    !(pitchX > 0) ||
+    !(pitchY > 0) ||
+    !Number.isFinite(phaseX) ||
+    !Number.isFinite(phaseY)
+  ) {
+    return {
+      valid: false,
+      meanVar: 1,
+      meanSeam: 0,
+      pitchAniso: 0,
+      oobCells: Infinity,
+      cost: Infinity,
+      fgCount: 0,
+    };
+  }
+
+  const pitchAniso = Math.abs(Math.log(pitchX / pitchY));
+  const overLeft = Math.max(0, -phaseX) / pitchX;
+  const overTop = Math.max(0, -phaseY) / pitchY;
+  const overRight = Math.max(0, phaseX + cols * pitchX - width) / pitchX;
+  const overBottom = Math.max(0, phaseY + rows * pitchY - height) / pitchY;
+  const oobCells = overLeft + overTop + overRight + overBottom;
+  if (oobCells > 0.4) {
+    return {
+      valid: false,
+      meanVar: 1,
+      meanSeam: 0,
+      pitchAniso,
+      oobCells,
+      cost: 1 + oobCells,
+      fgCount: 0,
+    };
+  }
+
+  const box = options.subjectBox;
+  const ignore = options.ignoreRegions ?? [];
+  const inMask = (nx: number, ny: number): boolean => {
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return false;
+    if (box) {
+      if (nx < Math.min(box[0], box[2]) || nx > Math.max(box[0], box[2]))
+        return false;
+      if (ny < Math.min(box[1], box[3]) || ny > Math.max(box[1], box[3]))
+        return false;
+    }
+    return !pointInNormalizedRegions(nx, ny, ignore);
+  };
+
+  // Estimate frame-border background Lab directly in pixel space so baseline
+  // and candidate lattices share an identical foreground threshold reference.
+  const bgSamples: [number, number, number][] = [];
+  const bStepX = Math.max(1, Math.floor(width / 48));
+  const bStepY = Math.max(1, Math.floor(height / 48));
+  const insetX = Math.min(3, Math.floor(width / 8));
+  const insetY = Math.min(3, Math.floor(height / 8));
+  const pushBg = (px: number, py: number) => {
+    if (px < 0 || py < 0 || px >= width || py >= height) return;
+    const o = (py * width + px) * 4;
+    if (rgba[o + 3] < 32) return;
+    bgSamples.push(rgbToOklab(rgba[o], rgba[o + 1], rgba[o + 2]));
+  };
+  for (let x = 0; x < width; x += bStepX) {
+    pushBg(x, insetY);
+    pushBg(x, height - 1 - insetY);
+  }
+  for (let y = bStepY; y < height - bStepY; y += bStepY) {
+    pushBg(insetX, y);
+    pushBg(width - 1 - insetX, y);
+  }
+  const medOf = (vals: number[]): number => {
+    if (!vals.length) return 0;
+    const s = vals.slice().sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  const bgLab: [number, number, number] = bgSamples.length
+    ? [
+        medOf(bgSamples.map((s) => s[0])),
+        medOf(bgSamples.map((s) => s[1])),
+        medOf(bgSamples.map((s) => s[2])),
+      ]
+    : [0.88, 0, 0];
+
+  const stride = Math.max(1, Math.ceil(Math.sqrt((cols * rows) / 400)));
+  let sumVar = 0;
+  let sumSeam = 0;
+  let fgCount = 0;
+  let allVar = 0;
+  let allSeam = 0;
+  let allCount = 0;
+
+  for (let j = 0; j < rows; j += stride) {
+    for (let i = 0; i < cols; i += stride) {
+      const cx = phaseX + (i + 0.5) * pitchX;
+      const cy = phaseY + (j + 0.5) * pitchY;
+      if (cx < 1 || cy < 1 || cx >= width - 1 || cy >= height - 1) continue;
+      if (!inMask(cx / width, cy / height)) continue;
+
+      let sl = 0,
+        sa = 0,
+        sb = 0,
+        sl2 = 0,
+        sa2 = 0,
+        sb2 = 0,
+        n = 0;
+      for (let a = 0; a < 12; a++) {
+        const ang = (a / 12) * Math.PI * 2;
+        const ca = Math.cos(ang);
+        const sAng = Math.sin(ang);
+        for (const rf of [0.26, 0.34]) {
+          const px = Math.floor(cx + ca * pitchX * rf);
+          const py = Math.floor(cy + sAng * pitchY * rf);
+          if (px < 0 || py < 0 || px >= width || py >= height) continue;
+          const o = (py * width + px) * 4;
+          if (rgba[o + 3] < 32) continue;
+          const lab = rgbToOklab(rgba[o], rgba[o + 1], rgba[o + 2]);
+          sl += lab[0];
+          sa += lab[1];
+          sb += lab[2];
+          sl2 += lab[0] * lab[0];
+          sa2 += lab[1] * lab[1];
+          sb2 += lab[2] * lab[2];
+          n++;
+        }
+      }
+      if (n < 8) continue;
+      const ml = sl / n;
+      const ma = sa / n;
+      const mb = sb / n;
+      const variance = Math.max(
+        0,
+        sl2 / n - ml * ml + (sa2 / n - ma * ma) + (sb2 / n - mb * mb),
+      );
+
+      let seamDiff = 0;
+      let sn = 0;
+      for (const [dx, dy] of [
+        [0.5, 0],
+        [-0.5, 0],
+        [0, 0.5],
+        [0, -0.5],
+      ]) {
+        const sx = Math.floor(cx + dx * pitchX);
+        const sy = Math.floor(cy + dy * pitchY);
+        if (sx < 0 || sy < 0 || sx >= width || sy >= height) continue;
+        const so = (sy * width + sx) * 4;
+        if (rgba[so + 3] < 32) continue;
+        const slab = rgbToOklab(rgba[so], rgba[so + 1], rgba[so + 2]);
+        seamDiff += Math.abs(ml - slab[0]);
+        sn++;
+      }
+      const seam = sn ? seamDiff / sn : 0;
+
+      allVar += variance;
+      allSeam += seam;
+      allCount++;
+
+      const dBg = Math.hypot(ml - bgLab[0], ma - bgLab[1], mb - bgLab[2]);
+      if (dBg > 0.045 || seam > 0.025) {
+        sumVar += variance;
+        sumSeam += seam;
+        fgCount++;
+      }
+    }
+  }
+
+  if (allCount === 0) {
+    return {
+      valid: false,
+      meanVar: 1,
+      meanSeam: 0,
+      pitchAniso,
+      oobCells,
+      cost: 1 + oobCells,
+      fgCount: 0,
+    };
+  }
+
+  const meanVar = fgCount >= 8 ? sumVar / fgCount : allVar / allCount;
+  const meanSeam = fgCount >= 8 ? sumSeam / fgCount : allSeam / allCount;
+  const cost =
+    meanVar - 0.08 * meanSeam + 0.015 * pitchAniso + 0.05 * oobCells;
+  return {
+    valid: true,
+    meanVar,
+    meanSeam,
+    pitchAniso,
+    oobCells,
+    cost,
+    fgCount,
+  };
+}
+
+export function shouldAcceptLatticeCalibration(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  baseCols: number,
+  baseRows: number,
+  candidate: AlignedLattice,
+  options: {
+    subjectBox?: readonly [number, number, number, number];
+    ignoreRegions?: readonly (readonly [number, number, number, number])[];
+  } = {},
+): boolean {
+  if (
+    !validBoardSize(baseCols, baseRows) ||
+    !validBoardSize(candidate.cols, candidate.rows) ||
+    candidate.confidence <= 0.18 ||
+    !(candidate.pitchX > 0) ||
+    !(candidate.pitchY > 0)
+  ) {
+    return false;
+  }
+  const candStats = evaluateLatticeResidual(
+    rgba,
+    width,
+    height,
+    candidate,
+    options,
+  );
+  if (!candStats.valid) return false;
+
+  const baseStats = evaluateLatticeResidual(
+    rgba,
+    width,
+    height,
+    {
+      cols: baseCols,
+      rows: baseRows,
+      phaseX: 0,
+      phaseY: 0,
+      pitchX: width / baseCols,
+      pitchY: height / baseRows,
+    },
+    options,
+  );
+  if (!baseStats.valid) return true;
+
+  if (candidate.cols === baseCols && candidate.rows === baseRows) {
+    return (
+      candStats.cost <= baseStats.cost - 0.0008 &&
+      candStats.meanVar <= baseStats.meanVar * 0.94
+    );
+  }
+  return (
+    candStats.cost <= baseStats.cost - 0.0008 &&
+    candStats.meanVar <= baseStats.meanVar * 0.96
+  );
 }
 
 // Cross-check VLM estimated dimensions against the local spike-damped fine
