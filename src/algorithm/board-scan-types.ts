@@ -1,4 +1,6 @@
 export type CellFeature = {
+  holeEvidence?: { occupied: boolean; weak: boolean };
+  wallRgb?: [number, number, number];
   wallLab: [number, number, number];
   holeL: number;
   rimGrad: number;
@@ -35,6 +37,10 @@ export type BoardScanOptions = {
   spatialCoherence?: boolean;
   levelsNormalization?: boolean;
   clusterConvergence?: boolean;
+  targetFineClusters?: number;
+  cachedFineClusterData?: ReturnType<
+    typeof import("./board-scan-wall-colors").clusterWalls
+  > | null;
   scanKind?: BoardScanKind;
   backgroundType?: BoardScanBackgroundType;
   // Watermark boxes in normalised [xmin, ymin, xmax, ymax] (0..1) coordinates.
@@ -109,6 +115,14 @@ export type LatticeResidualStats = {
 };
 
 export type BoardScanResult = {
+  /** Session only. Calibrated Oklab per cell before palette quantisation. */
+  corrected?: [number, number, number][];
+  /** Session only. Detail-preserving fine clusters (1..K) with Top-3 MARD candidates. */
+  fineClusters?: import("./board-scan-wall-colors").FineClusterInfo[];
+  /** Session only. Reusable cluster assignment across palette/count switches. */
+  fineClusterData?: ReturnType<
+    typeof import("./board-scan-wall-colors").clusterWalls
+  > | null;
   grid: number[];
   occupied: Uint8Array;
   lowConfidenceCells: number[];

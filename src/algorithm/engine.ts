@@ -1,5 +1,6 @@
 import { miniature } from "./mini";
 import {
+  CORE_PALETTE_COUNT,
   linearToOklab,
   oklabDistSq,
   paletteDeltaE00,
@@ -19,7 +20,10 @@ const perceptualCost: number[][] = colors.map((_, i) =>
   colors.map((__, j) => distances[i][j] + 0.00001 * paletteDeltaE00[i][j] ** 2),
 );
 
+// Default photo-to-bead conversion uses the 221 core solid MARD colours unless
+// an explicit `allowed` pool (which may include extended P/Q/R/T/Y/ZG IDs) is given.
 const allSorted = colors
+  .slice(0, CORE_PALETTE_COUNT)
   .map((_, i) => i)
   .sort((a, b) => colors[a][0] - colors[b][0]);
 const allPacked = Float64Array.from(allSorted.flatMap((i) => colors[i]));
@@ -31,7 +35,7 @@ let activePacked = allPacked;
 // A bounded direct-mapped cache never changes precision on a miss.
 // Sorted lightness bounds the exact nearest-neighbour search in OKLab.
 const keys = new Uint32Array(1 << 18),
-  ids = new Uint8Array(keys.length);
+  ids = new Uint16Array(keys.length);
 
 function setAllowedPalette(allowed?: number[]) {
   const valid =
@@ -44,8 +48,7 @@ function setAllowedPalette(allowed?: number[]) {
           ),
         ]
       : null;
-  const nextIds =
-    valid && valid.length > 0 && valid.length < colors.length ? valid : null;
+  const nextIds = valid && valid.length > 0 ? valid : null;
   const key = nextIds
     ? nextIds
         .slice()
@@ -233,7 +236,7 @@ function limit(grid: number[], max: number, w = 0) {
 
   // 4. Weighted K-Medoids (PAM) local swaps to minimize global perceptual error
   // while keeping semantic anchors locked.
-  if (chosen.length >= 2 && ids.length <= 221) {
+  if (chosen.length >= 2 && ids.length <= colors.length) {
     const inChosen = new Uint8Array(colors.length);
     for (const c of chosen) inChosen[c] = 1;
     const altBest = new Float64Array(ids.length);
@@ -556,7 +559,7 @@ function preserve(
     mass: number[] = [];
   const black = match(1, 1, 1);
   const votes = new Float64Array(colors.length),
-    touched = new Uint8Array(colors.length);
+    touched = new Uint16Array(colors.length);
   const directions = [5, 5 * W, 4 * W + 4, 4 * W - 4];
   for (let k = 0; k < len; k++) {
     const x = k % w,

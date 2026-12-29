@@ -1,4 +1,9 @@
-import { rgbToOklab, paletteCodes, paletteOklab } from "./color";
+import {
+  CORE_PALETTE_COUNT,
+  rgbToOklab,
+  paletteCodes,
+  paletteOklab,
+} from "./color";
 import type {
   CellFeature,
   BoardScanKind,
@@ -284,6 +289,7 @@ export function nearestPalette(
   cache: number[],
   preferred?: Set<number>,
   shadowChromaPriority = false,
+  preserveWallChroma = false,
 ): { id: number; distance: number } {
   let best = -1,
     bestDist = Infinity,
@@ -293,6 +299,9 @@ export function nearestPalette(
     const dl = lab[0] - p[0];
     const da = lab[1] - p[1];
     const db = lab[2] - p[2];
+    if (preserveWallChroma && srcChroma > 0.035 && srcChroma <= 0.08) {
+      return Math.sqrt(dl * dl * 0.36 + da * da + db * db);
+    }
     if (
       shadowChromaPriority &&
       srcChroma > 0.08 &&
@@ -320,7 +329,7 @@ export function nearestPalette(
       }
     }
   } else {
-    for (let id = 0; id < paletteOklab.length; id++) {
+    for (let id = 0; id < CORE_PALETTE_COUNT; id++) {
       const p = paletteOklab[id];
       const raw = labDist(lab, p);
       const d = penalize(id, metric(p));

@@ -38,9 +38,11 @@ const reasons = {
   动漫: "参考动漫线稿补短缺口，保留空格与白色高光。",
 };
 const paletteId = hashGrid(
-  colors.flatMap((hex, i) => [...(codes[i] + hex)].map((c) => c.charCodeAt(0))),
+  colors
+    .slice(0, 221)
+    .flatMap((hex, i) => [...(codes[i] + hex)].map((c) => c.charCodeAt(0))),
 );
-const meta = { version, palette: codes.length };
+const meta = { version, palette: 221 };
 
 function downloadFile(url: string, name: string) {
   const a = document.createElement("a");

@@ -15,16 +15,41 @@ const PROBE_LIMIT = 4 * 1024 * 1024;
 const ERROR_BODY_LIMIT = 64 * 1024;
 const MODEL_ID_RE = /^[A-Za-z0-9._:/-]{1,96}$/;
 
-// Real MARD palette codes, used to reject invented colour ids from a vision
-// model before they reach the UI. Read once at module load.
+// Real MARD palette codes (291 extended + 221 core compatible), used to reject
+// invented colour ids from a vision model before they reach the UI.
 export let MARD_CODES = new Set();
+export let MARD_NAMES_ZH = new Map();
 try {
-  const palette = JSON.parse(
-    readFileSync(new URL("../src/assets/palette.json", import.meta.url), "utf8"),
-  );
-  MARD_CODES = new Set(Object.keys(palette));
+  let loaded = false;
+  try {
+    const entries291 = JSON.parse(
+      readFileSync(
+        new URL("../src/assets/palette-mard-291.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    if (Array.isArray(entries291) && entries291.length > 0) {
+      MARD_CODES = new Set(entries291.map((item) => item.code));
+      MARD_NAMES_ZH = new Map(
+        entries291.map((item) => [item.code, item.nameZh || ""]),
+      );
+      loaded = true;
+    }
+  } catch {
+    // Fall back to core 221 palette.json if isolated test dir omitted 291 file
+  }
+  if (!loaded) {
+    const palette = JSON.parse(
+      readFileSync(
+        new URL("../src/assets/palette.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    MARD_CODES = new Set(Object.keys(palette));
+  }
 } catch {
   MARD_CODES = new Set();
+  MARD_NAMES_ZH = new Map();
 }
 
 // Extract all balanced `{ ... }` or `[ ... ]` blocks from model prose,
@@ -77,62 +102,62 @@ function extractBalancedBlocks(input, openChar, closeChar) {
   return blocks;
 }
 
+function stripThinkBlocks(input) {
+  return String(input ?? "").replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, " ");
+}
+
+function extractFencedCodeBodies(input) {
+  const bodies = [];
+  const re = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let m;
+  while ((m = re.exec(input)) !== null) {
+    if (m[1]?.trim()) bodies.push(m[1].trim());
+  }
+  return bodies;
+}
+
 export function parseFirstValidJsonObject(input) {
-  for (const block of extractBalancedBlocks(input, "{", "}")) {
-    try {
-      const val = JSON.parse(block.text);
-      if (val && typeof val === "object" && !Array.isArray(val)) {
-        return { found: true, value: val };
+  const stripped = stripThinkBlocks(input);
+  const candidates = [...extractFencedCodeBodies(stripped), stripped];
+  for (const candidate of candidates) {
+    for (const block of extractBalancedBlocks(candidate, "{", "}")) {
+      try {
+        const val = JSON.parse(block.text);
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          return { found: true, value: val };
+        }
+      } catch {
+        // Skip non-JSON prose braces and continue scanning.
       }
-    } catch {
-      // Skip non-JSON prose braces and continue scanning.
     }
   }
   return { found: false, value: null };
 }
 
-function parseFirstValidPatchPayload(input) {
-  const candidates = [];
-  for (const block of extractBalancedBlocks(input, "{", "}")) {
-    try {
-      const val = JSON.parse(block.text);
-      if (val && typeof val === "object" && !Array.isArray(val)) {
-        candidates.push({ start: block.start, kind: "obj", value: val });
+export function parseFirstValidPatchPayload(input) {
+  // Strip <think>...</think>, prefer fenced ```json ... ``` blocks, skip prose
+  // labels, and never descend into a parsed envelope or rescue incomplete JSON.
+  const stripped = stripThinkBlocks(input);
+  const sources = [...extractFencedCodeBodies(stripped), stripped];
+  for (const src of sources) {
+    const blocks = [
+      ...extractBalancedBlocks(src, "{", "}"),
+      ...extractBalancedBlocks(src, "[", "]"),
+    ].sort((a, b) => a.start - b.start);
+    let cursor = 0;
+    for (const block of blocks) {
+      if (block.start < cursor) continue;
+      if (/[{[]/.test(src.slice(cursor, block.start))) break;
+      cursor = block.start + block.text.length;
+      try {
+        const value = JSON.parse(block.text);
+        return { found: true, value };
+      } catch {
+        if (/["{}[\]]/.test(block.text.slice(1, -1))) break;
       }
-    } catch {
-      // Ignore prose braces.
     }
   }
-  for (const block of extractBalancedBlocks(input, "[", "]")) {
-    try {
-      const val = JSON.parse(block.text);
-      if (Array.isArray(val)) {
-        candidates.push({ start: block.start, kind: "arr", value: val });
-      }
-    } catch {
-      // Ignore prose brackets such as `[校对说明]`.
-    }
-  }
-  candidates.sort((a, b) => a.start - b.start);
-  if (candidates.length === 0) return { found: false, value: null };
-
-  const preferred = candidates.find((c) => {
-    if (c.kind === "obj") return Array.isArray(c.value.patches);
-    return (
-      c.value.length === 0 ||
-      c.value.some(
-        (item) =>
-          item &&
-          typeof item === "object" &&
-          ("col" in item || "row" in item || "mardCode" in item),
-      )
-    );
-  });
-  const chosen = preferred ?? candidates[0];
-  return {
-    found: true,
-    value: chosen.kind === "arr" ? { patches: chosen.value } : chosen.value,
-  };
+  return { found: false, value: null };
 }
 
 let cachedCanvasLib = undefined;
@@ -299,9 +324,15 @@ export function sanitizeVisionAnalysis(raw) {
       : obj.colorCast && typeof obj.colorCast === "object"
         ? obj.colorCast
         : null;
-  const lightingCast = castRaw
-    ? {
-        kind: cleanText(castRaw.kind ?? castRaw.type, 32) || "neutral",
+  const lightingCast =
+    castRaw &&
+    !Array.isArray(castRaw) &&
+    (cleanText(castRaw.kind ?? castRaw.type, 32) ||
+      finite(castRaw.aOffset) ||
+      finite(castRaw.bOffset) ||
+      cleanText(castRaw.note ?? castRaw.description, 80))
+      ? {
+          kind: cleanText(castRaw.kind ?? castRaw.type, 32) || "neutral",
         aOffset: finite(castRaw.aOffset)
           ? Math.max(-0.12, Math.min(0.12, castRaw.aOffset))
           : 0,
@@ -369,11 +400,29 @@ export function sanitizeVisionAnalysis(raw) {
   };
 }
 
+// A 2xx response without a decision is not a transport outage. Do not
+// publish an intermediate local reconstruction as successful model work.
+function invalidVisionResponse(cause) {
+  return Object.assign(new Error("上游未返回视觉分析结果", { cause }), {
+    code: "INVALID_VISION_RESPONSE",
+  });
+}
+async function readVisionResponse(res) {
+  const text = await readLimitedText(res);
+  try {
+    const result = JSON.parse(text);
+    if (!result || typeof result !== "object") throw new Error("缺少响应正文");
+    return result;
+  } catch (err) {
+    throw invalidVisionResponse(err);
+  }
+}
+
 // Sanitize VLM sparse coordinate patches into strict 1-based `{ col, row, mardCode }`
 // entries within `[1..cols] x [1..rows]` and `MARD_CODES` (plus optional `allowedCodes`).
 export function sanitizeVisionPatch(
   raw,
-  { cols = 128, rows = 128, allowedCodes } = {},
+  { cols = 128, rows = 128, allowedCodes, rejectConflicts = false } = {},
 ) {
   let parsed = raw;
   if (typeof raw === "string") {
@@ -407,14 +456,21 @@ export function sanitizeVisionPatch(
   const obj =
     parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? parsed
-      : { patches: Array.isArray(parsed) ? parsed : [] };
-  const rawList = Array.isArray(obj.patches) ? obj.patches : [];
+      : { patches: parsed };
+  if (!Array.isArray(obj.patches)) throw new Error("缺少视觉补丁列表");
+  const rawList = obj.patches;
+  if (
+    !rawList.length &&
+    [obj.errors, obj.rejected, obj.error].some((v) =>
+      Array.isArray(v) ? v.length : Boolean(v),
+    )
+  )
+    throw new Error("上游拒绝了补丁，已保留原稿");
   const byCoord = new Map();
 
   for (const item of rawList) {
     if (!item || typeof item !== "object") continue;
-    const col = Number(item.col);
-    const row = Number(item.row);
+    const { col, row } = item;
     if (
       !Number.isInteger(col) ||
       !Number.isInteger(row) ||
@@ -426,32 +482,28 @@ export function sanitizeVisionPatch(
       continue;
     }
 
-    let mardCode = null;
-    const rawCode =
-      item.mardCode === null || item.mardCode === undefined
-        ? "EMPTY"
-        : typeof item.mardCode === "string" || typeof item.mardCode === "number"
-          ? String(item.mardCode).trim().toUpperCase()
-          : null;
-    if (rawCode === null) continue;
-
-    if (
-      rawCode === "" ||
-      rawCode === "EMPTY" ||
-      rawCode === "NONE" ||
-      rawCode === "-1"
-    ) {
-      mardCode = null;
-    } else {
+    if (typeof item.mardCode !== "string") continue;
+    const rawCode = item.mardCode.trim().toUpperCase();
+    if (!rawCode) continue;
+    const mardCode = rawCode === "EMPTY" ? null : rawCode;
+    if (mardCode !== null) {
       if (MARD_CODES.size && !MARD_CODES.has(rawCode)) continue;
       if (allowedSet && !allowedSet.has(rawCode)) continue;
-      mardCode = rawCode;
     }
 
     const key = `${col},${row}`;
+    if (
+      rejectConflicts &&
+      byCoord.has(key) &&
+      byCoord.get(key).mardCode !== mardCode
+    )
+      throw new Error("视觉补丁包含相互冲突的坐标");
     if (!byCoord.has(key) && byCoord.size >= 512) continue;
     byCoord.set(key, { col, row, mardCode });
   }
+
+  if (rawList.length && !byCoord.size && rejectConflicts)
+    throw new Error("视觉补丁没有有效坐标或色号");
 
   const note =
     typeof obj.note === "string"
@@ -655,7 +707,9 @@ function createOpenAICompatibleAdapter({
         },
       ];
       const useThinkingControl =
-        id === "DeepSeek" || /deepseek/i.test(String(model || ""));
+        id === "DeepSeek" ||
+        id === "Volcengine" ||
+        /deepseek/i.test(String(model || ""));
       const send = ({ imgs, textPrompt = prompt, withJsonFormat, withThinking }) =>
         sendRequest(request, cleanBase + "/chat/completions", {
           method: "POST",
@@ -706,7 +760,7 @@ function createOpenAICompatibleAdapter({
       if (!res.ok) {
         throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
       }
-      const doc = await readLimitedJson(res);
+      const doc = await readVisionResponse(res);
       const content = doc?.choices?.[0]?.message?.content;
       if (typeof content === "string" && content.trim()) return content;
       if (Array.isArray(content)) {
@@ -715,7 +769,7 @@ function createOpenAICompatibleAdapter({
           .join("");
         if (text.trim()) return text;
       }
-      throw new Error("上游未返回视觉分析结果");
+      throw invalidVisionResponse();
     },
     async probe({ apiKey, model, visionModel, request, signal }) {
       const probeModel = model || visionModel;
@@ -973,12 +1027,12 @@ function createGeminiAdapter(sendRequest) {
       if (!res.ok) {
         throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
       }
-      const doc = await readLimitedJson(res);
+      const doc = await readVisionResponse(res);
       const outParts = doc?.candidates?.[0]?.content?.parts;
       const text = Array.isArray(outParts)
         ? outParts.map((p) => p?.text ?? "").join("")
         : "";
-      if (!text.trim()) throw new Error("上游未返回视觉分析结果");
+      if (!text.trim()) throw invalidVisionResponse();
       return text;
     },
     async probe({ apiKey, model, visionModel, request, signal }) {
@@ -1293,7 +1347,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
       if (!res.ok) {
         throw await upstreamFailure(res, { fallbackStatus: 502, apiKey });
       }
-      const doc = await readLimitedJson(res);
+      const doc = await readVisionResponse(res);
       const content = doc?.choices?.[0]?.message?.content;
       if (typeof content === "string" && content.trim()) return content;
       if (Array.isArray(content)) {
@@ -1302,7 +1356,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
           .join("");
         if (text.trim()) return text;
       }
-      throw new Error("上游未返回视觉分析结果");
+      throw invalidVisionResponse();
     },
     async submitTask({
       apiKey,

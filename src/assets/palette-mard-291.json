@@ -1,0 +1,2039 @@
+[
+  {
+    "code": "A1",
+    "hex": "#faf5cd",
+    "nameZh": "奶酪黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A2",
+    "hex": "#fcfed6",
+    "nameZh": "浅鹅黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A3",
+    "hex": "#fcff92",
+    "nameZh": "柠檬浅黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A4",
+    "hex": "#f7ec5c",
+    "nameZh": "明亮黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A5",
+    "hex": "#f0d83a",
+    "nameZh": "雏菊黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A6",
+    "hex": "#fda951",
+    "nameZh": "蜜橘色",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A7",
+    "hex": "#fa8c4f",
+    "nameZh": "暖橙色",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A8",
+    "hex": "#fbda4d",
+    "nameZh": "蛋黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A9",
+    "hex": "#f79d5f",
+    "nameZh": "珊瑚橙",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A10",
+    "hex": "#f47e38",
+    "nameZh": "橘红色",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A11",
+    "hex": "#fedb99",
+    "nameZh": "杏奶色",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A12",
+    "hex": "#fda276",
+    "nameZh": "三文鱼橙",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A13",
+    "hex": "#fec667",
+    "nameZh": "芒果黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A14",
+    "hex": "#f75842",
+    "nameZh": "朱砂红",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A15",
+    "hex": "#fbf65e",
+    "nameZh": "鹅黄色",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A16",
+    "hex": "#feff97",
+    "nameZh": "浅柠黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A17",
+    "hex": "#fde173",
+    "nameZh": "玉米黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A18",
+    "hex": "#fcbf80",
+    "nameZh": "蜜桃橙",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A19",
+    "hex": "#fd7e77",
+    "nameZh": "西柚红",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A20",
+    "hex": "#f9d666",
+    "nameZh": "暖金黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A21",
+    "hex": "#fae393",
+    "nameZh": "奶油杏",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A22",
+    "hex": "#edf878",
+    "nameZh": "嫩芽黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A23",
+    "hex": "#e4c8ba",
+    "nameZh": "裸杏肤",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A24",
+    "hex": "#f3f6a9",
+    "nameZh": "淡米黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A25",
+    "hex": "#fdf785",
+    "nameZh": "柔金黄",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "A26",
+    "hex": "#ffc734",
+    "nameZh": "琥珀金",
+    "series": "A",
+    "calibrated": true
+  },
+  {
+    "code": "B1",
+    "hex": "#dff13b",
+    "nameZh": "荧光黄绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B2",
+    "hex": "#64f343",
+    "nameZh": "亮翠绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B3",
+    "hex": "#a1f586",
+    "nameZh": "嫩草绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B4",
+    "hex": "#5fdf34",
+    "nameZh": "鲜叶绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B5",
+    "hex": "#39e158",
+    "nameZh": "翡翠绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B6",
+    "hex": "#64e0a4",
+    "nameZh": "薄荷绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B7",
+    "hex": "#3eae7c",
+    "nameZh": "青翠绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B8",
+    "hex": "#1d9b54",
+    "nameZh": "森林绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B9",
+    "hex": "#2a5037",
+    "nameZh": "墨松绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B10",
+    "hex": "#9ad1ba",
+    "nameZh": "粉薄荷",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B11",
+    "hex": "#627032",
+    "nameZh": "橄榄绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B12",
+    "hex": "#1a6e3d",
+    "nameZh": "深松绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B13",
+    "hex": "#c8e87d",
+    "nameZh": "春芽绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B14",
+    "hex": "#abe84f",
+    "nameZh": "苹果绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B15",
+    "hex": "#305335",
+    "nameZh": "暗林绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B16",
+    "hex": "#c0ed9c",
+    "nameZh": "浅抹茶",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B17",
+    "hex": "#9eb33e",
+    "nameZh": "苔藓绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B18",
+    "hex": "#e6ed4f",
+    "nameZh": "黄绿色",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B19",
+    "hex": "#26b78e",
+    "nameZh": "碧玉绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B20",
+    "hex": "#cbeccf",
+    "nameZh": "浅豆绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B21",
+    "hex": "#18616a",
+    "nameZh": "深鸭绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B22",
+    "hex": "#0a4241",
+    "nameZh": "墨青绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B23",
+    "hex": "#343b1a",
+    "nameZh": "深军绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B24",
+    "hex": "#e8faa6",
+    "nameZh": "淡芽绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B25",
+    "hex": "#4e846d",
+    "nameZh": "灰松绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B26",
+    "hex": "#907c35",
+    "nameZh": "黄褐绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B27",
+    "hex": "#d0e0af",
+    "nameZh": "灰芽绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B28",
+    "hex": "#9ee5bb",
+    "nameZh": "浅薄荷",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B29",
+    "hex": "#c6df5f",
+    "nameZh": "嫩橄榄",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B30",
+    "hex": "#e3fbb1",
+    "nameZh": "浅果绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B31",
+    "hex": "#b4e691",
+    "nameZh": "清茶绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "B32",
+    "hex": "#92ad60",
+    "nameZh": "牛油果绿",
+    "series": "B",
+    "calibrated": true
+  },
+  {
+    "code": "C1",
+    "hex": "#f0fee4",
+    "nameZh": "薄荷白",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C2",
+    "hex": "#abf8fe",
+    "nameZh": "冰川青",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C3",
+    "hex": "#a2e0f7",
+    "nameZh": "浅天青",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C4",
+    "hex": "#44cdfb",
+    "nameZh": "蔚蓝青",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C5",
+    "hex": "#06aadf",
+    "nameZh": "湖蓝色",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C6",
+    "hex": "#54a7e9",
+    "nameZh": "天空蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C7",
+    "hex": "#3977ca",
+    "nameZh": "晴空蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C8",
+    "hex": "#0f52bd",
+    "nameZh": "钴蓝色",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C9",
+    "hex": "#3349c3",
+    "nameZh": "群青蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C10",
+    "hex": "#3cbce3",
+    "nameZh": "碧空青",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C11",
+    "hex": "#2aded3",
+    "nameZh": "绿松石",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C12",
+    "hex": "#1e334e",
+    "nameZh": "午夜蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C13",
+    "hex": "#cde7fe",
+    "nameZh": "浅冰蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C14",
+    "hex": "#d5fcf7",
+    "nameZh": "雾冰青",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C15",
+    "hex": "#21c5c4",
+    "nameZh": "孔雀青",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C16",
+    "hex": "#1858a2",
+    "nameZh": "深海蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C17",
+    "hex": "#02d1f3",
+    "nameZh": "亮青蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C18",
+    "hex": "#213244",
+    "nameZh": "墨靛蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C19",
+    "hex": "#18869d",
+    "nameZh": "深湖青",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C20",
+    "hex": "#1a70a9",
+    "nameZh": "海蓝色",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C21",
+    "hex": "#bcddfc",
+    "nameZh": "婴儿蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C22",
+    "hex": "#6bb1bb",
+    "nameZh": "青瓷蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C23",
+    "hex": "#c8e2fd",
+    "nameZh": "晴雾蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C24",
+    "hex": "#7ec5f9",
+    "nameZh": "浅海蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C25",
+    "hex": "#a9e8e0",
+    "nameZh": "粉瓷青",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C26",
+    "hex": "#42adcf",
+    "nameZh": "中湖蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C27",
+    "hex": "#d0def9",
+    "nameZh": "浅雾蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C28",
+    "hex": "#bdcee8",
+    "nameZh": "灰云蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "C29",
+    "hex": "#364a89",
+    "nameZh": "靛青蓝",
+    "series": "C",
+    "calibrated": true
+  },
+  {
+    "code": "D1",
+    "hex": "#acb7ef",
+    "nameZh": "浅矢车菊",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D2",
+    "hex": "#868dd3",
+    "nameZh": "长春花蓝",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D3",
+    "hex": "#3554af",
+    "nameZh": "皇室蓝",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D4",
+    "hex": "#162d7b",
+    "nameZh": "深宝蓝",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D5",
+    "hex": "#b34ec6",
+    "nameZh": "紫罗兰",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D6",
+    "hex": "#b37bdc",
+    "nameZh": "浅紫罗兰",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D7",
+    "hex": "#8758a9",
+    "nameZh": "葡萄紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D8",
+    "hex": "#e3d2fe",
+    "nameZh": "浅丁香紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D9",
+    "hex": "#d5b9f4",
+    "nameZh": "薰衣草",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D10",
+    "hex": "#301a49",
+    "nameZh": "暗夜紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D11",
+    "hex": "#beb9e2",
+    "nameZh": "雾霾紫蓝",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D12",
+    "hex": "#dc99ce",
+    "nameZh": "兰花粉紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D13",
+    "hex": "#b5038d",
+    "nameZh": "洋红紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D14",
+    "hex": "#862993",
+    "nameZh": "深梅紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D15",
+    "hex": "#2f1f8c",
+    "nameZh": "深靛紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D16",
+    "hex": "#e2e4f0",
+    "nameZh": "极浅灰紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D17",
+    "hex": "#c7d3f9",
+    "nameZh": "淡云蓝",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D18",
+    "hex": "#9a64b8",
+    "nameZh": "鸢尾紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D19",
+    "hex": "#d8c2d9",
+    "nameZh": "浅藕紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D20",
+    "hex": "#9a35ad",
+    "nameZh": "亮紫红",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D21",
+    "hex": "#940595",
+    "nameZh": "深品红",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D22",
+    "hex": "#38389a",
+    "nameZh": "蓝紫色",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D23",
+    "hex": "#eadbf8",
+    "nameZh": "淡樱紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D24",
+    "hex": "#768ae1",
+    "nameZh": "风信子蓝",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D25",
+    "hex": "#4950c2",
+    "nameZh": "靛蓝紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "D26",
+    "hex": "#d6c6eb",
+    "nameZh": "柔粉紫",
+    "series": "D",
+    "calibrated": true
+  },
+  {
+    "code": "E1",
+    "hex": "#f6d4cb",
+    "nameZh": "浅肉粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E2",
+    "hex": "#fcc1dd",
+    "nameZh": "樱花粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E3",
+    "hex": "#f6bde8",
+    "nameZh": "芭比浅粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E4",
+    "hex": "#e8649e",
+    "nameZh": "玫瑰粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E5",
+    "hex": "#f0569f",
+    "nameZh": "亮桃粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E6",
+    "hex": "#eb4172",
+    "nameZh": "草莓红",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E7",
+    "hex": "#c53674",
+    "nameZh": "树莓红",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E8",
+    "hex": "#fddbe9",
+    "nameZh": "奶昔粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E9",
+    "hex": "#e376c7",
+    "nameZh": "兰花粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E10",
+    "hex": "#d13b95",
+    "nameZh": "玫红色",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E11",
+    "hex": "#f7dad4",
+    "nameZh": "贝壳粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E12",
+    "hex": "#f693bf",
+    "nameZh": "蜜桃粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E13",
+    "hex": "#b5026a",
+    "nameZh": "紫玫红",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E14",
+    "hex": "#fad4bf",
+    "nameZh": "浅蜜肤",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E15",
+    "hex": "#f5c9ca",
+    "nameZh": "淡绯粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E16",
+    "hex": "#fbf4ec",
+    "nameZh": "象牙粉白",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E17",
+    "hex": "#f7e3ec",
+    "nameZh": "淡樱粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E18",
+    "hex": "#f9c8db",
+    "nameZh": "甜心粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E19",
+    "hex": "#f6bbd1",
+    "nameZh": "柔桃粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E20",
+    "hex": "#d7c6ce",
+    "nameZh": "灰藕粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E21",
+    "hex": "#c09da4",
+    "nameZh": "豆沙粉",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E22",
+    "hex": "#b38c9f",
+    "nameZh": "烟熏粉紫",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E23",
+    "hex": "#937d8a",
+    "nameZh": "灰梅紫",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "E24",
+    "hex": "#debee5",
+    "nameZh": "淡藤紫",
+    "series": "E",
+    "calibrated": true
+  },
+  {
+    "code": "F1",
+    "hex": "#fe9381",
+    "nameZh": "珊瑚红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F2",
+    "hex": "#f63d4b",
+    "nameZh": "西瓜红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F3",
+    "hex": "#ee4e3e",
+    "nameZh": "番茄红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F4",
+    "hex": "#fb2a40",
+    "nameZh": "正红色",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F5",
+    "hex": "#e10328",
+    "nameZh": "中国红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F6",
+    "hex": "#913635",
+    "nameZh": "赤褐色",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F7",
+    "hex": "#911932",
+    "nameZh": "酒红色",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F8",
+    "hex": "#bb0126",
+    "nameZh": "深绯红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F9",
+    "hex": "#e0677a",
+    "nameZh": "豆沙红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F10",
+    "hex": "#874628",
+    "nameZh": "红棕色",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F11",
+    "hex": "#592323",
+    "nameZh": "深咖棕",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F12",
+    "hex": "#f3536b",
+    "nameZh": "山茶红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F13",
+    "hex": "#f45c45",
+    "nameZh": "朱红色",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F14",
+    "hex": "#fcadb2",
+    "nameZh": "浅珊粉",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F15",
+    "hex": "#d50527",
+    "nameZh": "大红色",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F16",
+    "hex": "#f8c0a9",
+    "nameZh": "杏肤粉",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F17",
+    "hex": "#e89b7d",
+    "nameZh": "暖陶粉",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F18",
+    "hex": "#d07f4a",
+    "nameZh": "赤陶橙",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F19",
+    "hex": "#be454a",
+    "nameZh": "胭脂红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F20",
+    "hex": "#c69495",
+    "nameZh": "枯玫红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F21",
+    "hex": "#f2b8c6",
+    "nameZh": "海棠粉",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F22",
+    "hex": "#f7c3d0",
+    "nameZh": "浅玫粉",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F23",
+    "hex": "#ed806c",
+    "nameZh": "柿子红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F24",
+    "hex": "#e09daf",
+    "nameZh": "蔷薇灰粉",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "F25",
+    "hex": "#e84854",
+    "nameZh": "绯桃红",
+    "series": "F",
+    "calibrated": true
+  },
+  {
+    "code": "G1",
+    "hex": "#ffe4d3",
+    "nameZh": "浅肤色",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G2",
+    "hex": "#fcc6ac",
+    "nameZh": "蜜桃肤",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G3",
+    "hex": "#f1c4a5",
+    "nameZh": "自然肤",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G4",
+    "hex": "#dcb387",
+    "nameZh": "小麦肤",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G5",
+    "hex": "#e7b34e",
+    "nameZh": "暖杏黄",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G6",
+    "hex": "#e3a014",
+    "nameZh": "姜黄色",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G7",
+    "hex": "#985c3a",
+    "nameZh": "中褐色",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G8",
+    "hex": "#713d2f",
+    "nameZh": "深赤棕",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G9",
+    "hex": "#e4b685",
+    "nameZh": "浅驼色",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G10",
+    "hex": "#da8c42",
+    "nameZh": "琥珀棕",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G11",
+    "hex": "#dac898",
+    "nameZh": "燕麦米",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G12",
+    "hex": "#fec993",
+    "nameZh": "奶杏橙",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G13",
+    "hex": "#b2714b",
+    "nameZh": "肉桂棕",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G14",
+    "hex": "#8b684c",
+    "nameZh": "摩卡棕",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G15",
+    "hex": "#f6f8e3",
+    "nameZh": "象牙米白",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G16",
+    "hex": "#f2d8c1",
+    "nameZh": "浅杏米",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G17",
+    "hex": "#77544e",
+    "nameZh": "可可灰棕",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G18",
+    "hex": "#ffe3d5",
+    "nameZh": "柔粉肤",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G19",
+    "hex": "#dd7d41",
+    "nameZh": "焦糖橙",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G20",
+    "hex": "#a5452f",
+    "nameZh": "铁锈红棕",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "G21",
+    "hex": "#b38561",
+    "nameZh": "浅棕褐",
+    "series": "G",
+    "calibrated": true
+  },
+  {
+    "code": "H1",
+    "hex": "#ffffff",
+    "nameZh": "冷瓷白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H2",
+    "hex": "#fbfbfb",
+    "nameZh": "奶白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H3",
+    "hex": "#b4b4b4",
+    "nameZh": "银灰色",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H4",
+    "hex": "#878787",
+    "nameZh": "中灰色",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H5",
+    "hex": "#464648",
+    "nameZh": "深炭灰",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H6",
+    "hex": "#2c2c2c",
+    "nameZh": "暗煤灰",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H7",
+    "hex": "#010101",
+    "nameZh": "纯黑",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H8",
+    "hex": "#e7d6dc",
+    "nameZh": "暖雾粉灰",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H9",
+    "hex": "#efedee",
+    "nameZh": "珍珠白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H10",
+    "hex": "#ebebeb",
+    "nameZh": "暖云白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H11",
+    "hex": "#cdcdcd",
+    "nameZh": "浅银灰",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H12",
+    "hex": "#fdf6ee",
+    "nameZh": "暖瓷白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H13",
+    "hex": "#f4edf1",
+    "nameZh": "羊绒米白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H14",
+    "hex": "#ced7d4",
+    "nameZh": "青瓷灰白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H15",
+    "hex": "#9aa6a6",
+    "nameZh": "青石浅灰",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H16",
+    "hex": "#1b1213",
+    "nameZh": "浓黑棕",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H17",
+    "hex": "#f0eeef",
+    "nameZh": "浅雾白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H18",
+    "hex": "#fcfff6",
+    "nameZh": "雪瓷白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H19",
+    "hex": "#f2eee5",
+    "nameZh": "亚麻白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H20",
+    "hex": "#96a09f",
+    "nameZh": "岩石灰",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H21",
+    "hex": "#f8fbe6",
+    "nameZh": "柔光白",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H22",
+    "hex": "#cacad2",
+    "nameZh": "冷云灰",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "H23",
+    "hex": "#9b9c94",
+    "nameZh": "橄榄浅灰",
+    "series": "H",
+    "calibrated": true
+  },
+  {
+    "code": "M1",
+    "hex": "#bbc6b6",
+    "nameZh": "鼠尾草灰",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M2",
+    "hex": "#909994",
+    "nameZh": "莫兰迪绿",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M3",
+    "hex": "#697e81",
+    "nameZh": "青石板灰",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M4",
+    "hex": "#e0d4bc",
+    "nameZh": "奶茶米",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M5",
+    "hex": "#d1ccaf",
+    "nameZh": "亚麻卡其",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M6",
+    "hex": "#b0aa86",
+    "nameZh": "灰卡其",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M7",
+    "hex": "#b0a796",
+    "nameZh": "暖灰褐",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M8",
+    "hex": "#ae8082",
+    "nameZh": "干枯玫瑰",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M9",
+    "hex": "#a68862",
+    "nameZh": "榛果褐",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M10",
+    "hex": "#c4b3bb",
+    "nameZh": "烟灰粉",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M11",
+    "hex": "#9d7693",
+    "nameZh": "灰梅紫",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M12",
+    "hex": "#644b51",
+    "nameZh": "暗紫褐",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M13",
+    "hex": "#c79266",
+    "nameZh": "陶土橙棕",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M14",
+    "hex": "#c27563",
+    "nameZh": "铁锈粉棕",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "M15",
+    "hex": "#747d7a",
+    "nameZh": "深岩灰",
+    "series": "M",
+    "calibrated": true
+  },
+  {
+    "code": "P1",
+    "hex": "#f9f9f9",
+    "nameZh": "珠光白",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P2",
+    "hex": "#ababab",
+    "nameZh": "珠光银",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P3",
+    "hex": "#b6dbaf",
+    "nameZh": "珠光嫩绿",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P4",
+    "hex": "#fea2a3",
+    "nameZh": "珠光珊瑚",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P5",
+    "hex": "#eb903f",
+    "nameZh": "珠光琥珀",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P6",
+    "hex": "#63cea2",
+    "nameZh": "珠光薄荷",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P7",
+    "hex": "#e79273",
+    "nameZh": "珠光杏橘",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P8",
+    "hex": "#ecdb59",
+    "nameZh": "珠光柠檬",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P9",
+    "hex": "#dbd9da",
+    "nameZh": "珠光浅灰",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P10",
+    "hex": "#dbc7ea",
+    "nameZh": "珠光丁香",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P11",
+    "hex": "#f1e9d4",
+    "nameZh": "珠光米白",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P12",
+    "hex": "#e9edee",
+    "nameZh": "珠光冰白",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P13",
+    "hex": "#adcbf1",
+    "nameZh": "珠光天蓝",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P14",
+    "hex": "#337bad",
+    "nameZh": "珠光海蓝",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P15",
+    "hex": "#668575",
+    "nameZh": "珠光苔绿",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P16",
+    "hex": "#fdc24e",
+    "nameZh": "珠光金黄",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P17",
+    "hex": "#fda42e",
+    "nameZh": "珠光蜜橙",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P18",
+    "hex": "#febda7",
+    "nameZh": "珠光蜜桃",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P19",
+    "hex": "#ffdee9",
+    "nameZh": "珠光樱粉",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P20",
+    "hex": "#fcbfd1",
+    "nameZh": "珠光柔粉",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P21",
+    "hex": "#e8bec2",
+    "nameZh": "珠光藕粉",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P22",
+    "hex": "#dfaaa4",
+    "nameZh": "珠光豆沙",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "P23",
+    "hex": "#a3656a",
+    "nameZh": "珠光梅红",
+    "series": "P",
+    "calibrated": false
+  },
+  {
+    "code": "Q1",
+    "hex": "#f2a5e8",
+    "nameZh": "温变亮粉",
+    "series": "Q",
+    "calibrated": false
+  },
+  {
+    "code": "Q2",
+    "hex": "#e9ec91",
+    "nameZh": "温变嫩黄",
+    "series": "Q",
+    "calibrated": false
+  },
+  {
+    "code": "Q3",
+    "hex": "#ffff00",
+    "nameZh": "温变明黄",
+    "series": "Q",
+    "calibrated": false
+  },
+  {
+    "code": "Q4",
+    "hex": "#ffebfa",
+    "nameZh": "温变浅粉",
+    "series": "Q",
+    "calibrated": false
+  },
+  {
+    "code": "Q5",
+    "hex": "#76cede",
+    "nameZh": "温变冰青",
+    "series": "Q",
+    "calibrated": false
+  },
+  {
+    "code": "R1",
+    "hex": "#d40e1f",
+    "nameZh": "鲜绯红",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R2",
+    "hex": "#f13484",
+    "nameZh": "玫桃红",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R3",
+    "hex": "#fb852b",
+    "nameZh": "鲜橘橙",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R4",
+    "hex": "#f8ed33",
+    "nameZh": "亮柠檬",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R5",
+    "hex": "#32c958",
+    "nameZh": "翠草绿",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R6",
+    "hex": "#1eba93",
+    "nameZh": "孔雀绿",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R7",
+    "hex": "#1d779c",
+    "nameZh": "深海青",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R8",
+    "hex": "#1960c8",
+    "nameZh": "宝石蓝",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R9",
+    "hex": "#945ab1",
+    "nameZh": "罗兰紫",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R10",
+    "hex": "#f8da54",
+    "nameZh": "向日葵黄",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R11",
+    "hex": "#fcecf7",
+    "nameZh": "淡樱白",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R12",
+    "hex": "#d8d4d3",
+    "nameZh": "浅云灰",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R13",
+    "hex": "#56534e",
+    "nameZh": "灰褐",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R14",
+    "hex": "#a3e7dc",
+    "nameZh": "浅冰青",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R15",
+    "hex": "#78cee7",
+    "nameZh": "晴空青",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R16",
+    "hex": "#3fcdce",
+    "nameZh": "松石青",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R17",
+    "hex": "#4e8379",
+    "nameZh": "青绿",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R18",
+    "hex": "#7dca9c",
+    "nameZh": "嫩竹绿",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R19",
+    "hex": "#c8e664",
+    "nameZh": "青柠绿",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R20",
+    "hex": "#e3ccba",
+    "nameZh": "浅杏肤",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R21",
+    "hex": "#a17140",
+    "nameZh": "焦糖棕",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R22",
+    "hex": "#6b372c",
+    "nameZh": "栗棕",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R23",
+    "hex": "#f6bb6f",
+    "nameZh": "杏仁橙",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R24",
+    "hex": "#f3c6c0",
+    "nameZh": "浅桃粉",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R25",
+    "hex": "#c76a62",
+    "nameZh": "砖红",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R26",
+    "hex": "#d093bc",
+    "nameZh": "烟紫粉",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R27",
+    "hex": "#e58eae",
+    "nameZh": "蔷薇粉",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "R28",
+    "hex": "#9f85cf",
+    "nameZh": "薰衣草紫",
+    "series": "R",
+    "calibrated": false
+  },
+  {
+    "code": "T1",
+    "hex": "#fcfdff",
+    "nameZh": "透明白",
+    "series": "T",
+    "calibrated": false
+  },
+  {
+    "code": "Y1",
+    "hex": "#ff6fb7",
+    "nameZh": "糖果粉",
+    "series": "Y",
+    "calibrated": false
+  },
+  {
+    "code": "Y2",
+    "hex": "#fdb583",
+    "nameZh": "蜜杏橙",
+    "series": "Y",
+    "calibrated": false
+  },
+  {
+    "code": "Y3",
+    "hex": "#d8fca4",
+    "nameZh": "果冻绿",
+    "series": "Y",
+    "calibrated": false
+  },
+  {
+    "code": "Y4",
+    "hex": "#91dafb",
+    "nameZh": "苏打蓝",
+    "series": "Y",
+    "calibrated": false
+  },
+  {
+    "code": "Y5",
+    "hex": "#e987ea",
+    "nameZh": "马卡龙紫",
+    "series": "Y",
+    "calibrated": false
+  },
+  {
+    "code": "ZG1",
+    "hex": "#daabb3",
+    "nameZh": "复古灰粉",
+    "series": "ZG",
+    "calibrated": false
+  },
+  {
+    "code": "ZG2",
+    "hex": "#d6aa87",
+    "nameZh": "复古驼杏",
+    "series": "ZG",
+    "calibrated": false
+  },
+  {
+    "code": "ZG3",
+    "hex": "#c1bd8d",
+    "nameZh": "复古橄榄",
+    "series": "ZG",
+    "calibrated": false
+  },
+  {
+    "code": "ZG4",
+    "hex": "#96b69f",
+    "nameZh": "复古豆绿",
+    "series": "ZG",
+    "calibrated": false
+  },
+  {
+    "code": "ZG5",
+    "hex": "#849dc6",
+    "nameZh": "复古雾蓝",
+    "series": "ZG",
+    "calibrated": false
+  },
+  {
+    "code": "ZG6",
+    "hex": "#94bfe2",
+    "nameZh": "复古浅蓝",
+    "series": "ZG",
+    "calibrated": false
+  },
+  {
+    "code": "ZG7",
+    "hex": "#e2a9d2",
+    "nameZh": "复古丁香",
+    "series": "ZG",
+    "calibrated": false
+  },
+  {
+    "code": "ZG8",
+    "hex": "#ab91c0",
+    "nameZh": "复古灰紫",
+    "series": "ZG",
+    "calibrated": false
+  }
+]

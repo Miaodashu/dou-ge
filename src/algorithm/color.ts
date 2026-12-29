@@ -1,4 +1,5 @@
-import palette from "../assets/palette.json";
+import corePalette from "../assets/palette.json";
+import palette291Entries from "../assets/palette-mard-291.json";
 
 export type RGBTuple = readonly [number, number, number];
 export type OklabTuple = readonly [number, number, number];
@@ -133,8 +134,36 @@ export function parseHexRgb(hex: string): [number, number, number] {
   ];
 }
 
-export const paletteCodes = Object.keys(palette);
-export const paletteHex = Object.values(palette);
+export type PaletteEntry = {
+  code: string;
+  hex: string;
+  nameZh: string;
+  series: string;
+  calibrated: boolean;
+};
+
+export const CORE_PALETTE_COUNT = Object.keys(corePalette).length; // 221
+export const CATALOG_MARD_221 = "MARD-221/v1";
+export const CATALOG_MARD_291 = "MARD-291/v1";
+export const scanCatalog = CATALOG_MARD_291;
+
+export const paletteEntries: readonly PaletteEntry[] = palette291Entries;
+export const paletteCodes: string[] = paletteEntries.map((item) => item.code);
+export const paletteHex: string[] = paletteEntries.map((item) => item.hex);
+export const paletteNamesZh: string[] = paletteEntries.map(
+  (item) => item.nameZh,
+);
+export const paletteCalibrated: boolean[] = paletteEntries.map(
+  (item) => item.calibrated,
+);
+export const corePaletteIds: number[] = Array.from(
+  { length: CORE_PALETTE_COUNT },
+  (_, i) => i,
+);
+export const allPaletteIds: number[] = Array.from(
+  { length: paletteEntries.length },
+  (_, i) => i,
+);
 export const paletteRgb: [number, number, number][] =
   paletteHex.map(parseHexRgb);
 export const paletteOklab: [number, number, number][] = paletteRgb.map(

@@ -31,6 +31,12 @@ function newestSourceMtimeMs() {
       const m = safeMtimeMs(path.join(SRC_ALGO_DIR, name));
       if (m > newest) newest = m;
     }
+    for (const assetName of ["palette.json", "palette-mard-291.json"]) {
+      const m = safeMtimeMs(
+        path.resolve(SERVER_DIR, "../src/assets", assetName),
+      );
+      if (m > newest) newest = m;
+    }
     return newest;
   } catch {
     return -1;

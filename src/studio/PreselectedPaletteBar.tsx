@@ -58,8 +58,8 @@ export function PreselectedPaletteBar({
   );
 
   useEffect(() => {
-    setCodeInput(poolCodeText);
-  }, [poolCodeText]);
+    setCodeInput([poolCodeText,...unknownCodes].filter(Boolean).join(" "));
+  }, [poolCodeText,unknownCodes]);
 
   useEffect(() => {
     if (pinnedId !== null && !poolIds.includes(pinnedId)) {
@@ -286,7 +286,7 @@ export function PreselectedPaletteBar({
       </div>
       {unknownCodes.length > 0 && (
         <span className="scan-hint" role="status">
-          已忽略未识别色号：{unknownCodes.join("、")}
+          已忽略未识别色号：{unknownCodes.join("、")}。这些编号保留待核验，不作近似替换，不计入备豆。
         </span>
       )}
     </div>

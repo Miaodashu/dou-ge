@@ -3,7 +3,7 @@
   "version": "0.5.0",
   "main": "index.js",
   "scripts": {
-    "test": "npm run build && node --test tests/engine.test.mjs tests/size-advice.test.mjs tests/structure.test.mjs tests/board-scan.test.mjs tests/board-scan-real.test.mjs tests/draft-repair.test.mjs tests/pipeline-superpixel.test.mjs tests/prompt-registry.test.mjs tests/craft-harness.test.mjs tests/wash.test.mjs tests/retouch.test.mjs tests/frame.test.mjs tests/quality.test.mjs tests/quality-ui.test.mjs tests/eval.test.mjs tests/boards.test.mjs tests/studio.test.mjs tests/ai-providers-security.test.mjs tests/ai-pipeline.test.mjs tests/prod-server.test.mjs",
+    "test": "npm run build && node --test tests/engine.test.mjs tests/size-advice.test.mjs tests/structure.test.mjs tests/board-scan.test.mjs tests/board-scan-real.test.mjs tests/draft-repair.test.mjs tests/pipeline-superpixel.test.mjs tests/prompt-registry.test.mjs tests/craft-harness.test.mjs tests/wash.test.mjs tests/retouch.test.mjs tests/frame.test.mjs tests/quality.test.mjs tests/quality-ui.test.mjs tests/eval.test.mjs tests/boards.test.mjs tests/studio.test.mjs tests/ai-providers-security.test.mjs tests/ai-pipeline.test.mjs tests/prod-server.test.mjs tests/ref-picker.test.mjs tests/print-suite.test.mjs",
     "dev": "node scripts/dev.mjs",
     "start": "node server/serve.mjs",
     "build": "tsc --noEmit && vite build",
@@ -28,6 +28,7 @@
     "@types/react-dom": "^19.3.0",
     "border-beam": "^1.4.1",
     "img-fx": "^0.5.1",
+    "jspdf": "4.2.1",
     "lucide-react": "^1.91.0",
     "pg": "^8.23.1",
     "prettier": "^3.10.3",

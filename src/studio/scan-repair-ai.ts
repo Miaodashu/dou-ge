@@ -1401,16 +1401,11 @@ export function applyGridPatches(
     }
 
     let nextId = -1;
-    const rawCode =
-      item.mardCode === null || item.mardCode === undefined
-        ? "EMPTY"
-        : String(item.mardCode).trim().toUpperCase();
-    if (
-      rawCode === "" ||
-      rawCode === "EMPTY" ||
-      rawCode === "NONE" ||
-      rawCode === "-1"
-    ) {
+    // The gateway canonicalises explicit EMPTY to null. A missing field
+    // or blank string is never an erasure.
+    const rawCode = item.mardCode === null ? "EMPTY" :
+      typeof item.mardCode === "string" ? item.mardCode.trim().toUpperCase() : "";
+    if (rawCode === "EMPTY") {
       nextId = -1;
     } else {
       const pid = paletteCodes.indexOf(rawCode);

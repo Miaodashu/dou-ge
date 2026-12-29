@@ -491,7 +491,7 @@ export function Lab({ db, write, open, notify }: Shared) {
               onClick={() =>
                 download(
                   "试验报告.html",
-                  report(trial, { version, palette: codes.length }),
+                  report(trial, { version, palette: 221 }),
                   "text/html",
                 )
               }

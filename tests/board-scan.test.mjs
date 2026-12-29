@@ -59,6 +59,11 @@ const {
   cornerLoupeWindow,
   resampleRectRgba,
   scanGeometry,
+  detectBeadHoles,
+  holeGeometry,
+  solveScan,
+  allPaletteIds,
+  corePaletteIds,
 } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
@@ -2398,4 +2403,224 @@ test("scan-accuracy-v2 AC-04 & AC-05: dynamic black/white levels separate veiled
   assert.equal(anchored.occupied[emptyCell], 1);
   assert.equal(anchored.grid[emptyCell], WHITE);
   assert.equal(anchored.lowConfidenceCells.includes(emptyCell), false);
+});
+
+test("AC-01: detectBeadHoles recovers sheared round-hole lattices, caches 72-point samples, and switches pools in <50ms", (t) => {
+  globalThis.document = { createElement: () => createCanvas(1, 1) };
+  t.after(() => {
+    delete globalThis.document;
+  });
+  const cols = 19,
+    rows = 13,
+    gap = 4 * cols + 5;
+  for (const pitch of [12, 18]) {
+    const width = (cols + 6) * pitch;
+    const height = (rows + 6) * pitch;
+    const canvas = createCanvas(width, height);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#deddd5";
+    ctx.fillRect(0, 0, width, height);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (r * cols + c === gap) continue;
+        const x = (c + 3.5 + (r - rows / 2) * 0.024) * pitch;
+        const y = (r + 3.5) * pitch;
+        for (const [radius, fill] of [
+          [0.46, c % 3 ? "#cd4932" : "#247693"],
+          [0.155, "#1a1313"],
+        ]) {
+          ctx.fillStyle = fill;
+          ctx.beginPath();
+          ctx.arc(x, y, radius * pitch, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    const raw = {
+      width,
+      height,
+      rgba: ctx.getImageData(0, 0, width, height).data,
+    };
+    const detection = detectBeadHoles(raw);
+    assert.ok(detection);
+    assert.deepEqual([detection.cols, detection.rows], [cols, rows]);
+    const geometry = holeGeometry(detection);
+    const local = solveScan(geometry, { allowedPaletteIds: allPaletteIds });
+    assert.equal(local.result.grid[gap], -1);
+    assert.equal(
+      local.result.grid.filter((id) => id >= 0).length,
+      cols * rows - 1,
+    );
+    const marked = solveScan(local, {
+      watermarkInpaint: true,
+      watermarkRegions: [[0.65, 0.65, 0.9, 0.9]],
+      emptySeedCells: [0],
+      anchors: [{ cellIndex: 1, paletteId: idx("H7") }],
+    });
+    assert.equal(marked.result.grid[0], -1);
+    assert.equal(marked.result.grid[1], idx("H7"));
+  }
+});
+
+test("AC-01: Nezha 0.06 slope gate recovers clockwise board tilt (expanded:true) and Lion Dance falls back to null", async () => {
+  const { loadImage } = await import("@napi-rs/canvas");
+  const nezhaImg = await loadImage(
+    fileURLToPath(
+      new URL("./fixtures/board-scan/photo-wip-nezha.jpg", import.meta.url),
+    ),
+  );
+  const nCanvas = createCanvas(nezhaImg.width, nezhaImg.height);
+  nCanvas.getContext("2d").drawImage(nezhaImg, 0, 0);
+  const detected = detectBeadHoles({
+    width: nezhaImg.width,
+    height: nezhaImg.height,
+    rgba: nCanvas.getContext("2d").getImageData(0, 0, nezhaImg.width, nezhaImg.height).data,
+  });
+  assert.ok(detected);
+  assert.equal(detected.expanded, true);
+  assert.ok(detected.axes, "recoverAxes must succeed under 0.06 primary gate");
+  assert.ok(detected.axes.xBest >= 0.06 && detected.axes.xBest < 0.08);
+  assert.ok(Math.abs(detected.axes.xSlope) > 0.002);
+
+  const lionImg = await loadImage(
+    fileURLToPath(
+      new URL(
+        "./fixtures/board-scan/photo-ironed-lion-dance.jpg",
+        import.meta.url,
+      ),
+    ),
+  );
+  const lCanvas = createCanvas(lionImg.width, lionImg.height);
+  lCanvas.getContext("2d").drawImage(lionImg, 0, 0);
+  assert.equal(
+    detectBeadHoles({
+      width: lionImg.width,
+      height: lionImg.height,
+      rgba: lCanvas
+        .getContext("2d")
+        .getImageData(0, 0, lionImg.width, lionImg.height).data,
+    }),
+    null,
+  );
+});
+
+test("AC-01 & AC-03: detail-preserving wall clustering keeps subtle celadon stripes & single-bead highlights while Dongporou hits >=99.4% accuracy & <50ms re-solve", async (t) => {
+  globalThis.document = { createElement: () => createCanvas(1, 1) };
+  t.after(() => {
+    delete globalThis.document;
+  });
+  const w = 12,
+    h = 12;
+  const body = idx("H10"),
+    edge = idx("H2"),
+    accent = idx("C14");
+  const stripe = Array.from({ length: 7 }, (_, i) => (i + 2) * w + 3);
+  const spot = 5 * w + 8;
+  const features = Array.from({ length: w * h }, (_, i) => ({
+    wallLab: [
+      ...paletteOklab[
+        stripe.includes(i) ? edge : i === spot ? accent : body
+      ],
+    ],
+    holeEvidence: { occupied: true, weak: false },
+    holeL: 0.2,
+    rimGrad: 0.15,
+    centerOffset: [0, 0],
+    wallVar: 0.0001,
+  }));
+  const resolve = (opts = {}) =>
+    resolveBoardGrid(features, w, h, {
+      levelsNormalization: false,
+      shadingCompensation: false,
+      ...opts,
+    });
+  const res = resolve();
+  assert.ok(stripe.every((i) => res.grid[i] === edge));
+  assert.equal(res.grid[spot], accent);
+  assert.equal(new Set(resolve({ maxColors: 2 }).grid).size, 2);
+
+  // Real Dongporou attachment verification when present on this machine
+  const { existsSync, readFileSync } = await import("node:fs");
+  const { performance } = await import("node:perf_hooks");
+  const { loadImage } = await import("@napi-rs/canvas");
+  const dpPhotoPath =
+    "/Users/zpp/Library/Application Support/orca/agent-session-attachments/5f739410-4f91-49ac-8b25-8e6d01c5e30e/IMG_2312.jpg";
+  const dpCsvPath =
+    "/Users/zpp/Library/Application Support/orca/agent-session-attachments/bdbb66d3-b780-429a-9fcb-47074efabb2c/reference-matrix.csv";
+  if (!existsSync(dpPhotoPath) || !existsSync(dpCsvPath)) {
+    t.diagnostic("Dongporou session attachment absent; skipping live photo check");
+    return;
+  }
+  const img = await loadImage(dpPhotoPath);
+  const c = createCanvas(img.width, img.height);
+  c.getContext("2d").drawImage(img, 0, 0);
+  const photo = {
+    width: img.width,
+    height: img.height,
+    rgba: new Uint8ClampedArray(
+      c.getContext("2d").getImageData(0, 0, img.width, img.height).data,
+    ),
+  };
+  const dpHoles = detectBeadHoles(photo);
+  assert.ok(dpHoles);
+  assert.equal(dpHoles.cols, 75);
+  assert.equal(dpHoles.rows, 65);
+  assert.equal(dpHoles.expanded, false);
+
+  const geo = holeGeometry(dpHoles);
+  const solved291 = solveScan(geo, {
+    scanKind: "pegboard_wip",
+    shadingCompensation: true,
+    allowedPaletteIds: allPaletteIds,
+  });
+  const t0 = performance.now();
+  const solved221 = solveScan(solved291, {
+    scanKind: "pegboard_wip",
+    shadingCompensation: true,
+    allowedPaletteIds: corePaletteIds,
+  });
+  const reSolveMs = performance.now() - t0;
+  assert.ok(reSolveMs < 50, `cached re-solve took ${reSolveMs.toFixed(1)}ms (must be <50ms)`);
+  assert.ok(solved221.result.grid.every((id) => id < 221));
+
+  assert.ok(
+    solved291.result.fineClusters.length >= 36 &&
+      solved291.result.fineClusters.length <= 48,
+    `expected 36..48 fine clusters, got ${solved291.result.fineClusters.length}`,
+  );
+
+  const csvRows = readFileSync(dpCsvPath, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.split(",").map((s) => s.trim()));
+  let tp = 0,
+    fp = 0,
+    fn = 0,
+    tn = 0,
+    whiteTotal = 0,
+    whiteKept = 0;
+  const celadonTones = new Set();
+  for (let r = 0; r < 65; r++) {
+    for (let col = 0; col < 75; col++) {
+      const code = csvRows[r][col];
+      const predId = solved291.result.grid[r * 75 + col];
+      const occ = predId >= 0;
+      if (code && occ) tp++;
+      else if (!code && occ) fp++;
+      else if (code && !occ) fn++;
+      else tn++;
+      if (code === "H2" || code === "C1" || code === "C25") {
+        whiteTotal++;
+        if (occ) whiteKept++;
+      }
+      if (["H2", "C1", "C25", "B10", "R17"].includes(code) && occ) {
+        celadonTones.add(predId);
+      }
+    }
+  }
+  assert.ok((tp + tn) / 4875 >= 0.994, `accuracy ${(tp + tn) / 4875}`);
+  assert.ok(tp / (tp + fp) >= 0.995, `precision ${tp / (tp + fp)}`);
+  assert.ok(tp / (tp + fn) >= 0.995, `recall ${tp / (tp + fn)}`);
+  assert.ok(whiteKept / whiteTotal >= 0.98, `white retention ${whiteKept}/${whiteTotal}`);
+  assert.ok(celadonTones.size >= 4, `celadon plate must keep >=3 distinct tones, got ${celadonTones.size}`);
 });

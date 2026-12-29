@@ -1,6 +1,8 @@
-import palette from "../assets/palette.json";
-export const codes = Object.keys(palette),
-  colors = Object.values(palette);
+import palette291Entries from "../assets/palette-mard-291.json";
+export const codes = palette291Entries.map((item) => item.code),
+  colors = palette291Entries.map((item) => item.hex),
+  colorNamesZh = palette291Entries.map((item) => item.nameZh),
+  colorCalibrated = palette291Entries.map((item) => item.calibrated);
 export const modes = [
   "中心取样",
   "区域平均",

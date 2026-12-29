@@ -16,8 +16,8 @@ npm test          # 包含 npm run build
 
 ```sh
 # 服务器运行时只需要 dist/、server/ 和色板文件；server/*.mjs 仅使用 Node 内置模块
-# 注意 server/providers.mjs 会读取 src/assets/palette.json，必须随服务端一起上传。
-tar czf douge-dist.tgz dist server src/assets/palette.json package.json package-lock.json deploy
+# 注意 server/providers.mjs 会读取 src/assets/palette-mard-291.json 与 src/assets/palette.json，必须随服务端一起上传。
+tar czf douge-dist.tgz dist server src/assets/palette.json src/assets/palette-mard-291.json package.json package-lock.json deploy
 scp douge-dist.tgz <user>@<ecs-ip>:/tmp/
 ```
 

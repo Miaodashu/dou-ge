@@ -80,6 +80,18 @@ const SAMPLE_CAPACITY = 4096;
 // the surrounding ring. A bare peg has almost no such contrast, so the shift is
 // only applied when the signal is clearly above noise -- otherwise a flat cell
 // would drift to the window edge and start sampling its neighbour's bead.
+function createCentreScratch(radius: number) {
+  const extent = Math.ceil(radius * WALL_OUTER) + 4;
+  const stride = 2 * extent + 1;
+  return {
+    extent,
+    stride,
+    light: new Float64Array(stride * stride),
+    hole: new Int32Array(SAMPLE_CAPACITY),
+    ring: new Int32Array(SAMPLE_CAPACITY),
+  };
+}
+
 function refineCentre(
   rgba: Uint8ClampedArray,
   width: number,
@@ -87,40 +99,50 @@ function refineCentre(
   cx: number,
   cy: number,
   radius: number,
-  scratch: Samples,
+  scratch: ReturnType<typeof createCentreScratch>,
 ): [number, number] {
-  const measure = (px: number, py: number): number => {
-    const holeN = collect(
-      rgba,
-      width,
-      height,
-      px,
-      py,
-      0,
-      radius * HOLE_RADIUS,
-      scratch,
-    );
-    if (holeN < 4) return NaN;
-    let holeL = 0;
-    for (let i = 0; i < holeN; i++) holeL += scratch.l[i];
-    holeL /= holeN;
-    const ringN = collect(
-      rgba,
-      width,
-      height,
-      px,
-      py,
-      radius * WALL_INNER,
-      radius * WALL_OUTER,
-      scratch,
-    );
-    if (ringN < 4) return NaN;
-    let ringL = 0;
-    for (let i = 0; i < ringN; i++) ringL += scratch.l[i];
-    ringL /= ringN;
-    return ringL - holeL;
-  };
-  const baseline = measure(cx, cy);
+  const { extent, stride, light, hole, ring } = scratch;
+  const x0 = Math.floor(cx) - extent,
+    y0 = Math.floor(cy) - extent;
+  const hole2 = (radius * HOLE_RADIUS) ** 2;
+  const inner2 = (radius * WALL_INNER) ** 2;
+  const outer2 = (radius * WALL_OUTER) ** 2;
+  let holes = 0,
+    rings = 0;
+  for (let y = 0; y < stride; y++) {
+    const py = y0 + y,
+      dy = py + 0.5 - cy;
+    for (let x = 0; x < stride; x++) {
+      const px = x0 + x,
+        dx = px + 0.5 - cx;
+      const off = y * stride + x;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= hole2 && holes < hole.length) hole[holes++] = off;
+      if (d2 >= inner2 && d2 <= outer2 && rings < ring.length) ring[rings++] = off;
+      const o = (py * width + px) * 4;
+      light[off] =
+        px >= 0 && py >= 0 && px < width && py < height && rgba[o + 3] >= 32
+          ? rgbToOklab(rgba[o], rgba[o + 1], rgba[o + 2])[0]
+          : NaN;
+    }
+  }
+  function mean(offsets: Int32Array, count: number, delta: number) {
+    let sum = 0,
+      n = 0;
+    for (let k = 0; k < count; k++) {
+      const l = light[offsets[k] + delta];
+      if (Number.isFinite(l)) {
+        sum += l;
+        n++;
+      }
+    }
+    return n < 4 ? NaN : sum / n;
+  }
+  function measure(dx: number, dy: number) {
+    const delta = dy * stride + dx;
+    return mean(ring, rings, delta) - mean(hole, holes, delta);
+  }
+  const baseline = measure(0, 0);
   if (!Number.isFinite(baseline)) return [0, 0];
   let bestDx = 0,
     bestDy = 0,
@@ -128,7 +150,7 @@ function refineCentre(
   for (let dy = -3; dy <= 3; dy++) {
     for (let dx = -3; dx <= 3; dx++) {
       if (dx === 0 && dy === 0) continue;
-      const contrast = measure(cx + dx, cy + dy) - (dx * dx + dy * dy) * 1e-5;
+      const contrast = measure(dx, dy) - (dx * dx + dy * dy) * 1e-5;
       if (contrast > best) {
         best = contrast;
         bestDx = dx;
@@ -266,6 +288,7 @@ export function extractBoardFeatures(
   const radius = useLattice
     ? Math.min(lattice!.pitchX, lattice!.pitchY) / 2
     : cellPx / 2;
+  const centreScratch = createCentreScratch(radius);
   for (let j = 0; j < h; j++) {
     for (let i = 0; i < w; i++) {
       const nominalX = useLattice
@@ -281,7 +304,7 @@ export function extractBoardFeatures(
         nominalX,
         nominalY,
         radius,
-        scratch,
+        centreScratch,
       );
       const cx = nominalX + dx,
         cy = nominalY + dy;

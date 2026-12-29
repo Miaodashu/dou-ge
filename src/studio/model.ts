@@ -6,17 +6,30 @@ import {
 import { decodeImage, readFileAsDataUrl, validateImageFile } from "./image-io";
 import { codes, colors, stats, full } from "../render/render";
 import type { Config } from "../algorithm/runner";
-import { nearestSubstitute } from "../algorithm/color";
+import {
+  CATALOG_MARD_221,
+  CATALOG_MARD_291,
+  CORE_PALETTE_COUNT,
+  nearestSubstitute,
+} from "../algorithm/color";
 import { adjust, retain } from "../storage/boards";
 import { hashGrid } from "../algorithm/quality";
 export const uid = () => crypto.randomUUID();
 export const palette =
   "MARD-" +
   hashGrid(
+    colors
+      .slice(0, CORE_PALETTE_COUNT)
+      .flatMap((hex, i) => [...(codes[i] + hex)].map((c) => c.charCodeAt(0))),
+  );
+export const palette291 =
+  "MARD-" +
+  hashGrid(
     colors.flatMap((hex, i) =>
       [...(codes[i] + hex)].map((c) => c.charCodeAt(0)),
     ),
   );
+const VALID_CATALOGS = new Set<string>([CATALOG_MARD_221, CATALOG_MARD_291]);
 export const config = (w = 30, h = w): Config => ({
   w,
   h,
@@ -38,7 +51,15 @@ export const layer = () => ({
   locked: true,
 });
 export type Stage = "创作" | "备料" | "跟拼";
+export type ScanFlag = {
+  i: number;
+  id: number;
+  source: "ai-occluded" | "ai-review" | "inferred" | "uncertain";
+};
 export type Work = {
+  catalogVersion?: string;
+  scanFlags?: ScanFlag[];
+  scanOcclusion?: boolean;
   id: string;
   name: string;
   origin: string;
@@ -126,6 +147,10 @@ export function revise(p: Work, grid: number[]): Work {
   return {
     ...p,
     grid,
+    catalogVersion: grid.some((v) => v >= CORE_PALETTE_COUNT)
+      ? CATALOG_MARD_291
+      : p.catalogVersion,
+    scanFlags: p.scanFlags?.filter((f) => grid[f.i] === f.id),
     done: retain(p.done, p.grid, grid),
     ready: p.ready.filter((id) => !changed.has(id)),
     history: [{ grid: p.grid, time: p.time }, ...p.history].slice(0, 12),
@@ -231,6 +256,8 @@ export function substituteForShortage(p: Work, db: DB, id: number) {
   };
 }
 export function materials(p: Work, db: DB) {
+  if (p.catalogVersion !== undefined && !VALID_CATALOGS.has(p.catalogVersion))
+    throw Error("作品色卡版本不可用，未核算库存");
   return stats(p.grid).map(([id, n]) => {
     const key = stockKey(p.spec, id),
       have = db.stock[key];
@@ -243,35 +270,74 @@ export function materials(p: Work, db: DB) {
     };
   });
 }
-export const fileOf = (p: Work) => ({
-  ...p,
-  format: WORK_FORMAT,
-  palette,
-  source: undefined,
-  ref: undefined,
-  keep: false,
-  fingerprint: undefined,
-  batch: undefined,
-  id: undefined,
-});
+function hasExtendedPaletteId(p: Work): boolean {
+  const over = (arr?: readonly number[]) =>
+    Array.isArray(arr) && arr.some((v) => v >= CORE_PALETTE_COUNT);
+  return (
+    over(p.grid) ||
+    over(p.original) ||
+    over(p.baseline) ||
+    over(p.ready) ||
+    over(p.cfg?.allowed) ||
+    (Array.isArray(p.history) && p.history.some((h) => over(h?.grid)))
+  );
+}
+export const fileOf = (p: Work) => {
+  const ext = hasExtendedPaletteId(p);
+  return {
+    ...p,
+    format: WORK_FORMAT,
+    catalogVersion: ext ? CATALOG_MARD_291 : p.catalogVersion,
+    scanFlags: p.scanFlags?.filter((f) => p.grid[f.i] === f.id),
+    palette: ext ? palette291 : palette,
+    source: undefined,
+    ref: undefined,
+    keep: false,
+    fingerprint: undefined,
+    batch: undefined,
+    id: undefined,
+  };
+};
 const int = (v: number, max = 128, min = 1) =>
   Number.isInteger(v) && v >= min && v <= max;
 function validateWork(o: ReturnType<typeof fileOf>) {
   const min = o?.origin === "实拍还原" ? 4 : 1;
+  const catalogOk =
+    o?.catalogVersion === undefined || VALID_CATALOGS.has(o.catalogVersion);
+  const paletteOk =
+    (o?.palette === palette && catalogOk) ||
+    (o?.palette === palette291 &&
+      (o.catalogVersion === undefined || o.catalogVersion === CATALOG_MARD_291));
+  const maxId =
+    o?.palette === palette291 || o?.catalogVersion === CATALOG_MARD_291
+      ? codes.length - 1
+      : CORE_PALETTE_COUNT - 1;
   const c = o?.cfg,
     valid = (g: number[]) =>
       Array.isArray(g) &&
       g.length === c.w * c.h &&
-      g.every((x) => int(x, codes.length - 1, -1));
+      g.every((x) => int(x, maxId, -1));
   if (
     o?.format !== WORK_FORMAT ||
-    o.palette !== palette ||
+    !paletteOk ||
     !int(c?.w, 128, min) ||
     !int(c.h, 128, min) ||
     !int(c.max, 64, 2) ||
     !int(c.ink, 100, 0) ||
     !valid(o.grid) ||
     !valid(o.original) ||
+    (o.scanFlags !== undefined &&
+      (!Array.isArray(o.scanFlags) ||
+        o.scanFlags.length > o.grid.length ||
+        o.scanFlags.some(
+          (f) =>
+            !f ||
+            !int(f.i, o.grid.length - 1, 0) ||
+            f.id !== o.grid[f.i] ||
+            !["ai-occluded", "ai-review", "inferred", "uncertain"].includes(
+              f.source,
+            ),
+        ))) ||
     typeof o.name !== "string" ||
     !specs.includes(o.spec) ||
     !int(o.bw) ||
@@ -279,7 +345,7 @@ function validateWork(o: ReturnType<typeof fileOf>) {
     !Array.isArray(o.done) ||
     !o.done.every((i) => int(i, o.grid.length - 1, 0) && o.grid[i] >= 0) ||
     !Array.isArray(o.ready) ||
-    !o.ready.every((i) => int(i, codes.length - 1, 0))
+    !o.ready.every((i) => int(i, maxId, 0))
   )
     throw Error("作品格式、色卡或尺寸不兼容，未写入");
   const f = c.frame;
@@ -294,14 +360,14 @@ function validateWork(o: ReturnType<typeof fileOf>) {
     f.zoom > 10
   )
     throw Error("取景参数无效");
-  return { c, f, valid };
+  return { c, f, valid, maxId };
 }
 export function readWork(o: ReturnType<typeof fileOf>) {
-  const { c, f, valid } = validateWork(o);
+  const { c, f, valid, maxId } = validateWork(o);
   const allowed =
     Array.isArray(c.allowed) &&
     c.allowed.length > 0 &&
-    c.allowed.every((x: number) => int(x, codes.length - 1, 0))
+    c.allowed.every((x: number) => int(x, maxId, 0))
       ? [...new Set(c.allowed)]
       : undefined;
   const p = createWork(
@@ -324,6 +390,11 @@ export function readWork(o: ReturnType<typeof fileOf>) {
     o.grid,
     "导入",
   );
+  if (o.catalogVersion) p.catalogVersion = o.catalogVersion;
+  else if (o.palette === palette291) p.catalogVersion = CATALOG_MARD_291;
+  if (o.scanFlags)
+    p.scanFlags = o.scanFlags.map(({ i, id, source }) => ({ i, id, source }));
+  if (o.scanOcclusion === true) p.scanOcclusion = true;
   p.mode = int(o.mode, c.mini ? 9 : 8, 6) ? o.mode : 7;
   p.join = o.join !== false;
   const a = o.layer;

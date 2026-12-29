@@ -10,8 +10,10 @@ import {
   type BoardScanOptions,
   type BoardScanResult,
   type CellFeature,
+  type HoleScan,
   type QuadCorners,
 } from "../../algorithm/board-scan";
+import { cellTouchesNormalizedRegions } from "../../algorithm/board-scan-shared";
 import {
   calibrationCropPixels,
   isZeroCalibration,
@@ -265,9 +267,58 @@ export function scanGeometry({
     warpedUrl: pixelsToDataUrl(render),
   };
 }
-type Geometry = ReturnType<typeof scanGeometry>;
+type Geometry = ReturnType<typeof scanGeometry> & {
+  evidence?: HoleScan["evidence"];
+  holeCorners?: QuadCorners;
+};
+
+function applyHoleEvidence(
+  features: CellFeature[],
+  cols: number,
+  rows: number,
+  evidence: HoleScan["evidence"],
+  regions?: readonly Region[],
+) {
+  features.forEach((feature, i) => {
+    const { occupied, weak, wallLab, wallRgb } = evidence[i];
+    feature.holeEvidence = { occupied, weak };
+    feature.wallRgb = wallRgb;
+    if (
+      !cellTouchesNormalizedRegions(
+        i % cols,
+        Math.floor(i / cols),
+        cols,
+        rows,
+        regions,
+      )
+    ) {
+      feature.wallLab = wallLab;
+    }
+  });
+}
+
+// The raw 72-point ring samples survive re-tuning. Only cells under a marked
+// overlay use the more aggressive highlight rejection in extractBoardFeatures.
+export function holeGeometry(scan: HoleScan): Geometry {
+  const { rgba, width, height, cols, rows, evidence } = scan;
+  const features = extractBoardFeatures(rgba, cols, rows, CELL_PX);
+  applyHoleEvidence(features, cols, rows, evidence);
+  return {
+    rgba,
+    width,
+    height,
+    cols,
+    rows,
+    features,
+    evidence,
+    holeCorners: scan.corners,
+    warpedUrl: pixelsToDataUrl(scan),
+  };
+}
+
 export type ScanSnapshot = Geometry & {
   featureKey: string;
+  calibrationKey?: string;
   optionsKey: string;
   result: BoardScanResult;
 };
@@ -280,6 +331,26 @@ function watermarkFeatureKey(
   return regions.map((r) => r.map((v) => v.toFixed(4)).join(",")).join("|");
 }
 
+function calibrationCacheKey(options: BoardScanOptions): string {
+  return JSON.stringify({
+    scanKind: options.scanKind,
+    backgroundType: options.backgroundType,
+    emptySensitivity: options.emptySensitivity,
+    emptySeedCells: options.emptySeedCells,
+    anchors: options.anchors,
+    shadingCompensation: options.shadingCompensation,
+    levelsNormalization: options.levelsNormalization,
+    autoWhiteBalance: options.autoWhiteBalance,
+    lightingCast: options.lightingCast,
+    subjectBox: options.subjectBox,
+    watermarkRegions: options.watermarkRegions,
+    watermarkInpaint: options.watermarkInpaint,
+    clusterConvergence: options.clusterConvergence,
+    targetFineClusters: options.targetFineClusters,
+    estimatedColorCount: options.estimatedColorCount,
+  });
+}
+
 // The rectified image, extracted features and solution belong to one scan.
 // Only compare tuning inputs within that snapshot, never across geometries.
 export function solveScan(
@@ -288,15 +359,24 @@ export function solveScan(
 ): ScanSnapshot {
   const { cols, rows, rgba, width, height } = scan;
   const { watermarkRegions, watermarkInpaint } = options;
-  const optionsKey = JSON.stringify(options);
+  const optionsKey = JSON.stringify({
+    ...options,
+    cachedFineClusterData: undefined,
+  });
   if ("optionsKey" in scan && scan.optionsKey === optionsKey) return scan;
 
   const featureKey = watermarkFeatureKey(
     watermarkRegions ?? [],
     !!watermarkInpaint,
   );
+  const calibrationKey = calibrationCacheKey(options);
   let features = scan.features;
-  if ("featureKey" in scan && scan.featureKey !== featureKey) {
+  let featureChanged = false;
+  if (
+    ("featureKey" in scan ? scan.featureKey : "none") !== featureKey &&
+    ("featureKey" in scan || scan.evidence)
+  ) {
+    featureChanged = true;
     features = extractBoardFeatures(
       rgba,
       cols,
@@ -309,12 +389,31 @@ export function solveScan(
         ? { watermarkRegions }
         : undefined,
     );
+    if (scan.evidence) {
+      applyHoleEvidence(
+        features,
+        cols,
+        rows,
+        scan.evidence,
+        watermarkInpaint ? watermarkRegions : undefined,
+      );
+    }
   }
+  const reusableClusters =
+    !featureChanged &&
+    "calibrationKey" in scan &&
+    scan.calibrationKey === calibrationKey
+      ? scan.result.fineClusterData
+      : undefined;
   return {
     ...scan,
     features,
     featureKey,
+    calibrationKey,
     optionsKey,
-    result: resolveBoardGrid(features, cols, rows, options),
+    result: resolveBoardGrid(features, cols, rows, {
+      ...options,
+      cachedFineClusterData: reusableClusters,
+    }),
   };
 }

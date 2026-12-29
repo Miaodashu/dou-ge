@@ -171,6 +171,17 @@ export function smoothPaletteGrid(
       if (cMaj < 0 || cMaj === c0) continue;
       const needed = occNeighbors <= 5 ? 3 : 4;
       if (majCount < needed) continue;
+      if (features[i].holeEvidence) {
+        let similar = 0;
+        for (let r = Math.max(y - 1, 0); r <= Math.min(h - 1, y + 1); r++)
+          for (let c = Math.max(x - 1, 0); c <= Math.min(w - 1, x + 1); c++) {
+            const j = r * w + c;
+            if (prev[j] === cMaj && labDist(corrected[i], corrected[j]) < 0.035)
+              similar++;
+          }
+        if (similar < 2 || majCount * 2 <= occNeighbors || counts.has(c0))
+          continue;
+      }
       const pMaj = paletteOklab[cMaj];
       const p0 = paletteOklab[c0];
       if (!pMaj || !p0) continue;
@@ -179,6 +190,7 @@ export function smoothPaletteGrid(
       const d0 = labDist(lab, p0);
       const chromaDiff = Math.hypot(lab[1] - pMaj[1], lab[2] - pMaj[2]);
       const lDiff = Math.abs(lab[0] - pMaj[0]);
+      if (features[i].holeEvidence && dMaj > d0 + 0.008) continue;
       if (
         chromaDiff < 0.055 &&
         lDiff < 0.16 &&

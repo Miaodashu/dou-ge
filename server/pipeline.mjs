@@ -4,11 +4,17 @@
 //   Step 3: Subpixel Lattice & Set-of-Mark Superpixel Workbench (Deterministic Math)
 //   Step 4: Swatch-Grounded Palette & Shadow Unification (VLM + Anti-Wipeout/ΔLab Gates)
 //   Step 5: Micro-Tile <= 14x14 Structural Repair & Post-Guard (VLM + Protected Cells)
+import {
+  makeReviewImage,
+  parsePhotoReview,
+  reviewPrompt,
+} from "./pipeline-review.mjs";
 import { performance } from "node:perf_hooks";
 import { loadPipelineAlgorithm } from "./algorithm-bridge.mjs";
 import { decodeImageBytesRgba, encodePngRgba } from "./png-codec.mjs";
 import {
   MARD_CODES,
+  MARD_NAMES_ZH,
   parseFirstValidJsonObject,
   sanitizeVisionAnalysis,
   sanitizeVisionPatch,
@@ -71,6 +77,8 @@ export function buildTriagePrompt({
     .join("\n");
 }
 
+export class InvalidDecision extends Error {}
+
 export function sanitizeTriageOutput(raw) {
   let obj = raw;
   if (typeof raw === "string") {
@@ -121,9 +129,66 @@ export function sanitizeTriageOutput(raw) {
     }
   }
 
+  // Also accept 1-based grid watermarkBoxes [{ rowStart, rowEnd, colStart, colEnd }]
+  // from ImageAnalyzer if estimatedCols/estimatedRows are present, converting to 0..1.
+  const extraWmBoxes = [];
+  if (Array.isArray(src.watermarkBoxes)) {
+    const cRef = base.estimatedCols || Number(src.cols) || 0;
+    const rRef = base.estimatedRows || Number(src.rows) || 0;
+    if (cRef >= 4 && rRef >= 4) {
+      for (const wb of src.watermarkBoxes.slice(0, 8)) {
+        if (!wb || typeof wb !== "object") continue;
+        const c0 = Number(wb.colStart ?? wb.c0);
+        const c1 = Number(wb.colEnd ?? wb.c1);
+        const r0 = Number(wb.rowStart ?? wb.r0);
+        const r1 = Number(wb.rowEnd ?? wb.r1);
+        if (
+          [c0, c1, r0, r1].every(Number.isFinite) &&
+          c0 >= 1 &&
+          c1 >= c0 &&
+          r0 >= 1 &&
+          r1 >= r0
+        ) {
+          const box = cleanNormalizedBox([
+            (c0 - 1) / cRef,
+            (r0 - 1) / rRef,
+            c1 / cRef,
+            r1 / rRef,
+          ]);
+          if (box) extraWmBoxes.push(box);
+        }
+      }
+    }
+  }
+  const watermarkRegions = [...base.watermarkRegions, ...extraWmBoxes].slice(
+    0,
+    12,
+  );
+
+  const subjectSummary = cleanText(src.subjectSummary, 32);
+  if (
+    !subjectSummary &&
+    !base.subjectBox &&
+    base.backgroundType === "unknown" &&
+    !base.dominantColors.length &&
+    !watermarkRegions.length &&
+    !(base.estimatedCols && base.estimatedRows) &&
+    !base.estimatedColorCount &&
+    !base.lightingCast &&
+    !ignoreRegions.length &&
+    !glareRegions.length &&
+    symmetry === "none" &&
+    !["heavyGlare", "heavyShadow", "severeMelt"].some(
+      (key) => typeof contamRaw[key] === "boolean",
+    )
+  ) {
+    throw new Error("Step 1 场景诊断未返回有效信息");
+  }
+
   return {
     ...base,
-    subjectSummary: cleanText(src.subjectSummary, 32),
+    watermarkRegions,
+    subjectSummary,
     symmetry,
     symmetryAxis,
     ignoreRegions,
@@ -177,29 +242,35 @@ export function buildClusterUnifyPrompt({
       : "mardCode 请优先从右侧同屏比色表画出的各簇 Top-5 标准 MARD 色块中拍板选定（也可填相邻标准 MARD 色号）。";
 
   const clusterLines = clusters
-    .slice(0, 32)
+    .slice(0, 48)
     .map((c) => {
-      const cands = c.topCandidates.map((t) => `${t.code}:${t.hex}`).join(",");
+      const cands = c.topCandidates
+        .map((t) => {
+          const zh = MARD_NAMES_ZH.get(t.code);
+          return zh ? `${t.code}(${zh}):${t.hex}` : `${t.code}:${t.hex}`;
+        })
+        .join(",");
       return `#${c.clusterId}(${c.cellCount}格,区=${c.zone}${c.touchBorder ? ",贴边" : ""},初筛=${c.initialCode},Top5=[${cands}])`;
     })
     .join("；");
 
   return [
-    "你是拼豆同屏比色定号与跨光影合簇主脑。请对照图 1（实拍图）与图 2（左：#1..#K 连通色簇编号地图；右：每簇实拍采样色块 vs Top-5 MARD 标准真实 RGB 色块比色表），只输出严格合法的 JSON 对象，不要输出解释文字。",
+    "你是拼豆同屏比色定号与跨光影合簇主脑（PatternCorrector）。请对照图 1（实拍图）与图 2（左：#1..#K 连通细色簇编号地图；右：每簇实拍采样色块 vs Top-5 MARD 291 标准真实 RGB 色块比色表），只输出严格合法的 JSON 对象，不要输出解释文字。",
     kindText,
-    `当前盘面 ${cols} 列 × ${rows} 行，共凝聚为 ${clusters.length} 个编号色簇：${clusterLines}。`,
+    `当前盘面 ${cols} 列 × ${rows} 行，共凝聚为 ${clusters.length} 个保细节细色簇：${clusterLines}。`,
     whitelistLine,
-    "三大任务：",
-    "1) emptyClusterIds：仅将漏网的贴边手指、镊子或桌面背景杂物色簇编号标入 emptyClusterIds（严禁擦除图案主体内部色簇！）；",
-    "2) merges：找出因手影、明暗渐变或反光被拆成不同编号、但在图案语义上属于同一种塑料拼豆的色簇组（如受光左脸与背光右脸），合并并选定统一 mardCode；",
-    "3) assignments：结合原图冷暖光与图 2 右侧真实 MARD 标准色块，为其余需要纠偏的色簇拍板选定准确 mardCode；并标出最多 2 个因反光/缺豆导致五官或细描边破损的微距窗口 focusWindows（1-based colStart, rowStart, cols<=14, rows<=14；若全盘已完整清晰则填 []）。",
-    'JSON 格式：{"emptyClusterIds":[整数],"merges":[{"clusterIds":[整数,整数],"mardCode":"MARD色号","reason":"简述"}],"assignments":[{"clusterId":整数,"mardCode":"MARD色号"}],"focusWindows":[{"colStart":整数,"rowStart":整数,"cols":整数,"rows":整数,"reason":"简述"}],"note":"总结"}',
+    "四大任务：",
+    "1) emptyClusterIds：仅将漏网的贴边手指、镊子或桌面背景杂物色簇编号标入 emptyClusterIds（严禁擦除图案主体内部或浅白瓷盘色簇！）；",
+    "2) merges（亦兼容字段名 mergeColorGroups）：找出因手影、明暗渐变或反光被拆成不同编号、但在图案语义上属于同一种塑料拼豆的细色簇组（如顶/左/右/底受光不同的青蓝盘沿统一合并为 C22），合并至干净色组；刻意区分的浅色层次可标入 keepSeparate；",
+    "3) assignments（亦兼容字段名 replaceColors）：结合原图冷暖光与图 2 右侧真实 MARD 291 标准色块（含 R13/R17/R22 等扩展色），为需要纠偏的色簇选定准确 mardCode；",
+    "4) focusWindows / repairCells：对压有半透明文字水印或反光遮挡的局部区域标出最多 2 个微距窗口 focusWindows（1-based colStart, rowStart, cols<=14, rows<=14）或按连续纹理给出遮挡格 repairCells。",
+    'JSON 格式：{"emptyClusterIds":[整数],"merges":[{"clusterIds":[整数,整数],"mardCode":"MARD色号","reason":"简述"}],"keepSeparate":[[整数,整数]],"assignments":[{"clusterId":整数,"mardCode":"MARD色号"}],"repairCells":[{"col":整数,"row":整数,"mardCode":"MARD色号或EMPTY"}],"focusWindows":[{"colStart":整数,"rowStart":整数,"cols":整数,"rows":整数,"reason":"简述"}],"note":"总结"}',
   ].join("\n");
 }
 
 export function sanitizeClusterDecisions(
   raw,
-  { maxClusterId = 32, cols = 128, rows = 128, allowedCodes } = {},
+  { maxClusterId = 48, cols = 128, rows = 128, allowedCodes } = {},
 ) {
   let parsed = raw;
   if (typeof raw === "string") {
@@ -209,7 +280,7 @@ export function sanitizeClusterDecisions(
       .replace(/```\s*$/i, "");
     const extracted = parseFirstValidJsonObject(clean);
     if (!extracted.found) {
-      throw new Error("Step 4 合簇定色返回了无法解析的内容");
+      throw new InvalidDecision("Step 4 合簇定色返回了无法解析的内容");
     }
     parsed = extracted.value;
   }
@@ -230,30 +301,41 @@ export function sanitizeClusterDecisions(
   };
 
   const validCid = (v) => {
-    const n = Number(v);
+    const n = typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v;
     return Number.isInteger(n) && n >= 1 && n <= maxClusterId ? n : null;
   };
 
   const emptyClusterIds = [];
   if (Array.isArray(obj.emptyClusterIds)) {
-    for (const item of obj.emptyClusterIds.slice(0, 32)) {
+    for (const item of obj.emptyClusterIds.slice(0, 48)) {
       const id = validCid(item);
       if (id !== null && !emptyClusterIds.includes(id)) emptyClusterIds.push(id);
     }
   }
 
+  const rawMerges = Array.isArray(obj.merges)
+    ? obj.merges
+    : Array.isArray(obj.mergeColorGroups)
+      ? obj.mergeColorGroups
+      : null;
   const merges = [];
-  if (Array.isArray(obj.merges)) {
-    for (const m of obj.merges.slice(0, 24)) {
-      if (!m || typeof m !== "object" || !Array.isArray(m.clusterIds)) continue;
-      const code = validCode(m.mardCode);
+  if (rawMerges) {
+    for (const m of rawMerges.slice(0, 32)) {
+      if (!m || typeof m !== "object") continue;
+      const list = Array.isArray(m.clusterIds)
+        ? m.clusterIds
+        : Array.isArray(m.groupIds)
+          ? m.groupIds
+          : null;
+      if (!list) continue;
+      const code = validCode(m.mardCode ?? m.targetCode);
       if (!code) continue;
       const ids = [];
-      for (const rawId of m.clusterIds.slice(0, 16)) {
+      for (const rawId of list.slice(0, 24)) {
         const id = validCid(rawId);
         if (id !== null && !ids.includes(id)) ids.push(id);
       }
-      if (ids.length >= 1) {
+      if (ids.length >= 2) {
         merges.push({
           clusterIds: ids,
           mardCode: code,
@@ -263,14 +345,79 @@ export function sanitizeClusterDecisions(
     }
   }
 
+  const keepSeparate = [];
+  if (Array.isArray(obj.keepSeparate)) {
+    for (const pair of obj.keepSeparate.slice(0, 24)) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const a = validCid(pair[0]),
+        b = validCid(pair[1]);
+      if (a !== null && b !== null && a !== b) {
+        keepSeparate.push([a, b]);
+      }
+    }
+  }
+
+  const rawAssignments = Array.isArray(obj.assignments)
+    ? obj.assignments
+    : Array.isArray(obj.replaceColors)
+      ? obj.replaceColors
+      : null;
   const assignments = [];
-  if (Array.isArray(obj.assignments)) {
-    for (const a of obj.assignments.slice(0, 32)) {
+  if (rawAssignments) {
+    for (const a of rawAssignments.slice(0, 48)) {
       if (!a || typeof a !== "object") continue;
-      const id = validCid(a.clusterId);
-      const code = validCode(a.mardCode);
+      const id = validCid(a.clusterId ?? a.groupId);
+      const code = validCode(a.mardCode ?? a.toCode);
       if (id !== null && code) {
         assignments.push({ clusterId: id, mardCode: code });
+      }
+    }
+  }
+
+  const repairCells = [];
+  if (Array.isArray(obj.repairCells)) {
+    for (const item of obj.repairCells.slice(0, 256)) {
+      if (!item || typeof item !== "object") continue;
+      const { col, row } = item;
+      if (
+        !Number.isInteger(col) ||
+        !Number.isInteger(row) ||
+        col < 1 ||
+        col > cols ||
+        row < 1 ||
+        row > rows ||
+        typeof item.mardCode !== "string"
+      )
+        continue;
+      const rawCode = item.mardCode.trim().toUpperCase();
+      if (!rawCode) continue;
+      if (rawCode === "EMPTY") {
+        repairCells.push({ col, row, mardCode: null });
+      } else {
+        const code = validCode(rawCode);
+        if (code) repairCells.push({ col, row, mardCode: code });
+      }
+    }
+  }
+
+  const uncertainCells = [];
+  if (Array.isArray(obj.uncertainCells)) {
+    for (const item of obj.uncertainCells.slice(0, 48)) {
+      if (!item || typeof item !== "object") continue;
+      const { col, row } = item;
+      if (
+        Number.isInteger(col) &&
+        col >= 1 &&
+        col <= cols &&
+        Number.isInteger(row) &&
+        row >= 1 &&
+        row <= rows
+      ) {
+        uncertainCells.push({
+          col,
+          row,
+          reason: cleanText(item.reason, 28),
+        });
       }
     }
   }
@@ -279,16 +426,19 @@ export function sanitizeClusterDecisions(
   if (Array.isArray(obj.focusWindows)) {
     for (const fw of obj.focusWindows.slice(0, 3)) {
       if (!fw || typeof fw !== "object") continue;
-      const wCols = Math.max(6, Math.min(14, cols, Math.round(Number(fw.cols) || 12)));
-      const wRows = Math.max(6, Math.min(14, rows, Math.round(Number(fw.rows) || 12)));
-      const colStart = Math.max(
-        1,
-        Math.min(cols - wCols + 1, Math.round(Number(fw.colStart) || 1)),
-      );
-      const rowStart = Math.max(
-        1,
-        Math.min(rows - wRows + 1, Math.round(Number(fw.rowStart) || 1)),
-      );
+      const { colStart, rowStart, cols: wCols, rows: wRows } = fw;
+      if (
+        ![colStart, rowStart, wCols, wRows].every(Number.isInteger) ||
+        colStart < 1 ||
+        rowStart < 1 ||
+        wCols < 1 ||
+        wRows < 1 ||
+        wCols > 14 ||
+        wRows > 14 ||
+        colStart + wCols - 1 > cols ||
+        rowStart + wRows - 1 > rows
+      )
+        continue;
       focusWindows.push({
         colStart,
         rowStart,
@@ -299,10 +449,37 @@ export function sanitizeClusterDecisions(
     }
   }
 
+  // An explicit confirmation requires explicit empty arrays (merges/mergeColorGroups
+  // and assignments/replaceColors); a bare `{}` or an all-rejected payload fails closed.
+  const mergeArr = obj.merges ?? obj.mergeColorGroups;
+  const assignArr = obj.assignments ?? obj.replaceColors;
+  const confirmed =
+    [mergeArr, assignArr].every(
+      (items) => Array.isArray(items) && items.length === 0,
+    ) &&
+    [obj.emptyClusterIds, obj.focusWindows, obj.repairCells].every(
+      (items) =>
+        items === undefined || (Array.isArray(items) && items.length === 0),
+    );
+  if (
+    !confirmed &&
+    !emptyClusterIds.length &&
+    !merges.length &&
+    !keepSeparate.length &&
+    !assignments.length &&
+    !repairCells.length &&
+    !focusWindows.length
+  ) {
+    throw new InvalidDecision("Step 4 合簇定色未返回有效决策，已保留原稿");
+  }
+
   return {
     emptyClusterIds,
     merges,
+    keepSeparate,
     assignments,
+    repairCells,
+    uncertainCells,
     focusWindows,
     note: cleanText(obj.note, 64),
   };
@@ -334,7 +511,7 @@ export function buildMicroTilePrompt({
     paletteStr
       ? `可用色号白名单（只能选此列表色号或填 EMPTY）：${paletteStr}。`
       : "请使用标准 MARD 色号或 EMPTY。",
-    "仅输出确实漏豆、断线或错色的格子补丁（最多 48 格），已准确的格子不要输出。",
+    "仅输出青色可疑框内确实漏豆、断线或错色的格子补丁（最多 48 格）。保留原有留空、孤立装饰、反光点及非对称细节，水印文字不能当豆。无法确定时不改。",
     'JSON 格式：{"patches":[{"col":整数,"row":整数,"mardCode":"色号或EMPTY"}],"note":"简述"}',
   ]
     .filter(Boolean)
@@ -524,12 +701,53 @@ export async function runStudioPipeline({
     ? body.manualInpaintRegions.slice(0, 16).map(cleanNormalizedBox).filter(Boolean)
     : [];
 
+  // Legacy callers without a scope retain their previous whole-board semantics.
+  const guarded = body.repairScope === "local_guarded";
+  const editable = guarded ? new Uint8Array(nCells) : undefined;
+  if (editable) {
+    if (
+      !baseGrid ||
+      baseGrid.some((id, i) => id !== body.baseGrid[i]) ||
+      !Array.isArray(body.suspectCells) ||
+      body.suspectCells.some((i) => !Number.isInteger(i) || i < 0 || i >= nCells)
+    ) {
+      throw Object.assign(new Error("底稿或待修格无效"), { status: 400 });
+    }
+    for (const idx of body.suspectCells) editable[idx] = 1;
+    for (const idx of manualEmptyCells) editable[idx] = 0;
+    for (const a of manualAnchors) editable[a.cellIndex] = 0;
+  }
+  const protect = (grid) =>
+    enforceProtectedCells(grid, {
+      baseGrid: baseGrid ?? grid,
+      cols,
+      rows,
+      manualEmptyCells,
+      manualAnchors,
+      repairScope: body.repairScope,
+      suspectMask: editable,
+    });
+  const reviewEnabled = body.reviewFinal === true;
+  const maxReviewRounds = Math.max(
+    1,
+    Math.min(
+      2,
+      Number.isInteger(body.maxReviewRounds)
+        ? body.maxReviewRounds
+        : body.reviewAutoRepair === true
+          ? 2
+          : 1,
+    ),
+  );
+  const totalStepCount = reviewEnabled ? 6 : 5;
+
   const steps = [];
   const emitStep = (stepObj) => {
-    const idx = steps.findIndex((s) => s.id === stepObj.id);
-    if (idx >= 0) steps[idx] = stepObj;
-    else steps.push(stepObj);
-    onEvent?.({ type: "step", step: stepObj });
+    const normalized = { ...stepObj, total: totalStepCount };
+    const idx = steps.findIndex((s) => s.id === normalized.id);
+    if (idx >= 0) steps[idx] = normalized;
+    else steps.push(normalized);
+    onEvent?.({ type: "step", step: normalized });
   };
 
   const caps = provider.capabilities(resolvedModel);
@@ -848,7 +1066,7 @@ export async function runStudioPipeline({
   );
 
   // Checkpoint 1: Step 3 deterministic grid & clusters
-  let bestGrid = wb.step3Grid.slice();
+  let bestGrid = protect(wb.step3Grid);
   let bestClusters = wb.clusters.map((c) => ({
     clusterId: c.clusterId,
     mardCode: c.initialCode,
@@ -866,6 +1084,27 @@ export async function runStudioPipeline({
   let mergedClusterGroups = 0;
   let recoloredClusters = 0;
   let microPatchedCells = 0;
+  let correctorUncertainCells = [];
+
+  // Mask of watermark / glare / low-confidence cells eligible for PatternCorrector repairCells
+  const repairableMask = algo.buildSuspectMask({
+    grid: wb.step3Grid,
+    w: cols,
+    h: rows,
+    lowConfidenceCells: wb.lowConfidenceCells,
+    watermarkRegions: [
+      ...mergedWatermarks,
+      ...triage.contamination.glareRegions,
+    ],
+    emptySeeds: wb.effectiveEmptySeeds,
+    anchors: manualAnchors,
+    bufferRadius: 1,
+  }).mask;
+  if (editable) {
+    for (let i = 0; i < repairableMask.length; i++) {
+      if (!editable[i]) repairableMask[i] = 0;
+    }
+  }
 
   emitStep({
     id: "workbench",
@@ -939,14 +1178,16 @@ export async function runStudioPipeline({
         allowedPaletteIds,
         manualEmptyCells,
         manualAnchors,
+        repairableMask,
       });
-      bestGrid = applied.grid;
+      bestGrid = protect(applied.grid);
       bestClusters = applied.clusters;
       confirmedPaletteIds = applied.confirmedPaletteIds;
       totalIgnoredCleared += applied.erasedBeadCount;
       mergedClusterGroups = applied.mergedGroupCount;
       recoloredClusters = applied.recoloredClusterCount;
       focusWindows = decisions.focusWindows;
+      correctorUncertainCells = decisions.uncertainCells ?? [];
       step4Succeeded = true;
       anyAiStepSucceeded = true;
 
@@ -972,7 +1213,12 @@ export async function runStudioPipeline({
         ms: Math.round(performance.now() - tStep4),
       });
     } catch (err) {
-      if (signal?.aborted) throw err;
+      if (
+        signal?.aborted ||
+        err instanceof InvalidDecision ||
+        err?.code === "INVALID_VISION_RESPONSE"
+      )
+        throw err;
       if (!firstUpstreamError) firstUpstreamError = err;
       // If neither Step 1 nor Step 2 succeeded AND Step 4 also failed, surface
       // the upstream error honestly rather than returning an unimproved scan.
@@ -1014,6 +1260,7 @@ export async function runStudioPipeline({
       grid: bestGrid,
       cols,
       rows,
+      editable,
       lowConfidenceCells: wb.lowConfidenceCells,
       focusWindows,
       watermarkRegions: mergedWatermarks,
@@ -1107,6 +1354,7 @@ export async function runStudioPipeline({
             signal: sub.signal,
           });
           const cleanPatch = sanitizeVisionPatch(rawPatch, {
+            rejectConflicts: true,
             cols,
             rows,
             allowedCodes:
@@ -1118,6 +1366,7 @@ export async function runStudioPipeline({
             rows,
             window: win,
             patches: cleanPatch.patches,
+            editable: guarded ? suspectMask : undefined,
             allowedPaletteIds: step5AllowedIds,
             manualEmptyCells: wb.effectiveEmptySeeds,
             manualAnchors,
@@ -1171,18 +1420,202 @@ export async function runStudioPipeline({
     throw firstUpstreamError;
   }
 
-  const finalGrid = enforceProtectedCells(bestGrid, {
-    baseGrid: baseGrid ?? wb.step3Grid,
-    cols,
-    rows,
-    manualEmptyCells,
-    manualAnchors,
-  });
+  let finalGrid = protect(bestGrid);
 
   const lockedCellSet = new Set(manualEmptyCells);
   for (const a of manualAnchors) {
     lockedCellSet.add(a.cellIndex);
   }
+
+  // Step 6: PatternReviewer side-by-side verification (with optional Round 2
+  // targeted closed-loop repair when maxReviewRounds === 2, hard-capped <= 2 rounds).
+  let reviewIssues;
+  let reviewRoundsUsed = 0;
+  if (reviewEnabled) {
+    const started = performance.now();
+    const budgetMs = Math.min(
+      timeBudgets.reviewMs ?? 18_000,
+      budgets.totalMs - (started - tPipelineStart) - 1_000,
+    );
+    const reportReview = (status, summary) =>
+      emitStep({
+        id: "review",
+        index: 6,
+        total: 6,
+        label: "原图对照复核",
+        status,
+        summary,
+        ms: Math.round(performance.now() - started),
+      });
+    if (
+      budgetMs < 3_000 ||
+      !step4Succeeded ||
+      (degraded && steps.at(-1)?.status === "degraded")
+    ) {
+      reportReview(
+        "skipped",
+        "前序服务受限或时间不足，已保留成稿，未额外调用复核",
+      );
+    } else {
+      signal?.throwIfAborted();
+      reportReview("running", "正在对照原照与最终图纸，标记待核对的位置");
+      const sub = makeChildTimeoutSignal(signal, budgetMs);
+      try {
+        reviewRoundsUsed = 1;
+        const raw = await provider.analyze({
+          apiKey,
+          model: resolvedVisionModel,
+          request,
+          signal: sub.signal,
+          prompt: reviewPrompt(cols, rows),
+          image: makeReviewImage(algo, decodedOrig, finalGrid, cols, rows),
+        });
+        sub.signal.throwIfAborted();
+        reviewIssues = parsePhotoReview(raw, cols, rows, lockedCellSet);
+
+        // Optional Round 2 closed-loop pass (strictly capped at <= 2 rounds total)
+        const actionable = reviewIssues.filter(
+          (it) =>
+            it.kind !== "alignment" &&
+            (!editable || editable[it.cellIndex]),
+        );
+        const remForRound2 =
+          budgets.totalMs - (performance.now() - tPipelineStart);
+        if (
+          maxReviewRounds >= 2 &&
+          reviewRoundsUsed < 2 &&
+          actionable.length > 0 &&
+          remForRound2 >= 6_000
+        ) {
+          reviewRoundsUsed = 2;
+          const seedCell = actionable[0].cellIndex;
+          const cx = (seedCell % cols) + 1;
+          const cy = Math.floor(seedCell / cols) + 1;
+          const wCols = Math.min(14, cols);
+          const wRows = Math.min(14, rows);
+          const win = {
+            colStart: Math.max(1, Math.min(cols - wCols + 1, cx - (wCols >> 1))),
+            rowStart: Math.max(1, Math.min(rows - wRows + 1, cy - (wRows >> 1))),
+            cols: wCols,
+            rows: wRows,
+            suspectCount: actionable.length,
+            coreCount: actionable.length,
+            reason: "复核二次定向修正",
+          };
+          const round2Mask = new Uint8Array(nCells);
+          for (const it of actionable) {
+            const ix = it.cellIndex % cols;
+            const iy = Math.floor(it.cellIndex / cols);
+            for (let dy = -1; dy <= 1; dy++) {
+              for (let dx = -1; dx <= 1; dx++) {
+                const nx = ix + dx,
+                  ny = iy + dy;
+                if (nx >= 0 && nx < cols && ny >= 0 && ny < rows) {
+                  const ni = ny * cols + nx;
+                  if (!lockedCellSet.has(ni) && (!editable || editable[ni])) {
+                    round2Mask[ni] = 1;
+                  }
+                }
+              }
+            }
+          }
+          const r2AllowedIds =
+            allowedPaletteIds && allowedPaletteIds.length > 0
+              ? allowedPaletteIds
+              : confirmedPaletteIds;
+          const r2PaletteMeta = r2AllowedIds
+            .map((id) => ({ code: paletteCodes[id], hex: paletteHex[id] }))
+            .filter((p) => p.code);
+          const r2AllowedCodes = r2PaletteMeta.map((p) => p.code);
+          const comp = algo.renderMicroTileCompositeRgba({
+            alignedRgba: wb.alignedRgba,
+            alignedWidth: wb.alignedWidth,
+            alignedHeight: wb.alignedHeight,
+            grid: finalGrid,
+            cols,
+            rows,
+            window: win,
+            suspectMask: round2Mask,
+            symmetry: { kind: triage.symmetry, axis: triage.symmetryAxis },
+            confirmedPaletteIds: r2AllowedIds,
+          });
+          const rawPatch2 = await provider.analyze({
+            apiKey,
+            model: resolvedVisionModel,
+            prompt: buildMicroTilePrompt({
+              scanKind,
+              window: win,
+              allowedPalette: r2PaletteMeta,
+              hasMirrorRef: triage.symmetry === "bilateral_x",
+            }),
+            image: {
+              bytes: encodePngRgba(comp.rgba, comp.width, comp.height),
+              mime: "image/png",
+            },
+            request,
+            signal: sub.signal,
+          });
+          const cleanPatch2 = sanitizeVisionPatch(rawPatch2, {
+            rejectConflicts: true,
+            cols,
+            rows,
+            allowedCodes: r2AllowedCodes.length ? r2AllowedCodes : undefined,
+          });
+          const r2Applied = algo.applyMicroTilePatches({
+            baseGrid: finalGrid,
+            cols,
+            rows,
+            window: win,
+            patches: cleanPatch2.patches,
+            editable: round2Mask,
+            allowedPaletteIds: r2AllowedIds,
+            manualEmptyCells: wb.effectiveEmptySeeds,
+            manualAnchors,
+          });
+          finalGrid = protect(r2Applied.grid);
+          microPatchedCells += r2Applied.appliedCount;
+
+          // Final Reviewer pass within Round 2 to collect residual uncertain cells
+          const raw2 = await provider.analyze({
+            apiKey,
+            model: resolvedVisionModel,
+            request,
+            signal: sub.signal,
+            prompt: reviewPrompt(cols, rows),
+            image: makeReviewImage(algo, decodedOrig, finalGrid, cols, rows),
+          });
+          reviewIssues = parsePhotoReview(raw2, cols, rows, lockedCellSet);
+        }
+
+        // Merge any PatternCorrector uncertainCells into reviewIssues without exceeding 24
+        for (const uc of correctorUncertainCells) {
+          const ci = (uc.row - 1) * cols + uc.col - 1;
+          if (
+            !lockedCellSet.has(ci) &&
+            reviewIssues.length < 24 &&
+            !reviewIssues.some((r) => r.cellIndex === ci)
+          ) {
+            reviewIssues.push({ cellIndex: ci, kind: "occluded" });
+          }
+        }
+        reportReview(
+          "done",
+          reviewRoundsUsed >= 2
+            ? `完成 2 轮闭环修正，剩余 ${reviewIssues.length} 处待核对位置`
+            : `标出 ${reviewIssues.length} 处待核对位置，未修改成稿`,
+        );
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        degraded = true;
+        const message = "原图复核未完成，已保留还原结果";
+        partialWarning = [partialWarning, message].filter(Boolean).join("；");
+        reportReview("degraded", message);
+      } finally {
+        sub.cleanup();
+      }
+    }
+  }
+
   const finalClusters = syncClustersWithFinalGrid(
     bestClusters,
     finalGrid,
@@ -1213,9 +1646,15 @@ export async function runStudioPipeline({
   if (microPatchedCells > 0) {
     reportParts.push(`微距精修 ${microPatchedCells} 格细节`);
   }
-  const summary = reportParts.length
-    ? "已" + reportParts.join("、")
-    : `已完成 ${finalClusters.length} 簇同屏比色核验（共 ${finalPaletteIds.length} 色）`;
+  const changed = finalGrid.reduce(
+    (n, id, i) => n + Number(id !== originForScore[i]),
+    0,
+  );
+  const summary = guarded
+    ? `局部精修实际调整 ${changed} 格，范围外保留原稿`
+    : reportParts.length
+      ? "已" + reportParts.join("、")
+      : `已完成 ${finalClusters.length} 簇同屏比色核验（共 ${finalPaletteIds.length} 色）`;
 
   return {
     type: "result",
@@ -1225,6 +1664,14 @@ export async function runStudioPipeline({
     cols,
     rows,
     grid: finalGrid,
+    reviewIssues,
+    reviewRoundsUsed,
+    lowConfidenceCells: wb.lowConfidenceCells.filter(
+      (i) =>
+        !lockedCellSet.has(i) &&
+        (!editable || editable[i]) &&
+        finalGrid[i] === wb.step3Grid[i],
+    ),
     confirmedPaletteIds: finalPaletteIds,
     clusters: finalClusters,
     analysis: {
@@ -1244,6 +1691,7 @@ export async function runStudioPipeline({
       mergedClusterGroups,
       recoloredClusters,
       microPatchedCells,
+      reviewRoundsUsed,
       scoreBefore,
       scoreAfter,
     },

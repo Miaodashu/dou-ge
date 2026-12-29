@@ -153,7 +153,10 @@ export type FocusWindowSpec = {
 export type ClusterDecisionsInput = {
   emptyClusterIds?: readonly number[];
   merges?: readonly ClusterMergeSpec[];
+  keepSeparate?: readonly (readonly [number, number])[];
   assignments?: readonly ClusterAssignSpec[];
+  repairCells?: readonly { col: number; row: number; mardCode: string | null }[];
+  uncertainCells?: readonly { col: number; row: number; reason?: string }[];
   focusWindows?: readonly FocusWindowSpec[];
   note?: string;
 };
@@ -1821,9 +1824,11 @@ export function buildSuperpixelWorkbench(
     }
   }
 
-  // Pass C: Cap cluster count to <= 28 (hard cap 32) without swallowing high-contrast accents
-  const TARGET_MAX_K = 28;
-  const HARD_MAX_K = 32;
+  // Pass C: Cap cluster count (up to 44/48 fine clusters on large boards >= 2500
+  // cells to preserve subtle celadon gradations; <= 28/32 on compact boards)
+  const isLargeBoard = cols * rows >= 2500;
+  const TARGET_MAX_K = isLargeBoard ? 44 : 28;
+  const HARD_MAX_K = isLargeBoard ? 48 : 32;
   while (groups.length > TARGET_MAX_K) {
     // Pick smallest mergeable group (prefer non-accents; only merge accents if > HARD_MAX_K)
     let smallIdx = -1;
@@ -1983,6 +1988,7 @@ export function applyClusterDecisions(
     maxColors?: number;
     manualEmptyCells?: readonly number[];
     manualAnchors?: readonly ProtectedAnchor[];
+    repairableMask?: Uint8Array;
   } = {},
 ): ApplyClusterDecisionsResult {
   const { cols, rows, clusters } = workbench;
@@ -2063,32 +2069,58 @@ export function applyClusterDecisions(
     }
   }
 
+  const keepApartPairs = new Set<string>();
+  for (const pair of decisions.keepSeparate ?? []) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const a = Number(pair[0]),
+      b = Number(pair[1]);
+    if (Number.isInteger(a) && Number.isInteger(b) && a !== b) {
+      keepApartPairs.add(a < b ? `${a}:${b}` : `${b}:${a}`);
+    }
+  }
+  const isKeptSeparate = (a: number, b: number) =>
+    keepApartPairs.has(a < b ? `${a}:${b}` : `${b}:${a}`);
+
   const consumedInMerge = new Set<number>();
   const mergedGroups: { memberIds: number[]; pid: number }[] = [];
+  const MAX_MERGE_PAIR_DE00 = 28;
 
   for (const m of decisions.merges ?? []) {
     if (!m || !Array.isArray(m.clusterIds)) continue;
     const pid = resolveAllowedPid(m.mardCode);
     if (pid < 0) continue;
     const validMembers: number[] = [];
+    let anchorCie: [number, number, number] | null = null;
     for (const rawId of m.clusterIds) {
       const cid = Number(rawId);
       const cl = byId.get(cid);
       if (!cl || clearedSet.has(cid) || consumedInMerge.has(cid)) continue;
-      if (canAssignPid(cl, pid)) {
+      if (validMembers.some((prev) => isKeptSeparate(prev, cid))) {
+        blockedInversionClusterIds.push(cid);
+        continue;
+      }
+      const clCie = rgbToCieLab(
+        cl.calibratedRgb[0],
+        cl.calibratedRgb[1],
+        cl.calibratedRgb[2],
+      );
+      const pairTooFar =
+        anchorCie !== null &&
+        cl.inIgnoreOrWatermark < 0.35 &&
+        ciede2000Lab(anchorCie, clCie) > MAX_MERGE_PAIR_DE00;
+      if (!pairTooFar && canAssignPid(cl, pid)) {
         validMembers.push(cid);
+        if (!anchorCie) anchorCie = clCie;
       } else {
         blockedInversionClusterIds.push(cid);
       }
     }
-    if (validMembers.length >= 1) {
+    if (validMembers.length >= 2) {
       for (const cid of validMembers) {
         consumedInMerge.add(cid);
         finalPidByCluster.set(cid, pid);
       }
-      if (validMembers.length >= 2) {
-        mergedGroups.push({ memberIds: validMembers, pid });
-      }
+      mergedGroups.push({ memberIds: validMembers, pid });
     }
   }
 
@@ -2104,6 +2136,27 @@ export function applyClusterDecisions(
     const cl = byId.get(cid)!;
     if (pid !== cl.initialPaletteId) recoloredClusterCount++;
     for (const idx of cl.cellIndices) nextGrid[idx] = pid;
+  }
+
+  // Optional bounded watermark / occlusion cell repairs from PatternCorrector
+  if (Array.isArray(decisions.repairCells) && decisions.repairCells.length > 0) {
+    const mask = guardOptions.repairableMask;
+    for (const rc of decisions.repairCells.slice(0, 256)) {
+      if (!rc || !Number.isInteger(rc.col) || !Number.isInteger(rc.row)) continue;
+      if (rc.col < 1 || rc.col > cols || rc.row < 1 || rc.row > rows) continue;
+      const idx = (rc.row - 1) * cols + (rc.col - 1);
+      if (mask && !mask[idx]) continue;
+      const raw =
+        rc.mardCode === null || rc.mardCode === undefined
+          ? "EMPTY"
+          : String(rc.mardCode).trim().toUpperCase();
+      if (raw === "" || raw === "EMPTY" || raw === "NONE" || raw === "-1") {
+        nextGrid[idx] = -1;
+      } else {
+        const pid = resolveAllowedPid(raw);
+        if (pid >= 0) nextGrid[idx] = pid;
+      }
+    }
   }
 
   const manualEmptyAll = [
@@ -2196,6 +2249,7 @@ export function applyClusterDecisions(
 // Step 5: Micro-Tile <= 14x14 Window Selector & Multi-Pane Zoomed Renderer
 // ---------------------------------------------------------------------------
 export function selectMicroTileWindows(input: {
+  editable?: Uint8Array;
   grid: readonly number[];
   cols: number;
   rows: number;
@@ -2227,6 +2281,11 @@ export function selectMicroTileWindows(input: {
     bufferRadius: 1,
   });
 
+  if (input.editable) {
+    for (let i = 0; i < suspect.mask.length; i++) {
+      if (!input.editable[i]) suspect.mask[i] = 0;
+    }
+  }
   if (maxWindows === 0) {
     return { windows: [], suspectMask: suspect.mask };
   }
@@ -2253,7 +2312,7 @@ export function selectMicroTileWindows(input: {
       for (let x = xStart; x < xStart + bw; x++) {
         const idx = y * cols + x;
         if (suspect.mask[idx]) sus++;
-        if (coreSet.has(idx)) core++;
+        if (suspect.mask[idx] && coreSet.has(idx)) core++;
       }
     }
     const minSuspects = vlmBonus > 0 ? 1 : 2;
@@ -2282,18 +2341,17 @@ export function selectMicroTileWindows(input: {
     );
   }
 
-  // Sliding 12x12 scan for remaining core suspect hotspots
+  // Sliding 12x12 scan for remaining core suspect hotspots (including last strip)
   const slideW = Math.min(12, maxSide, cols);
   const slideH = Math.min(12, maxSide, rows);
   const stepX = Math.max(2, Math.floor(slideW / 2));
   const stepY = Math.max(2, Math.floor(slideH / 2));
-  for (let y = 0; y <= rows - slideH; y += stepY) {
-    for (let x = 0; x <= cols - slideW; x += stepX) {
+  for (let y = 0; ; y = Math.min(rows - slideH, y + stepY)) {
+    for (let x = 0; ; x = Math.min(cols - slideW, x + stepX)) {
       evalBox(x, y, slideW, slideH, "高不确定度细节切片", 0);
+      if (x === cols - slideW) break;
     }
-  }
-  if (rows > slideH || cols > slideW) {
-    evalBox(cols - slideW, rows - slideH, slideW, slideH, "边缘细节切片", 0);
+    if (y === rows - slideH) break;
   }
 
   cands.sort((a, b) => b.score - a.score);
@@ -2626,6 +2684,7 @@ export function renderMicroTileCompositeRgba(input: {
 }
 
 export function applyMicroTilePatches(input: {
+  editable?: Uint8Array;
   baseGrid: readonly number[];
   cols: number;
   rows: number;
@@ -2657,6 +2716,7 @@ export function applyMicroTilePatches(input: {
     if (p.col < cMin || p.col > cMax || p.row < rMin || p.row > rMax) continue;
     if (p.col < 1 || p.col > cols || p.row < 1 || p.row > rows) continue;
     const idx = (p.row - 1) * cols + (p.col - 1);
+    if (input.editable && !input.editable[idx]) continue;
     const rawCode =
       p.mardCode === null || p.mardCode === undefined
         ? "EMPTY"

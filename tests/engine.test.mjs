@@ -734,3 +734,105 @@ test("minBeads consolidates rare midtone confetti and dither interleaves smooth 
   assert.ok(new Set(ditheredGrad).size <= 2);
   assert.notDeepEqual(ditheredGrad, flatGrad);
 });
+
+test("P0-1 regression: allowed extended palette indices 256..290 (R13, R17, R22, Y1, ZG8) survive Mode 0..9 without Uint8Array truncation, black collapse, holes, or vote pollution", () => {
+  const entries291 = JSON.parse(
+    readFileSync("src/assets/palette-mard-291.json", "utf8"),
+  );
+  const idxOf = (code) => entries291.findIndex((e) => e.code === code);
+  const rgbOf = (id) =>
+    entries291[id].hex.match(/[0-9a-f]{2}/gi).map((x) => parseInt(x, 16));
+
+  const a1 = idxOf("A1"); // 0
+  const h7 = idxOf("H7"); // 189
+  const extTargets = [
+    idxOf("R13"), // 261
+    idxOf("R17"), // 265
+    idxOf("R22"), // 270
+    idxOf("Y1"), // 278
+    idxOf("ZG8"), // 290
+  ];
+  for (const extId of extTargets) {
+    assert.ok(extId >= 256 && extId <= 290, `expected >=256, got ${extId}`);
+  }
+
+  // Test each >=256 extended color on an 8x4 board (left half A1, right half extId) across Mode 0..9
+  const w = 8,
+    h = 4;
+  for (const extId of extTargets) {
+    const leftRgb = rgbOf(a1);
+    const rightRgb = rgbOf(extId);
+    const detail = new Uint8ClampedArray(w * h * 16 * 16 * 4);
+    for (let cy = 0; cy < h; cy++) {
+      for (let cx = 0; cx < w; cx++) {
+        const rgb = cx < 4 ? leftRgb : rightRgb;
+        for (let py = 0; py < 16; py++) {
+          for (let px = 0; px < 16; px++) {
+            detail.set(
+              [...rgb, 255],
+              ((cy * 16 + py) * w * 16 + cx * 16 + px) * 4,
+            );
+          }
+        }
+      }
+    }
+    const pixels = new Uint8ClampedArray(w * h * 6 * 6 * 4);
+    for (let cy = 0; cy < h; cy++) {
+      for (let cx = 0; cx < w; cx++) {
+        const rgb = cx < 4 ? leftRgb : rightRgb;
+        for (let py = 0; py < 6; py++) {
+          for (let px = 0; px < 6; px++) {
+            pixels.set(
+              [...rgb, 255],
+              ((cy * 6 + py) * w * 6 + cx * 6 + px) * 4,
+            );
+          }
+        }
+      }
+    }
+
+    const allowed = [a1, h7, extId];
+    self.onmessage({
+      data: {
+        w,
+        h,
+        max: 8,
+        ink: 65,
+        remove: false,
+        mini: true,
+        allowed,
+        detail,
+        pixels,
+      },
+    });
+    const modes = self.result;
+    assert.equal(modes.length, 10, "mini:true must emit Mode 0..9");
+    for (let m = 0; m < 10; m++) {
+      const g = modes[m];
+      assert.equal(g.length, w * h);
+      // Every cell must be occupied (no -1 holes) and strictly within allowed
+      assert.ok(
+        g.every((id) => allowed.includes(id)),
+        `Mode ${m} for extId=${extId} produced illegal/hole cell: ${JSON.stringify(g)}`,
+      );
+      // Right-half interior cells (cx = 5, 6, 7) must be extId (never collapsed to H7=189 or polluted!)
+      for (let cy = 0; cy < h; cy++) {
+        for (let cx = 5; cx < w; cx++) {
+          assert.equal(
+            g[cy * w + cx],
+            extId,
+            `Mode ${m} right-half cell (${cx},${cy}) collapsed to ${g[cy * w + cx]} instead of ${extId}`,
+          );
+        }
+        // Left-half interior cells (cx = 0, 1, 2) must stay A1 (no leftover vote pollution from extId!)
+        for (let cx = 0; cx < 3; cx++) {
+          assert.equal(
+            g[cy * w + cx],
+            a1,
+            `Mode ${m} left-half cell (${cx},${cy}) polluted to ${g[cy * w + cx]} instead of ${a1}`,
+          );
+        }
+      }
+    }
+  }
+});

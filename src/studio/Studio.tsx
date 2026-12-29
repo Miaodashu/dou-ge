@@ -20,7 +20,12 @@ import {
   ChevronRight,
   ScanLine,
 } from "lucide-react";
-import { codes, stats } from "../render/render";
+import {
+  CATALOG_MARD_221,
+  CATALOG_MARD_291,
+  CORE_PALETTE_COUNT,
+} from "../algorithm/color";
+import { codes, colorNamesZh, stats } from "../render/render";
 import {
   type Work,
   type DB,
@@ -283,8 +288,13 @@ export function Studio() {
         .toLowerCase()
         .includes(q.toLowerCase()) &&
       (!size || size === v.cfg.w + "×" + v.cfg.h) &&
-      (!color ||
-        stats(v.grid).some(([id]) => codes[id] === color.toUpperCase())),
+      (!color.trim() ||
+        stats(v.grid).some(([id]) => {
+          const cq = color.trim();
+          return (
+            codes[id] === cq.toUpperCase() || colorNamesZh[id]?.includes(cq)
+          );
+        })),
   );
   const library = (f = "全部") => {
     H(f);
@@ -370,6 +380,14 @@ export function Studio() {
               <Follow {...desk} />
             )}
           </div>
+          {!!p.scanFlags?.length && (
+            <p className="scan-hint" role="status">
+              实拍待核 {p.scanFlags.length} 格 · AI 遮挡{" "}
+              {p.scanFlags.filter((f) => f.source === "ai-occluded").length} 格
+              · 本机补色{" "}
+              {p.scanFlags.filter((f) => f.source === "inferred").length} 格
+            </p>
+          )}
           {output && (
             <Output p={p} db={db} update={save} close={() => O(false)} />
           )}
@@ -672,7 +690,8 @@ export function Studio() {
                         ))}
                       </select>
                       <input
-                        placeholder="按色号筛选"
+                        aria-label="按色号或色名筛选"
+                        placeholder="按色号或中文色名筛选"
                         value={color}
                         onChange={(e) => C(e.target.value)}
                       />
@@ -827,6 +846,13 @@ export function Studio() {
                     "实拍还原",
                   );
             if (spec !== work.spec) work.ready = [];
+            work.catalogVersion =
+              saveOptions?.catalogVersion ??
+              (grid.some((id) => id >= CORE_PALETTE_COUNT)
+                ? CATALOG_MARD_291
+                : CATALOG_MARD_221);
+            work.scanFlags = saveOptions?.scanFlags;
+            work.scanOcclusion = saveOptions?.occluded === true;
             work.ref = warped ?? work.ref;
             work.layer = {
               ...layer(),

@@ -289,7 +289,13 @@ export type PipelineStepStatus =
   | "degraded";
 
 export type PipelineStepState = {
-  id: "triage" | "cleanse" | "workbench" | "palette_unify" | "micro_repair";
+  id:
+    | "triage"
+    | "cleanse"
+    | "workbench"
+    | "palette_unify"
+    | "micro_repair"
+    | "review";
   index: number;
   total: number;
   label: string;
@@ -309,7 +315,15 @@ export type PipelineClusterItem = {
   mergedFrom: number[];
 };
 
+export type ReviewIssue = {
+  cellIndex: number;
+  kind: "color" | "missing" | "extra" | "occluded" | "alignment";
+};
+
 export type PipelineResultDoc = {
+  reviewIssues?: ReviewIssue[];
+  reviewRoundsUsed?: number;
+  lowConfidenceCells?: number[];
   type?: "result";
   ok: boolean;
   degraded: boolean;

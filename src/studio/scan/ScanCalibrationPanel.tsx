@@ -1,5 +1,5 @@
 import type { Dispatch, SetStateAction } from "react";
-import { paletteCodes } from "../../algorithm/color";
+import { paletteCodes, paletteNamesZh } from "../../algorithm/color";
 import type { PickMode } from "./ScanReviewGrid";
 import type { Region } from "./scan-geometry";
 
@@ -84,6 +84,15 @@ export function ScanCalibrationPanel({
             点格改色 {anchorColor}
             {manualPaintCount ? `（${manualPaintCount}）` : ""}
           </button>
+          <button
+            type="button"
+            aria-pressed={pickMode === "sample_ref"}
+            onClick={() =>
+              setPickMode(pickMode === "sample_ref" ? "none" : "sample_ref")
+            }
+          >
+            吸参考图取色
+          </button>
           <label className="scan-anchor-pick">
             <span>色号</span>
             <select
@@ -96,9 +105,9 @@ export function ScanCalibrationPanel({
                 }
               }}
             >
-              {paletteCodes.map((code) => (
+              {paletteCodes.map((code, idx) => (
                 <option key={code} value={code}>
-                  {code}
+                  {code} {paletteNamesZh[idx]}
                 </option>
               ))}
             </select>

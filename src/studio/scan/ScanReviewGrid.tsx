@@ -8,12 +8,14 @@ export type PickMode =
   | "paint_cell"
   | "calibrate_empty"
   | "calibrate_color"
+  | "sample_ref"
   | "inpaint";
 
 export function ScanReviewGrid({
   previewCells,
   cols,
   rows,
+  reviewCell,
   lowConfidenceCells,
   diffCells,
   emptySeeds,
@@ -25,6 +27,7 @@ export function ScanReviewGrid({
   previewCells: number[];
   cols: number;
   rows: number;
+  reviewCell?: number;
   lowConfidenceCells?: number[];
   diffCells?: number[];
   emptySeeds: number[];
@@ -47,7 +50,8 @@ export function ScanReviewGrid({
     pickMode === "erase_cell" ||
     pickMode === "paint_cell" ||
     pickMode === "calibrate_empty" ||
-    pickMode === "calibrate_color";
+    pickMode === "calibrate_color" ||
+    pickMode === "sample_ref";
   return (
     <div
       className="scan-grid"
@@ -81,6 +85,7 @@ export function ScanReviewGrid({
           <span
             key={i}
             className={cls || undefined}
+            data-review={i === reviewCell ? "true" : undefined}
             data-seed={seed ? "true" : undefined}
             data-anchor={anchor ? "true" : undefined}
             data-diff={diff ? "true" : undefined}

@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  createProviderRegistry,
+  parseFirstValidJsonObject,
+  parseFirstValidPatchPayload,
+  sanitizeVisionPatch,
+} from "../server/providers.mjs";
+import {
+  runStudioPipeline,
+  sanitizeClusterDecisions,
+} from "../server/pipeline.mjs";
+import { parsePhotoReview } from "../server/pipeline-review.mjs";
+import {
   cpSync,
   existsSync,
   mkdirSync,
@@ -409,6 +420,10 @@ test("AC-01: isolated temp directory WITHOUT node_modules or src/algorithm runs 
     path.join(isoDir, "src", "assets", "palette.json"),
   );
   cpSync(
+    path.join(REPO_ROOT, "src", "assets", "palette-mard-291.json"),
+    path.join(isoDir, "src", "assets", "palette-mard-291.json"),
+  );
+  cpSync(
     path.join(REPO_ROOT, "package.json"),
     path.join(isoDir, "package.json"),
   );
@@ -517,5 +532,254 @@ test("AC-01: isolated temp directory WITHOUT node_modules or src/algorithm runs 
     child.status,
     0,
     `Isolated prod run failed:\nSTDOUT: ${child.stdout}\nSTDERR: ${child.stderr}`,
+  );
+});
+
+test("AC-04: PatternCorrector supports mergeColorGroups/keepSeparate/replaceColors(291)/repairCells guards, and PatternReviewer caps closed-loop at <=2 rounds", async () => {
+  // 1) Unit test sanitizeClusterDecisions with PatternCorrector dialect + MARD-291 codes
+  const parsed = sanitizeClusterDecisions(
+    JSON.stringify({
+      mergeColorGroups: [
+        { groupIds: [1, 2, 3], mardCode: "C22", reason: "盘沿跨光影统一" },
+      ],
+      keepSeparate: [[4, 5]],
+      replaceColors: [
+        { groupId: 4, mardCode: "R17" },
+        { groupId: 5, mardCode: "R22" },
+        { groupId: 6, mardCode: "ZZ99" }, // fake code stripped
+      ],
+      repairCells: [
+        { col: 4, row: 5, mardCode: "R13" },
+        { col: 999, row: 1, mardCode: "H7" }, // OOB stripped
+      ],
+      uncertainCells: [{ col: 6, row: 6, reason: "反光边缘" }],
+    }),
+    { maxClusterId: 48, cols: 16, rows: 16 },
+  );
+  assert.deepEqual(parsed.merges, [
+    { clusterIds: [1, 2, 3], mardCode: "C22", reason: "盘沿跨光影统一" },
+  ]);
+  assert.deepEqual(parsed.keepSeparate, [[4, 5]]);
+  assert.deepEqual(parsed.assignments, [
+    { clusterId: 4, mardCode: "R17" },
+    { clusterId: 5, mardCode: "R22" },
+  ]);
+  assert.deepEqual(parsed.repairCells, [{ col: 4, row: 5, mardCode: "R13" }]);
+  assert.equal(parsed.uncertainCells.length, 1);
+
+  // 2) Full 3-module pipeline test: ImageAnalyzer -> PatternCorrector -> PatternReviewer (<=2 rounds cap + manual lock immutability)
+  const photo = makeBoardPngDataUrl();
+  const algo = await loadPipelineAlgorithm();
+  const paletteCodes = algo.paletteCodes;
+  const h7 = paletteCodes.indexOf("H7");
+  const r17 = paletteCodes.indexOf("R17");
+  assert.ok(r17 >= 221, "pipeline algorithm bundle must include MARD-291 R17");
+
+  let reviewerCalls = 0;
+  let microCalls = 0;
+  const provider = {
+    visionOnly: true,
+    capabilities: () => ({ imageGenerate: false }),
+    async analyze({ prompt }) {
+      if (prompt.includes("场景诊断专家")) {
+        return JSON.stringify({
+          subjectSummary: "青瓷盘东坡肉",
+          backgroundType: "pegboard",
+          watermarkBoxes: [{ rowStart: 6, rowEnd: 8, colStart: 3, colEnd: 7 }],
+          estimatedCols: 10,
+          estimatedRows: 10,
+        });
+      }
+      if (prompt.includes("PatternCorrector") || prompt.includes("同屏比色定号")) {
+        return JSON.stringify({
+          mergeColorGroups: [{ groupIds: [1, 2], mardCode: "C22", reason: "盘沿合簇" }],
+          keepSeparate: [[1, 3]],
+          replaceColors: [{ groupId: 1, mardCode: "C22" }],
+          // Attempt to repair cell (5,7) inside watermark AND cell (10,10) outside watermark
+          repairCells: [
+            { col: 5, row: 7, mardCode: "C1" },
+            { col: 10, row: 10, mardCode: "R17" },
+          ],
+          focusWindows: [],
+        });
+      }
+      if (prompt.includes("拼豆成稿复核")) {
+        reviewerCalls++;
+        // Round 1 flags an occluded cell at (4,7); Round 2 still flags (5,7) -> pipeline MUST stop at round 2!
+        return JSON.stringify({
+          issues:
+            reviewerCalls === 1
+              ? [
+                  { col: 4, row: 7, kind: "occluded" },
+                  { col: 1, row: 1, kind: "color" }, // locked cell 0 must be filtered out!
+                ]
+              : [{ col: 5, row: 7, kind: "occluded" }],
+        });
+      }
+      microCalls++;
+      return JSON.stringify({
+        patches: [
+          { col: 4, row: 7, mardCode: "R17" },
+          { col: 1, row: 1, mardCode: "F5" }, // attempts to overwrite manual empty cell 0!
+          { col: 2, row: 1, mardCode: "F5" }, // attempts to overwrite manual anchor cell 1!
+        ],
+      });
+    },
+  };
+
+  const baseGrid = Array(100).fill(paletteCodes.indexOf("C1"));
+  const result = await runStudioPipeline({
+    body: {
+      cols: 10,
+      rows: 10,
+      baseGrid,
+      allowedPaletteIds: algo.allPaletteIds,
+      reviewFinal: true,
+      maxReviewRounds: 2,
+      manualEmptyCells: [0],
+      manualAnchors: [{ cellIndex: 1, paletteId: h7 }],
+    },
+    warpedImg: { bytes: photo.png, mime: "image/png" },
+    apiKey: "mock",
+    provider,
+    resolvedVisionModel: "qwen3.7-plus",
+    signal: new AbortController().signal,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.reviewRoundsUsed, 2, "closed-loop Reviewer must cap strictly at 2 rounds");
+  assert.equal(reviewerCalls, 2);
+  assert.ok(microCalls >= 1);
+  // Manual empty seed [0] and manual anchor [1] are 100% immutable!
+  assert.equal(result.grid[0], -1);
+  assert.equal(result.grid[1], h7);
+  // Outside-watermark cell (10,10 -> index 99) was blocked by repairableMask!
+  assert.notEqual(result.grid[99], r17);
+  // Round-2 targeted repair inside Reviewer window updated cell (4,7 -> index 63) to R17!
+  assert.equal(result.grid[6 * 10 + 3], r17);
+  // Residual issue on (5,7 -> index 64) reported in reviewIssues while locked cell 0 is excluded!
+  assert.deepEqual(result.reviewIssues, [{ cellIndex: 6 * 10 + 4, kind: "occluded" }]);
+
+  // Verify parsePhotoReview unit rules directly
+  const parsedIssues = parsePhotoReview(
+    '{"issues":[{"col":1,"row":1,"kind":"color"},{"col":2,"row":2,"kind":"missing"}]}',
+    10,
+    10,
+    new Set([0]),
+  );
+  assert.deepEqual(parsedIssues, [{ cellIndex: 11, kind: "missing" }]);
+  assert.ok(sanitizeVisionPatch('{"patches":[{"col":1,"row":1,"mardCode":"R17"}]}', { cols: 8, rows: 8 }).patches.length === 1);
+});
+
+test("P1-1 & P2-1 regression: single-member residual merge cannot swallow keepSeparate/ΔE00-guarded B10, Volcengine sends thinking:disabled, and <think>[16, 47]</think> + fenced JSON parses cleanly", async () => {
+  const algo = await loadPipelineAlgorithm();
+  const { paletteCodes, paletteHex, paletteRgb, paletteOklab, applyClusterDecisions } = algo;
+  const b10 = paletteCodes.indexOf("B10");
+  const c22 = paletteCodes.indexOf("C22");
+
+  // [P1-1]: [B10, B10, C22, C22] with keepSeparate: [[1, 2]] and merges: [{ clusterIds: [1, 2], mardCode: "C22" }]
+  const wbMock = {
+    cols: 2,
+    rows: 2,
+    step3Grid: [b10, b10, c22, c22],
+    effectiveEmptySeeds: [],
+    clusters: [
+      {
+        clusterId: 1,
+        cellCount: 2,
+        touchBorder: false,
+        inIgnoreOrWatermark: 0,
+        isHighContrastAccent: false,
+        zone: "top",
+        sampleRgb: paletteRgb[b10],
+        sampleHex: paletteHex[b10],
+        calibratedRgb: paletteRgb[b10],
+        calibratedHex: paletteHex[b10],
+        calibratedLab: paletteOklab[b10],
+        initialPaletteId: b10,
+        initialCode: "B10",
+        topCandidates: [{ paletteId: b10, code: "B10", hex: paletteHex[b10], rgb: paletteRgb[b10], dist: 0 }],
+        cellIndices: [0, 1],
+      },
+      {
+        clusterId: 2,
+        cellCount: 2,
+        touchBorder: true,
+        inIgnoreOrWatermark: 0,
+        isHighContrastAccent: false,
+        zone: "bottom",
+        sampleRgb: paletteRgb[c22],
+        sampleHex: paletteHex[c22],
+        calibratedRgb: paletteRgb[c22],
+        calibratedHex: paletteHex[c22],
+        calibratedLab: paletteOklab[c22],
+        initialPaletteId: c22,
+        initialCode: "C22",
+        topCandidates: [{ paletteId: c22, code: "C22", hex: paletteHex[c22], rgb: paletteRgb[c22], dist: 0 }],
+        cellIndices: [2, 3],
+      },
+    ],
+  };
+
+  const outKeepSep = applyClusterDecisions(wbMock, {
+    keepSeparate: [[1, 2]],
+    merges: [{ clusterIds: [1, 2], mardCode: "C22" }],
+  });
+  assert.equal(outKeepSep.mergedGroupCount, 0);
+  assert.deepEqual(
+    outKeepSep.grid.map((id) => paletteCodes[id]),
+    ["B10", "B10", "C22", "C22"],
+    "B10 must 100% stay B10 when merge is blocked down to <2 members by keepSeparate!",
+  );
+
+  // [P2-1] Part A: <think>[16, 47] {row: 48} 分析中</think> + ```json ... ``` fenced block parsing
+  const thinkObjRaw = [
+    "<think>[16, 47] 水印坐标范围 {row: 48, badJson} 正在分析色簇</think>",
+    "下面是结果：",
+    "```json",
+    '{"merges":[{"clusterIds":[1,2],"mardCode":"C22"}],"assignments":[]}',
+    "```",
+  ].join("\n");
+  const objParsed = parseFirstValidJsonObject(thinkObjRaw);
+  assert.equal(objParsed.found, true);
+  assert.equal(objParsed.value.merges[0].mardCode, "C22");
+
+  const thinkPatchRaw = [
+    "<think>[16, 47] 先看遮挡区域 [1, 2, 3]</think>",
+    "```json",
+    '[{"col":3,"row":4,"mardCode":"R17"}]',
+    "```",
+  ].join("\n");
+  const patchParsed = parseFirstValidPatchPayload(thinkPatchRaw);
+  assert.equal(patchParsed.found, true);
+  const cleanPatch = sanitizeVisionPatch(thinkPatchRaw, { cols: 8, rows: 8 });
+  assert.deepEqual(cleanPatch.patches, [{ col: 3, row: 4, mardCode: "R17" }]);
+
+  // [P2-1] Part B: Volcengine Seed 1.6 / ep-* sends thinking: { type: "disabled" } first, and retries cleanly on 400
+  const volcBodies = [];
+  const registry = createProviderRegistry();
+  const volc = registry.get("Volcengine");
+  const mockReq = async (_url, init) => {
+    const b = JSON.parse(init.body);
+    volcBodies.push(b);
+    if (volcBodies.length === 1) {
+      return new Response('{"error":"unsupported parameter"}', { status: 400 });
+    }
+    return Response.json({
+      choices: [{ message: { content: thinkObjRaw } }],
+    });
+  };
+  const volcContent = await volc.analyze({
+    apiKey: "fake-ark-key",
+    model: "doubao-seed-1-6-vision-250815",
+    prompt: "test",
+    image: { bytes: Buffer.from([137, 80, 78, 71]), mime: "image/png" },
+    request: mockReq,
+  });
+  assert.deepEqual(volcBodies[0].thinking, { type: "disabled" });
+  assert.equal(volcBodies[1].thinking, undefined);
+  assert.equal(
+    sanitizeClusterDecisions(volcContent, { maxClusterId: 8, cols: 8, rows: 8 }).merges[0].mardCode,
+    "C22",
   );
 });

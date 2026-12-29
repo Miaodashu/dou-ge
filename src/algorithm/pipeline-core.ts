@@ -6,3 +6,5 @@ export * from "./board-scan-lighting";
 export * from "./board-scan-shared";
 export * from "./draft-repair";
 export * from "./board-scan-superpixel";
+export * from "./scan-swatches";
+export * from "./ref-picker";

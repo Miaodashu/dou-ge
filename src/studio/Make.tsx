@@ -7,9 +7,23 @@ import {
   Plus,
   Minus,
 } from "lucide-react";
+import {
+  CATALOG_MARD_221,
+  CATALOG_MARD_291,
+  CORE_PALETTE_COUNT,
+} from "../algorithm/color";
 import { hashGrid } from "../algorithm/quality";
 import { boardLayout, boardSource, overviewPlan, sliceTile } from "./make-tiles";
-import { codes, colors, stats, paint, nearWhite } from "../render/render";
+import { ChartExport } from "./print/ChartExport";
+import type { PrintCatalog } from "./print/chart";
+import {
+  codes,
+  colors,
+  colorNamesZh,
+  stats,
+  paint,
+  nearWhite,
+} from "../render/render";
 import {
   type Shared,
   type Desk,
@@ -148,7 +162,8 @@ export function Store({ db, write, notify }: Shared) {
               ))}
             </select>
             <input
-              placeholder="搜索色号或十六进制颜色"
+              aria-label="搜索豆仓色号"
+              placeholder="搜索色号、中文色名或十六进制"
               value={query}
               onChange={(e) => Q(e.target.value)}
             />
@@ -169,10 +184,12 @@ export function Store({ db, write, notify }: Shared) {
           <div className="stock5">
             {codes.map((code, i) => {
               const v = val(i);
+              const q = query.trim();
               if (
-                !(code + colors[i])
-                  .toLowerCase()
-                  .includes(query.trim().toLowerCase()) ||
+                (q &&
+                  !(code + " " + colors[i] + " " + (colorNamesZh[i] ?? ""))
+                    .toLowerCase()
+                    .includes(q.toLowerCase())) ||
                 (filter === "已有" && !(v > 0)) ||
                 (filter === "低库存" && !(v <= db.limit)) ||
                 (filter === "未盘点" && v !== undefined)
@@ -356,7 +373,8 @@ export function Prepare({ db, p, update, write, notify }: Desk) {
       </p>
       <div className="flow5">
         <input
-          placeholder="搜索色号"
+          aria-label="搜索备料色号"
+          placeholder="搜索色号或中文色名"
           value={query}
           onChange={(e) => Q(e.target.value)}
         />
@@ -399,7 +417,14 @@ export function Prepare({ db, p, update, write, notify }: Desk) {
           ))}
         </div>
         {rows
-          .filter((r) => codes[r.id].includes(query.trim().toUpperCase()))
+          .filter((r) => {
+            const q = query.trim();
+            if (!q) return true;
+            return (
+              codes[r.id].includes(q.toUpperCase()) ||
+              colorNamesZh[r.id]?.includes(q)
+            );
+          })
           .map(({ id, n, have, missing }) => (
             <button
               key={id}
@@ -697,16 +722,37 @@ export function exportBoardPlan(
 ) {
   return overviewPlan(boardLayout(w, h, bw, bh, parts), canvasW, canvasH);
 }
+const catalog291: PrintCatalog = {
+  label: CATALOG_MARD_291,
+  colors: codes.map((code, i) => ({
+    code,
+    hex: colors[i],
+    name: colorNamesZh[i],
+  })),
+};
+const catalog221: PrintCatalog = {
+  label: CATALOG_MARD_221,
+  colors: codes.slice(0, CORE_PALETTE_COUNT).map((code, i) => ({
+    code,
+    hex: colors[i],
+    name: colorNamesZh[i],
+  })),
+};
+
 export function Output({
   p,
   db,
   update,
   close,
+  printCatalog,
+  printNote,
 }: {
   p: Work;
   db: DB;
   update?: (next: Work) => void;
   close: () => void;
+  printCatalog?: PrintCatalog;
+  printNote?: string;
 }) {
   const [mirror, M] = useState(false),
     [original, O] = useState(false),
@@ -1036,6 +1082,52 @@ export function Output({
           )}
         </div>
         <div className="uxOutputSide5">
+          {(() => {
+            const usesExt = g.some((id) => id >= CORE_PALETTE_COUNT);
+            const activeCatalog =
+              printCatalog ??
+              (p.catalogVersion === CATALOG_MARD_221 && !usesExt
+                ? catalog221
+                : catalog291);
+            const catalogUnknown =
+              p.catalogVersion !== undefined &&
+              p.catalogVersion !== CATALOG_MARD_221 &&
+              p.catalogVersion !== CATALOG_MARD_291 &&
+              p.catalogVersion !== activeCatalog.label;
+            const autoNote =
+              printNote ??
+              (p.scanOcclusion && usesExt
+                ? "实拍含遮挡推断补色；P/Q/R/T/Y/ZG 扩展色为社区参考色值，请对照实物色卡取豆。"
+                : p.scanOcclusion
+                  ? "实拍含遮挡，补色为推断。请对照原照按色号取豆，屏幕色仅供参考。"
+                  : usesExt
+                    ? "含 MARD 291 扩展色（社区参考色值，未经实物光谱标定），备豆前请核对实物色卡。"
+                    : undefined);
+            return (
+              <>
+                <ChartExport
+                  input={{
+                    title:
+                      p.name +
+                      (original ? " · 原稿" : "") +
+                      (mirror ? " · 镜像" : ""),
+                    w,
+                    h,
+                    grid: g,
+                    catalog: activeCatalog,
+                    note: autoNote,
+                  }}
+                  filename={title}
+                  disabled={!has || catalogUnknown}
+                />
+                {catalogUnknown && (
+                  <p role="alert">
+                    找不到此作品的色卡版本，已暂停高清图纸导出。
+                  </p>
+                )}
+              </>
+            );
+          })()}
           <div className="uxExportSection5">
             <h3>完整全图导出（不切分）</h3>
             <div className="uxExportGrid5">

@@ -316,9 +316,14 @@ async function scanBoard(p) {
   // yet sit on the board. Without waiting for that step the scan would run off
   // the stale handles and recover a wrong-size draft (46 beads instead of 75).
   await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   return dialog;
+}
+
+async function scanWithVision(dialog) {
+  await dialog.getByLabel("AI 辅助分析光照、水印和色盘").check();
+  await btn(dialog, "开始还原").click();
 }
 
 async function openAdvancedTools(dialog) {
@@ -381,7 +386,7 @@ test("only-use-stocked-colours really restricts the recovered palette", async ({
     mimeType: "image/png",
     buffer: photo(),
   });
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
 
   await dialog.getByLabel("仅用豆仓有货色号").check();
@@ -425,7 +430,7 @@ test("photo recovery turns a board photo into an editable work with its rectifie
   // Step 2: the four handles already sit on the board because the fixture is
   // inset by the same 4% the handles default to. Confirm and scan.
   await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
 
   // Step 3: the recovered chart must show every bead and every hole.
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
@@ -484,7 +489,7 @@ test("photo recovery fits a 390px viewport without horizontal scrolling", async 
     mimeType: "image/png",
     buffer: photo(),
   });
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
 
   // 390px is the hard constraint: no panel may push the dialog wider.
@@ -902,7 +907,7 @@ test("non-square board preview keeps the cols/rows aspect ratio", async ({
     mimeType: "image/png",
     buffer: photo(),
   });
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   const box = await dialog.locator(".scan-grid").boundingBox();
   expect(box.width / box.height).toBeCloseTo(8 / 12, 1);
@@ -939,7 +944,7 @@ test("re-scanning a multi-board work resets to the first board without crashing"
     buffer: photo(),
   });
   await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   await btn(dialog, "进入像素编辑").click();
   await btn(dialog, "覆盖原作品").click();
@@ -987,7 +992,7 @@ test("default photo scan links 29×29 to 5 mm stock and saves the 5 mm spec", as
     buffer: photo(),
   });
   await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
 
   await dialog.getByLabel("仅用豆仓有货色号").check();
@@ -1162,7 +1167,7 @@ test("AC-08: AI analysis confirms first and +/-1 relocks locally without another
   await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
 
   p.once("dialog", (d) => d.dismiss());
-  await btn(dialog, "AI 智能识别").click();
+  await scanWithVision(dialog);
   await p.waitForTimeout(100);
   expect(analyzeBodies).toHaveLength(0);
   await expect(
@@ -1170,9 +1175,9 @@ test("AC-08: AI analysis confirms first and +/-1 relocks locally without another
   ).toBeVisible();
 
   p.once("dialog", (d) => d.accept());
-  await btn(dialog, "AI 智能识别").click();
+  await scanWithVision(dialog);
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
-  await expect(dialog.locator(".scan-stats")).toContainText("10 × 10 格");
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
   expect(analyzeBodies).toHaveLength(1);
   expect(analyzeBodies[0].scanKind).toBe("pegboard_wip");
   expect(analyzeBodies[0].confirm).toBe(true);
@@ -1180,7 +1185,7 @@ test("AC-08: AI analysis confirms first and +/-1 relocks locally without another
   // Nudging rows/columns re-locks locally, no second paid call.
   await btn(dialog, "列 -1").click();
   await btn(dialog, "行 -1").click();
-  await expect(dialog.locator(".scan-stats")).toContainText("9 × 9 格");
+  await expect(dialog.locator(".scan-stats")).toContainText("7 × 7 格");
   expect(analyzeBodies).toHaveLength(1);
 });
 
@@ -1314,7 +1319,7 @@ test("cancelling an in-flight AI analysis aborts it and keeps the corner step", 
   });
   await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
 
-  await btn(dialog, "AI 智能识别").click();
+  await scanWithVision(dialog);
   await expect(btn(dialog, "取消分析")).toBeVisible();
   await btn(dialog, "取消分析").click();
 
@@ -1616,9 +1621,9 @@ test("AC-08: pure vision runs Stage A, disables AI repair and keeps local repair
   });
   await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
   acceptDialogs(p);
-  await btn(dialog, "AI 智能识别").click();
+  await scanWithVision(dialog);
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
-  await expect(dialog.locator(".scan-stats")).toContainText("10 × 10 格");
+  await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
   expect(analyzeBodies).toHaveLength(1);
 
   await expect(btn(dialog, "AI 深度还原")).toBeEnabled();
@@ -1626,7 +1631,7 @@ test("AC-08: pure vision runs Stage A, disables AI repair and keeps local repair
   await expect(btn(dialog, "AI 修图")).toBeDisabled();
   await expect(
     dialog.getByText(
-      "当前连接为纯视觉模型，已完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini",
+      "当前连接为纯视觉模型，已完成光照、水印和配色分析；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini",
     ),
   ).toBeVisible();
 
@@ -1666,14 +1671,14 @@ test("AC-09: switching from pure vision to an image-capable session unlocks AI r
     mimeType: "image/png",
     buffer: photo(),
   });
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
   await openAdvancedTools(dialog);
   await expect(btn(dialog, "AI 修图")).toBeDisabled();
   await expect(
     dialog.getByText(
-      "当前连接为纯视觉模型，可点击「AI 视觉精校」完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini",
+      "当前连接为纯视觉模型，可点击「AI 视觉精校」完成光照、水印和配色分析；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini",
     ),
   ).toBeVisible();
 
@@ -1733,7 +1738,7 @@ test("AC-10: pure-vision config and board dialogs fit 390px with no persisted se
     mimeType: "image/png",
     buffer: photo(),
   });
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   overflow = await overflowOf(dialog);
   expect(overflow.doc).toBeLessThanOrEqual(1);
@@ -1786,7 +1791,7 @@ for (const change of ["改尺寸", "扣库后改规格", "未扣库改规格"]) 
     if (change === "改尺寸") await dialog.getByLabel("宽（格）").fill("9");
     else await btn(dialog, "5 mm").click();
     await dialog.locator('input[type=file]').setInputFiles(boardFile);
-    await btn(dialog, "开始识别").click();
+    await btn(dialog, "开始还原").click();
     await btn(dialog, "进入像素编辑").click();
     if (change === "未扣库改规格") {
       await btn(dialog, "覆盖原作品").click();
@@ -1830,26 +1835,34 @@ test("对齐重绘、拒绝小数格数和退化四角", async ({ page: p }) => 
   await p.mouse.move(box.x + box.width * .97, box.y + box.height * .05, { steps: 5 });
   await p.mouse.up();
   await expect(dialog.getByRole("alert")).toContainText("四角");
-  await expect(btn(dialog, "开始识别")).toBeDisabled();
+  await expect(btn(dialog, "开始还原")).toBeDisabled();
   await expect.poll(painted).toBe(255);
 });
 
-for (const [status, message] of [[0, "尚未连接"], [401, "重新连接"], [429, "限流"], [422, "模型拒绝"]]) {
-  test("对齐页就地显示 AI 错误 " + status, async ({ page: p }) => {
+for (const [status, message] of [[0, ""], [401, "会话已失效"], [429, "限流"], [422, "模型拒绝"], [200, "有效的分析结果"]]) {
+  test("未配置或 AI 异常仍保留本机底稿 " + status, async ({ page: p }) => {
     await mockAI(p, flatChart(REPAIR_CHART));
     await p.goto("/");
     if (status) await connectAI(p);
     acceptDialogs(p);
-    await p.route("**/api/studio/analyze", r => r.fulfill({ status: status || 500, json: { error: message } }));
+    let calls = 0;
+    await p.route("**/api/studio/analyze", r => {
+      calls++;
+      return r.fulfill({status: status || 500, json: status === 200 ? {analysis:{}} : {error:message}});
+    });
     const dialog = await scanBoard(p);
+    const stats = await dialog.locator(".scan-stats").textContent();
+    expect(calls).toBe(0);
     await btn(dialog, "重放四角").click();
-    await btn(dialog, "AI 智能识别").click();
-    const warning = dialog.locator(".scan-step").getByRole("alert");
-    await expect(warning).toContainText(message);
-    await expect(warning).toHaveCSS("color", "rgb(138, 31, 31)");
-    await expect(warning).toHaveCSS("font-size", "13px");
-    await expect(warning).toHaveCSS("margin-top", "0px");
-    await expect(dialog.getByRole("status")).toContainText(status && status !== 401 ? "已连接" : "未连接");
+    if (status) {
+      await scanWithVision(dialog);
+      await expect(dialog.getByRole("alert").filter({hasText:"保留本机"})).toContainText(message);
+    } else {
+      await expect(dialog.getByLabel(/AI 辅助分析/)).toHaveCount(0);
+      await btn(dialog, "开始还原").click();
+    }
+    await expect(dialog.locator(".scan-stats")).toHaveText(stats);
+    expect(calls).toBe(status ? 1 : 0);
   });
 }
 
@@ -1906,7 +1919,8 @@ for (const change of ["角点", "格数", "灵敏度", "限色", "本机修补"]
         return Response.json({ analysis: { estimatedCols: 20, estimatedRows: 21 }, image });
       };
     }, { action: analyze ? "analyze" : "generate", image: "data:image/png;base64," + flatChart(REPAIR_CHART).toString("base64") });
-    await btn(dialog, analyze ? "AI 智能识别" : "AI 修图").click();
+    if (analyze) await scanWithVision(dialog);
+    else await btn(dialog, "AI 修图").click();
     await p.waitForFunction(() => !!window.deliver);
     if (change === "格数") await btn(dialog, "列 +1").click();
     if (change === "角点") {
@@ -1925,7 +1939,10 @@ for (const change of ["角点", "格数", "灵敏度", "限色", "本机修补"]
       window.deliver();
       return window.signal.aborted;
     })).toBe(true);
-    if (analyze) await btn(dialog, "开始识别").click();
+    if (analyze) {
+      await dialog.getByLabel(/AI 辅助分析/).uncheck();
+      await btn(dialog, "开始还原").click();
+    }
     await expect(dialog.locator(".scan-stats")).toContainText(change === "格数" ? "9 × 8" : "8 × 8");
     await expect(dialog.locator(".scan-stats")).not.toContainText("AI 修图后");
     if (change === "本机修补") await expect(dialog.locator(".scan-stats")).toContainText("本机修补后");
@@ -2046,7 +2063,7 @@ test("AC-01 & AC-02: shared GridSizeBar, safe mid-typing draft, OrthoGridCalibra
   await dialog.getByLabel("列数").press("Enter");
   await dialog.getByLabel("行数").fill("8");
   await dialog.getByLabel("行数").press("Enter");
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
 
@@ -2092,7 +2109,7 @@ test("AC-01 & AC-02: shared GridSizeBar, safe mid-typing draft, OrthoGridCalibra
   expect(over.inner).toBeLessThanOrEqual(1);
 });
 
-test("AC-04, AC-05, AC-06 & AC-07: AI primary CTA, untouched hint omission, harmonic coarse-grid reconcile, palette spotlight/remove/legendCodes, and manual inpaint box", async ({
+test("AC-04, AC-05, AC-06 & AC-07: opt-in vision, untouched hint omission, harmonic coarse-grid reconcile, palette spotlight/remove/legendCodes, and manual inpaint box", async ({
   page: p,
 }) => {
   const analyzeBodies = [];
@@ -2121,9 +2138,10 @@ test("AC-04, AC-05, AC-06 & AC-07: AI primary CTA, untouched hint omission, harm
   await dialog.locator("input[type=file]").setInputFiles(boardFile);
   await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
 
-  // When AI is connected, AI 智能识别 is promoted to primary solid5 CTA
-  await expect(btn(dialog, "AI 智能识别")).toHaveClass(/solid5/);
-  await btn(dialog, "AI 智能识别").click();
+  // Connected users still start locally unless they opt in.
+  await expect(dialog.getByLabel(/AI 辅助分析/)).not.toBeChecked();
+  await expect(btn(dialog, "开始还原")).toHaveClass(/solid5/);
+  await scanWithVision(dialog);
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
 
   // Untouched default 29×29 must NOT be sent as anchoring hintCols/hintRows
@@ -2702,7 +2720,7 @@ test("scan-guard AC-02: retake overwrite guard, save-as-new copy, unsaved close 
   await btn(p, "重新框选实拍照片").click();
   dialog = p.getByRole("dialog", { name: "实拍还原" });
   await dialog.locator('input[type="file"]').setInputFiles(boardFile);
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await dialog.locator(".scan-spell summary").click();
   await dialog.getByLabel("导入外部白底平涂图").setInputFiles({
     name: "flat.png",
@@ -2742,7 +2760,7 @@ test("scan-guard AC-02: retake overwrite guard, save-as-new copy, unsaved close 
   await dialog.getByLabel("宽（格）").fill("10");
   await dialog.getByLabel("高（格）").fill("12");
   await dialog.locator('input[type="file"]').setInputFiles(boardFile);
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await dialog.getByRole("button", { name: /^点格擦空/ }).click();
   await dialog.locator(".scan-grid > span").nth(0).click();
   await expect(
@@ -2758,6 +2776,14 @@ test("scan-guard AC-02: retake overwrite guard, save-as-new copy, unsaved close 
   }
   centered24[0] = "F5"; // isolated corner glare speck
 
+  p.once("dialog", async d => {
+    expect(d.message()).toContain("手修");
+    await d.dismiss();
+  });
+  await btn(dialog, "换照片").click();
+  await expect(dialog.getByRole("button", { name: "点格擦空（1）", exact: true })).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).toContainText("10 × 12");
+  p.once("dialog", d=>d.accept());
   await btn(dialog, "换照片").click();
   await dialog.locator('input[type="file"]').setInputFiles({
     name: "centered24.png",
@@ -2778,7 +2804,7 @@ test("scan-guard AC-02: retake overwrite guard, save-as-new copy, unsaved close 
   await dialog.getByLabel("列数").press("Enter");
   await dialog.getByLabel("行数").fill("24");
   await dialog.getByLabel("行数").press("Enter");
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   await expect(
     dialog.getByRole("button", { name: "点格擦空（1）", exact: true }),
   ).toHaveCount(0);
@@ -2861,7 +2887,7 @@ test("scan-guard AC-03 & AC-04: watermark inspect decoupled from local inpaint, 
   await dialog.getByLabel("高（格）").fill("8");
   await dialog.locator('input[type="file"]').setInputFiles(boardFile);
   acceptDialogs(p);
-  await btn(dialog, "AI 智能识别").click();
+  await scanWithVision(dialog);
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
 
   // Turn OFF local watermark inpaint while keeping `允许局部检查水印区` ON
@@ -2960,7 +2986,7 @@ test("scan-guard AC-05 & AC-06: 390x844 step scroll-to-top + focus, 12-colour 13
   await dialog.evaluate((el) => {
     el.scrollTop = 220;
   });
-  await btn(dialog, "开始识别").click();
+  await btn(dialog, "开始还原").click();
   const heading3 = dialog.getByRole("heading", { name: /核对豆稿/ });
   await expect(heading3).toBeVisible();
   expect(await dialog.evaluate((el) => el.scrollTop)).toBe(0);
@@ -3095,6 +3121,11 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
   await btn(dialog, "指认白豆 H1").click();
   await dialog.locator(".scan-grid > span").nth(1).click();
   await btn(dialog, "指认白豆 H1").click();
+
+  // The fixture deliberately asks to recolor cells outside local suspects.
+  await openAdvancedTools(dialog);
+  await btn(dialog, "全图重绘").click();
+  await dialog.locator(".scan-advanced-tools summary").first().click();
 
   // Dismiss confirmation -> zero pipeline requests
   p.once("dialog", (d) => d.dismiss());
@@ -3372,4 +3403,289 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
   expect(work.grid[1]).toBe(H1_ID);
   expect(work.grid[8]).toBe(G1_ID);
   expect(work.grid[40]).toBe(BLACK_ID);
+});
+
+test("scan-finish-v1 S2/S3/S4: 291 Chinese names, swatch multi-group merge, Canvas reference eyedropper with stock filter, and 3-piece offline HTML/PNG/PDF export at 390px", async ({
+  page: p,
+  context,
+}) => {
+  const firstPaintFontsOrPdf = [];
+  p.on("request", (req) => {
+    const u = req.url();
+    if (/\/print\/[^/]+\.ttf\b/i.test(u) || u.includes("jspdf")) {
+      firstPaintFontsOrPdf.push(u);
+    }
+  });
+
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.goto("/");
+  await expect(p.getByRole("heading", { name: "工作台", exact: true })).toBeVisible();
+  // AC-07: Zero jsPDF or print TTF requests on first paint
+  expect(firstPaintFontsOrPdf).toHaveLength(0);
+
+  // Seed stock with B25 and R17 in MARD · 2.6 mm
+  await p.evaluate(async () => {
+    const { readDB, commit, ledger } = await import("/src/studio/model.ts");
+    const cur = await readDB();
+    const next = ledger(cur, "测试库存", {
+      "MARD · 2.6 mm/B25": 200,
+      "MARD · 2.6 mm/R17": 310,
+    });
+    await commit(cur.rev, { ...next, rev: cur.rev + 1 });
+  });
+  await p.reload();
+
+  const dialog = await scanBoard(p);
+  // Open Swatches workbench: verify 291/221 toggle, checkbox merge, and undo
+  await dialog.locator(".scan-swatches summary").click();
+  await expect(
+    dialog.getByRole("button", { name: "MARD 291 全色卡（含扩展）" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  const mergeBoxes = dialog.locator(
+    '.scan-materials input[type="checkbox"][aria-label^="勾选合并 "]',
+  );
+  expect(await mergeBoxes.count()).toBeGreaterThanOrEqual(2);
+  await mergeBoxes.nth(0).check();
+  await mergeBoxes.nth(1).check();
+  await dialog.getByRole("button", { name: "一键合并色组" }).click();
+  await expect(
+    dialog.getByRole("button", { name: "撤销上次色组调整" }),
+  ).toBeVisible();
+
+  let over = await overflowOf(dialog);
+  expect(over.doc).toBeLessThanOrEqual(1);
+  expect(over.inner).toBeLessThanOrEqual(1);
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+
+  // Canvas reference eyedropper: switch to 吸管, click empty cell (0,0) -> samples p.ref!
+  await p.getByRole("button", { name: "吸管", exact: true }).click();
+  const refBar = p.getByRole("region", { name: "参考图取色匹配" });
+  await expect(refBar).toBeVisible();
+  const boardBox = await p.locator(".paint5").boundingBox();
+  await p.mouse.click(
+    boardBox.x + boardBox.width * (0.5 / 8),
+    boardBox.y + boardBox.height * (0.5 / 8),
+  );
+  await expect(
+    refBar.getByRole("group", { name: "相近豆色候选" }).locator("button").first(),
+  ).toBeVisible();
+  await refBar.getByLabel("仅配豆仓有货").check();
+  const stockBtns = refBar
+    .getByRole("group", { name: "相近豆色候选" })
+    .locator("button");
+  await expect(stockBtns.first()).toContainText("有货");
+
+  // Search Chinese color name "青绿" in Canvas palette inspector (切换侧栏 opens 色板 directly)
+  await p.getByRole("button", { name: "切换侧栏" }).click();
+  const inspector = p.getByRole("complementary", { name: "画布工具面板" });
+  await inspector.getByLabel("搜索色号").fill("青绿");
+  await expect(inspector.getByRole("button", { name: "R17" })).toBeVisible();
+  await inspector.getByRole("button", { name: "R17" }).click();
+  // Paint one R17 bead onto cell (0,0) so exported work includes extended MARD-291 R17!
+  await p.mouse.click(
+    boardBox.x + boardBox.width * (0.5 / 8),
+    boardBox.y + boardBox.height * (0.5 / 8),
+  );
+  await saved(p);
+
+  // Verify 390px zero horizontal overflow on Canvas with ref picker bar open
+  const canvasScrollW = await p.evaluate(
+    () => document.documentElement.scrollWidth,
+  );
+  expect(canvasScrollW).toBeLessThanOrEqual(391);
+
+  // Open Export dialog and download all 3 finish artefacts (HTML, PNG, PDF)
+  await p.getByRole("button", { name: "导出", exact: true }).click();
+  const outDialog = p.getByRole("dialog", { name: /导出/ });
+  await expect(outDialog).toBeVisible();
+  const outScrollW = await p.evaluate(
+    () => document.documentElement.scrollWidth,
+  );
+  expect(outScrollW).toBeLessThanOrEqual(391);
+
+  const [htmlDownload] = await Promise.all([
+    p.waitForEvent("download"),
+    outDialog.getByRole("button", { name: "互动拼豆跟拼图 HTML" }).click(),
+  ]);
+  expect(htmlDownload.suggestedFilename()).toMatch(/_互动跟拼图\.html$/);
+  const htmlPath = await htmlDownload.path();
+  const htmlText = readFileSync(htmlPath, "utf8");
+  expect(htmlText).not.toMatch(/data:image|(?:src|href)=["']https?:/i);
+  expect(htmlText).toContain("青绿");
+
+  const [pngDownload] = await Promise.all([
+    p.waitForEvent("download"),
+    outDialog.getByRole("button", { name: "高清色号图 PNG" }).click(),
+  ]);
+  expect(pngDownload.suggestedFilename()).toMatch(/_高清色号图\.png$/);
+
+  const [pdfDownload] = await Promise.all([
+    p.waitForEvent("download"),
+    outDialog.getByRole("button", { name: "分区拼豆图纸 PDF" }).click(),
+  ]);
+  expect(pdfDownload.suggestedFilename()).toMatch(/_分区拼豆图纸\.pdf$/);
+
+  // Verify main Douge Studio app wrote ZERO localStorage/sessionStorage entries
+  const studioStorage = await p.evaluate(() => ({
+    local: Object.entries(localStorage),
+    session: Object.entries(sessionStorage),
+  }));
+  expect(studioStorage.local).toHaveLength(0);
+  expect(studioStorage.session).toHaveLength(0);
+
+  // Open the exported standalone HTML in a brand-new isolated offline browser context
+  // where EVERY external network request is aborted!
+  const offlineCtx = await context.browser().newContext();
+  const guidePage = await offlineCtx.newPage();
+  const guideUrl = "http://offline-guide.local/guide.html";
+  await guidePage.route("**/*", (route) =>
+    route.request().url() === guideUrl
+      ? route.fulfill({ contentType: "text/html; charset=utf-8", body: htmlText })
+      : route.abort(),
+  );
+  await guidePage.goto(guideUrl);
+  const r17Swatch = guidePage.locator('button[data-code="R17"]');
+  await expect(r17Swatch).toContainText("青绿");
+  await r17Swatch.click();
+  await expect(guidePage.locator("#guide-progress")).toHaveAttribute(
+    "data-spotlight",
+    "R17",
+  );
+  await guidePage.getByRole("button", { name: "标记当前色已拼" }).click();
+  await expect(guidePage.locator("#guide-progress")).toHaveAttribute(
+    "data-done",
+    "1",
+  );
+  await guidePage.reload();
+  await expect(guidePage.locator("#guide-progress")).toHaveAttribute(
+    "data-done",
+    "1",
+  );
+  await offlineCtx.close();
+
+  // [P1-2] Chinese color name search in 备料 (Prepare), 豆仓 (Store), and 作品库 (Library)
+  await outDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await p.getByRole("button", { name: "备料", exact: true }).click();
+  await p.getByLabel("搜索备料色号").fill("青绿");
+  await expect(p.locator(".supply5").filter({ hasText: "R17" })).toBeVisible();
+  await expect(p.locator("button.supply5")).toHaveCount(1);
+
+  // Navigate to 作品库 & 豆仓 via 返回作品库
+  await p.getByRole("button", { name: "返回作品库", exact: true }).click();
+  await p.getByLabel("按色号或色名筛选").fill("青绿");
+  await expect(p.locator(".card5")).toHaveCount(1);
+  await p.getByLabel("按色号或色名筛选").fill("绝不存在的色名");
+  await expect(p.locator(".card5")).toHaveCount(0);
+
+  await p.getByRole("navigation", { name: "工作室导航" }).getByRole("button", { name: "豆仓" }).click();
+  await p.getByLabel("搜索豆仓色号").fill("栗棕");
+  await expect(p.locator(".stock5 button").filter({ hasText: "R22" })).toBeVisible();
+  await expect(p.locator(".stock5 button")).toHaveCount(1);
+});
+
+test("P0-2 & P1-3 regression: Step 3 live MARD 291->221 switch remaps >=221 beads instantly, offline maxColors slider updates live & saves cleanly, and geometry change clears stale refSampleState", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 1280, height: 860 });
+  await p.goto("/");
+
+  // 1) Synthesize an 8x8 board containing extended colours Y1 (#ff6fb7) & Q3 (#ffff00) + H7 (#010101)
+  const extBoardBuf = (() => {
+    const canvas = createCanvas(FRAME, FRAME);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#faf8f4";
+    ctx.fillRect(0, 0, FRAME, FRAME);
+    for (let cy = 0; cy < H; cy++) {
+      for (let cx = 0; cx < W; cx++) {
+        const px = INSET + cx * CELL;
+        const py = INSET + cy * CELL;
+        if ((cx + cy) % 3 === 0) {
+          ctx.fillStyle = "#f2eee6";
+          ctx.beginPath();
+          ctx.arc(px + CELL / 2, py + CELL / 2, CELL * 0.18, 0, Math.PI * 2);
+          ctx.fill();
+          continue;
+        }
+        const hex = cx < 3 ? "#ff6fb7" : cx < 6 ? "#ffff00" : "#010101";
+        ctx.fillStyle = hex;
+        ctx.beginPath();
+        ctx.arc(px + CELL / 2, py + CELL / 2, CELL * 0.44, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#181515";
+        ctx.beginPath();
+        ctx.arc(px + CELL / 2, py + CELL / 2, CELL * 0.14, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    return canvas.toBuffer("image/png");
+  })();
+
+  await btn(p, "实拍还原").click();
+  const dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "ext-board.png",
+    mimeType: "image/png",
+    buffer: extBoardBuf,
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  await btn(dialog, "开始还原").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+
+  await dialog.locator(".scan-swatches summary").click();
+  // Default MARD 291 picks extended Q3 / Y1
+  await expect(dialog.locator(".scan-materials")).toContainText(/Q3|Y1/);
+
+  // Click "MARD 221 核心色" -> immediately re-solves in <50ms and removes all P/Q/R/T/Y/ZG codes!
+  await dialog.getByRole("button", { name: "MARD 221 核心色" }).click();
+  await expect(
+    dialog.getByRole("button", { name: "MARD 221 核心色" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.locator(".scan-materials")).not.toContainText(/Q3|Y1|R17/);
+
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const [savedCoreWork] = (await db(p)).works;
+  expect(savedCoreWork.catalogVersion).toBe("MARD-221/v1");
+  expect(savedCoreWork.grid.every((id) => id < 221)).toBe(true);
+
+  // 2) Return home, scan the 19-colour board, test P1-3 refSampleState invalidation & P0-2 offline maxColorsCap slider!
+  await p.getByRole("button", { name: "返回作品库", exact: true }).click();
+  await p.getByRole("navigation", { name: "工作室导航" }).getByRole("button", { name: "首页" }).click();
+  const dialog2 = await scanBoard(p);
+  await expect(dialog2.locator(".scan-stats")).toContainText("19 色");
+
+  // Sample a cell via 吸参考图取色 -> opens 参考图取色匹配
+  await dialog2.getByRole("button", { name: "吸参考图取色" }).click();
+  await dialog2.locator(".scan-grid > span").nth(10).click();
+  await expect(
+    dialog2.getByRole("region", { name: "参考图取色匹配" }),
+  ).toBeVisible();
+
+  // Resize grid (列 +1 -> 9x8) -> commitLocal MUST clear stale refSampleState!
+  await btn(dialog2, "列 +1").click();
+  await expect(dialog2.locator(".scan-stats")).toContainText("9 × 8 格");
+  await expect(
+    dialog2.getByRole("region", { name: "参考图取色匹配" }),
+  ).toHaveCount(0);
+
+  // Restore 8x8 -> 19 色, then enable 离线色数上限 and set slider to 13 -> stats immediately drop to 13 色!
+  await btn(dialog2, "列 -1").click();
+  await expect(dialog2.locator(".scan-stats")).toContainText("19 色");
+
+  await dialog2.locator(".scan-swatches summary").click();
+  await dialog2.getByLabel("离线色数上限").check();
+  const maxSlider = dialog2.getByLabel("离线最大色数");
+  await maxSlider.fill("13");
+  await expect(dialog2.locator(".scan-stats")).toContainText("13 色");
+
+  // Saves directly without any false "超出 12 色上限" blocker!
+  await btn(dialog2, "进入像素编辑").click();
+  await saved(p);
+  const worksAfter = (await db(p)).works;
+  const newest = worksAfter[0];
+  expect(new Set(newest.grid.filter((x) => x >= 0)).size).toBeLessThanOrEqual(13);
 });

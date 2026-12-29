@@ -18,7 +18,9 @@ export function ScanQuadCanvas({
   sizeValid,
   setProjectionFailed,
   onMove,
+  evidence,
 }: {
+  evidence?: readonly { center: { x: number; y: number } }[];
   pixels: ScanPixels;
   corners: QuadCorners | null;
   cols: number;
@@ -125,7 +127,7 @@ export function ScanQuadCanvas({
           const v = v0 + (spanV * (j + 0.5)) / rows;
           for (let i = 0; i < cols; i++) {
             const u = u0 + (spanU * (i + 0.5)) / cols;
-            const c = projectPoint(H, u, v);
+            const c = evidence?.[j * cols + i]?.center ?? projectPoint(H, u, v);
             ctx.rect(c.x - dotR, c.y - dotR, dotD, dotD);
           }
         }
@@ -159,6 +161,7 @@ export function ScanQuadCanvas({
     validQuad,
     sizeValid,
     setProjectionFailed,
+    evidence,
   ]);
 
   // Hero art: bead centred on the hole ring, so the magnifier shows the same

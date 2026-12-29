@@ -775,3 +775,49 @@ test("scan-guard AC-06: AI capability badges, non-JSON gateway errors, and hostn
   assert.equal(unverifiedRedraw[2].tone, "warn");
   assert.match(unverifiedRedraw[2].status, /未验证/);
 });
+
+test("AC-02: MARD-291/v1 extended archive & stock compatibility while keeping legacy MARD-221 byte-compatible and blocking out-of-bounds tampered saves", async () => {
+  // 1) Legacy <=220 work exports with legacy 221 `palette` hash and imports cleanly
+  const coreWork = m.createWork("旧色卡兼容", m.config(2, 2), [0, -1, 5, 220], "手绘");
+  const coreDoc = m.fileOf(coreWork);
+  assert.equal(coreDoc.palette, m.palette);
+  const { catalogVersion: _cv, ...legacyDocWithoutCatalog } = coreDoc;
+  void _cv;
+  assert.deepEqual(m.readWork(legacyDocWithoutCatalog).grid, coreWork.grid);
+
+  // 2) Extended MARD-291 work containing R13 / R17 / R22 round-trips via fileOf / readWork / readDB and parseStock
+  const stockDelta = m.parseStock("R17,306\nR22,215\nR13,160", m.specs[0]);
+  const dbWithExt = m.ledger(m.empty(), "入库扩展色", stockDelta);
+  const r17Key = `${m.specs[0]}/R17`;
+  assert.equal(dbWithExt.stock[r17Key], 306);
+
+  // Extract exact indices of R17, R22, R13 via stockedPaletteIds
+  const extIds = m.stockedPaletteIds(dbWithExt.stock, m.specs[0]);
+  assert.equal(extIds.length, 3);
+  assert.ok(extIds.every((id) => id >= 221 && id < 291));
+
+  const extGrid = Array(16).fill(-1);
+  extGrid[0] = extIds[0];
+  extGrid[1] = extIds[1];
+  extGrid[2] = extIds[2];
+  const extWork = m.createWork("东坡肉扩展稿", m.config(4, 4), extGrid, "实拍还原");
+  const extDoc = m.fileOf(extWork);
+  assert.equal(extDoc.catalogVersion, "MARD-291/v1");
+  assert.equal(extDoc.palette, m.palette291);
+  const reloadedExt = m.readWork(extDoc);
+  assert.deepEqual(reloadedExt.grid, extGrid);
+  assert.equal(reloadedExt.catalogVersion, "MARD-291/v1");
+  const mats = m.materials(reloadedExt, dbWithExt);
+  assert.equal(mats.length, 3);
+  assert.ok(mats.every((row) => row.missing === 0));
+
+  // 3) Negative cases: out-of-range index 291, -2, legacy-221 claiming index 250, or unknown catalogVersion
+  assert.throws(() => m.readWork({ ...extDoc, grid: [291, ...extGrid.slice(1)] }), /不兼容/);
+  assert.throws(() => m.readWork({ ...extDoc, grid: [-2, ...extGrid.slice(1)] }), /不兼容/);
+  assert.throws(
+    () => m.readWork({ ...coreDoc, catalogVersion: "MARD-221/v1", grid: [extIds[0], 0, 0, 0] }),
+    /不兼容/,
+  );
+  assert.throws(() => m.readWork({ ...coreDoc, catalogVersion: "MARD-999/v9" }), /不兼容/);
+  assert.throws(() => m.materials({ ...coreWork, catalogVersion: "MARD-999/v9" }, dbWithExt), /色卡版本/);
+});

@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef } from "react";
 import { X } from "lucide-react";
-import { paint, colors, codes } from "../render/render";
+import { paint, colors, codes, colorNamesZh } from "../render/render";
 import type { DB, Work } from "./model";
 export type Shared = {
   db: DB;
@@ -67,7 +67,10 @@ export function Preview({
 }
 export function Chip({ id }: { id: number }) {
   return (
-    <span className="chip5">
+    <span
+      className="chip5"
+      title={codes[id] ? codes[id] + " " + colorNamesZh[id] : undefined}
+    >
       <span style={{ background: colors[id] }} />
       {codes[id]}
     </span>

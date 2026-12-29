@@ -40,3 +40,16 @@ export {
   detectBoardLattice,
 } from "./board-scan-offline";
 export { resolveBoardGrid } from "./board-scan-resolve";
+export {
+  detectBeadHoles,
+  WALL_SAMPLE_RING_FACTORS,
+  type HoleAxisRecovery,
+  type HoleScan,
+} from "./board-scan-holes";
+export {
+  clusterWalls,
+  defaultFineClusterTarget,
+  summarizeFineClusters,
+  type FineClusterCandidate,
+  type FineClusterInfo,
+} from "./board-scan-wall-colors";

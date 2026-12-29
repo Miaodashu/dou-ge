@@ -19,6 +19,8 @@ export function ScanRepairPanel({
   repaired,
   repairKind,
   repairDepth = 0,
+  reviewFinal,
+  setReviewFinal,
   repairScope,
   setRepairScope,
   suspectCount,
@@ -61,6 +63,8 @@ export function ScanRepairPanel({
   repaired: RepairOutcome | null;
   repairKind: "ai_pipeline" | "ai" | "ai_patch" | "local" | null;
   repairDepth?: number;
+  reviewFinal: boolean;
+  setReviewFinal: (value: boolean) => void;
   repairScope: RepairScope;
   setRepairScope: (scope: RepairScope) => void;
   suspectCount: number;
@@ -92,9 +96,12 @@ export function ScanRepairPanel({
   setExternalImportMode?: (mode: ExternalImportMode) => void;
   importExternalChart: (file?: File) => void;
 }) {
-  const anyWorking = analyzing || patching || pipelining || busy || externalBusy;
+  const anyWorking =
+    analyzing || patching || pipelining || busy || externalBusy;
   const spellText = externalSpell("repair", cols, rows, confirmedColorLabels);
-  const [selectedClusterId, setSelectedClusterId] = useState<number | null>(null);
+  const [selectedClusterId, setSelectedClusterId] = useState<number | null>(
+    null,
+  );
   const [customClusterCode, setCustomClusterCode] = useState("H7");
 
   useEffect(() => {
@@ -129,6 +136,24 @@ export function ScanRepairPanel({
         className="scan-repair-panel-wrap"
       >
         <div className="scan-repair-card">
+          {!patchDisabledReason && (
+            <div className="scan-review-options">
+              <span>
+                {repairScope === "local_guarded"
+                  ? `局部精修 · 可调整 ${suspectCount} 格`
+                  : "全图精修 · 保留手动锁定格"}
+              </span>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={reviewFinal}
+                  disabled={anyWorking}
+                  onChange={(e) => setReviewFinal(e.target.checked)}
+                />
+                完成后对照原图复核（最多增加 1 次视觉调用）
+              </label>
+            </div>
+          )}
           <div className="scan-repair">
             <BeamAction
               active={Boolean(
@@ -154,7 +179,7 @@ export function ScanRepairPanel({
             </BeamAction>
             <button
               type="button"
-              className="line5"
+              className={patchDisabledReason ? "solid5" : "line5"}
               onClick={runLocalRepair}
             >
               本机结构修补
@@ -165,7 +190,9 @@ export function ScanRepairPanel({
                 className="line5"
                 onClick={() => {
                   invalidate();
-                  setRepairError("已取消等待。若请求已发出，服务商仍可能计费。");
+                  setRepairError(
+                    "已取消等待。若请求已发出，服务商仍可能计费。",
+                  );
                 }}
               >
                 取消请求
@@ -173,7 +200,11 @@ export function ScanRepairPanel({
             )}
             {repaired && (
               <>
-                <button type="button" className="line5" onClick={undoLastRepair}>
+                <button
+                  type="button"
+                  className="line5"
+                  onClick={undoLastRepair}
+                >
                   {repairKind === "local" ? "撤销修补" : "撤销修图"}
                 </button>
                 {repairDepth > 1 && (
@@ -194,7 +225,9 @@ export function ScanRepairPanel({
                       : repaired.fellBack
                         ? "AI 结果不如当前稿，已保留当前豆稿；可再试一次"
                         : `已按导入或 AI 结果更新 ${repaired.changedCells.length} 格${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
-                    : "一键自动完成「去手影异物 → 同屏 MARD 比色合簇 → 微距修五官」；「本机结构修补」免费离线"}
+                    : patchDisabledReason
+                      ? "本机可离线修补。连接视觉模型后可辅助检查光影、近色和细节。"
+                      : "AI 默认只修改待修格。高级工具可切换到全图精修。"}
             </span>
           </div>
 
@@ -240,8 +273,12 @@ export function ScanRepairPanel({
                   <strong>色簇一键换色</strong>
                   <small>点击色簇秒换相邻标准色号（0 计费 · 支持撤销）</small>
                 </div>
-                <div className="scan-chips" role="group" aria-label="确认色簇列表">
-                  {pipelineClusters.slice(0, 20).map((cl) => {
+                <div
+                  className="scan-chips"
+                  role="group"
+                  aria-label="确认色簇列表"
+                >
+                  {pipelineClusters.map((cl) => {
                     const isSel = activeCluster?.clusterId === cl.clusterId;
                     return (
                       <button
@@ -371,7 +408,12 @@ export function ScanRepairPanel({
                   type="button"
                   className="line5"
                   onClick={runAnalyze}
-                  disabled={anyWorking}
+                  disabled={anyWorking || !!patchDisabledReason || !!repaired}
+                  title={
+                    repaired
+                      ? "先撤销精修再调整底稿"
+                      : patchDisabledReason || undefined
+                  }
                 >
                   {analyzing ? "视觉分析中…" : "AI 视觉精校"}
                 </button>
@@ -409,8 +451,8 @@ export function ScanRepairPanel({
                 {visionOnlySession && (
                   <span className="scan-hint">
                     {hasAnalysis
-                      ? "当前连接为纯视觉模型，已完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"
-                      : "当前连接为纯视觉模型，可点击「AI 视觉精校」完成智能尺寸与配色精校；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"}
+                      ? "当前连接为纯视觉模型，已完成光照、水印和配色分析；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"
+                      : "当前连接为纯视觉模型，可点击「AI 视觉精校」完成光照、水印和配色分析；如需图像重绘可切换火山豆包 SeedEdit / OpenAI / Gemini"}
                   </span>
                 )}
                 {!visionOnlySession && repairDisabledReason && connected && (

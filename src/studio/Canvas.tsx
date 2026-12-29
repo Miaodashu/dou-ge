@@ -23,8 +23,20 @@ import {
   Settings2,
   Sparkles,
 } from "lucide-react";
-import { colors, codes, stats } from "../render/render";
+import {
+  colors,
+  codes,
+  colorNamesZh,
+  colorCalibrated,
+  stats,
+} from "../render/render";
 import { paintBeads, paintGrid } from "./canvas-layers";
+import { CATALOG_MARD_221 } from "../algorithm/color";
+import {
+  matchReferenceColorToPalette,
+  sampleRefCellRgb,
+} from "../algorithm/ref-picker";
+import { loadImage } from "./image-io";
 import { structure } from "../algorithm/structure";
 import { pairs } from "../algorithm/smart";
 import {
@@ -40,6 +52,7 @@ import {
   layer,
   revise,
   stockKey,
+  stockedPaletteIds,
   pitch,
   beadCount,
 } from "./model";
@@ -181,7 +194,19 @@ export function Canvas({
     [offset, setOffset] = useState({ dx: "1", dy: "0" }),
     [rulers, setRulers] = useState(true),
     [hoverCell, setHoverCell] = useState<Pt | null>(null),
-    [warpOpen, setWarpOpen] = useState(false);
+    [warpOpen, setWarpOpen] = useState(false),
+    [pipetteMode, setPipetteMode] = useState<"smart" | "ref" | "grid">("smart"),
+    [refStockOnly, setRefStockOnly] = useState(false),
+    [refSample, setRefSample] = useState<{
+      cellIndex: number;
+      rgb: [number, number, number];
+      hex: string;
+    } | null>(null),
+    [refPixels, setRefPixels] = useState<{
+      rgba: Uint8ClampedArray;
+      width: number;
+      height: number;
+    } | null>(null);
   const [draft, D] = useState<number[]>(),
     [selection, S] = useState<ReturnType<typeof box>>(),
     [pending, F] = useState<ReturnType<typeof move>>();
@@ -213,6 +238,44 @@ export function Canvas({
     ),
     visibleRisk = marks ? risk : null;
 
+  useEffect(() => {
+    setRefSample(null);
+    if (!p.ref) {
+      setRefPixels(null);
+      return;
+    }
+    setRefPixels(null);
+    let cancelled = false;
+    loadImage(p.ref)
+      .then((img) => {
+        if (cancelled) return;
+        const maxEdge = 1536;
+        const s = Math.min(1, maxEdge / Math.max(1, img.width, img.height));
+        const iw = Math.max(1, Math.round(img.width * s));
+        const ih = Math.max(1, Math.round(img.height * s));
+        const c = document.createElement("canvas");
+        c.width = iw;
+        c.height = ih;
+        const ctx = c.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, iw, ih);
+        setRefPixels({
+          rgba: new Uint8ClampedArray(ctx.getImageData(0, 0, iw, ih).data),
+          width: iw,
+          height: ih,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setRefPixels(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [p.ref]);
+  const stockedIds = useMemo(
+    () => stockedPaletteIds(db.stock, p.spec),
+    [db.stock, p.spec],
+  );
   // The reference image uses CSS transforms. Only the rulers track hover.
   useEffect(() => {
     if (beadLayer.current) paintBeads(beadLayer.current, w, h, g, labels);
@@ -241,6 +304,9 @@ export function Canvas({
     }
   }
   function changeLayer(a: Partial<typeof l>) {
+    if ("x" in a || "y" in a || "scale" in a || "angle" in a) {
+      setRefSample(null);
+    }
     update({ ...p, layer: { ...l, ...a } });
   }
   function pick(id: number) {
@@ -467,6 +533,45 @@ export function Canvas({
       return;
     }
     if (tool === "吸管") {
+      const sampleFromRef =
+        !!p.ref &&
+        !!refPixels &&
+        (pipetteMode === "ref" ||
+          (pipetteMode === "smart" && (e.altKey || g[s.a] < 0)));
+      if (sampleFromRef && refPixels) {
+        const sampled = sampleRefCellRgb({
+          rgba: refPixels.rgba,
+          imgWidth: refPixels.width,
+          imgHeight: refPixels.height,
+          cols: w,
+          rows: h,
+          cellX: s.a % w,
+          cellY: Math.floor(s.a / w),
+          layer: l,
+        });
+        if (sampled) {
+          setRefSample({
+            cellIndex: s.a,
+            rgb: sampled.rgb,
+            hex: sampled.hex,
+          });
+          const matched = matchReferenceColorToPalette({
+            rgb: sampled.rgb,
+            topK: 5,
+            includeExtended: p.catalogVersion !== CATALOG_MARD_221,
+            stockOnly: refStockOnly && stockedIds.length > 0,
+            stock: db.stock,
+            spec: p.spec,
+          });
+          if (matched.best) {
+            const nextId = matched.best.id;
+            C(nextId);
+            U([nextId, ...recent.filter((i) => i !== nextId)].slice(0, 10));
+            if (pipetteMode === "smart" && !e.altKey) T("画笔");
+          }
+        }
+        return;
+      }
       if (g[s.a] >= 0) pick(g[s.a]);
       return;
     }
@@ -527,6 +632,9 @@ export function Canvas({
         <button
           title={
             codes[id] +
+            " " +
+            colorNamesZh[id] +
+            (!colorCalibrated[id] ? "（社区参考色值）" : "") +
             " · 库存 " +
             (db.stock[stockKey(p.spec, id)] ?? "未盘点")
           }
@@ -917,6 +1025,121 @@ export function Canvas({
             </button>
           </Popup>
         )}
+        {p.ref && (tool === "吸管" || refSample) && (
+          <div
+            className="strip5 uxRefPicker5"
+            role="region"
+            aria-label="参考图取色匹配"
+          >
+            <div className="uxRefModes5" role="group" aria-label="吸管取色源">
+              {(
+                [
+                  ["smart", "智能"],
+                  ["ref", "吸参考图"],
+                  ["grid", "吸豆稿"],
+                ] as const
+              ).map(([mKey, mLabel]) => (
+                <button
+                  key={mKey}
+                  type="button"
+                  aria-pressed={pipetteMode === mKey}
+                  onClick={() => setPipetteMode(mKey)}
+                >
+                  {mLabel}
+                </button>
+              ))}
+            </div>
+            {stockedIds.length > 0 && (
+              <label className="uxRefStockToggle5">
+                <input
+                  type="checkbox"
+                  checked={refStockOnly}
+                  onChange={(e) => {
+                    const nextOnly = e.target.checked;
+                    setRefStockOnly(nextOnly);
+                    if (refSample) {
+                      const matched = matchReferenceColorToPalette({
+                        rgb: refSample.rgb,
+                        topK: 5,
+                        includeExtended: p.catalogVersion !== CATALOG_MARD_221,
+                        stockOnly: nextOnly && stockedIds.length > 0,
+                        stock: db.stock,
+                        spec: p.spec,
+                      });
+                      if (matched.best) C(matched.best.id);
+                    }
+                  }}
+                />{" "}
+                仅配豆仓有货
+              </label>
+            )}
+            {refSample ? (
+              (() => {
+                const matched = matchReferenceColorToPalette({
+                  rgb: refSample.rgb,
+                  topK: 5,
+                  includeExtended: p.catalogVersion !== CATALOG_MARD_221,
+                  stockOnly: refStockOnly && stockedIds.length > 0,
+                  stock: db.stock,
+                  spec: p.spec,
+                });
+                return (
+                  <>
+                    <span className="uxRefSwatchMeta5">
+                      原色{" "}
+                      <i
+                        aria-hidden="true"
+                        className="uxRefDot5"
+                        style={{ backgroundColor: refSample.hex }}
+                      />{" "}
+                      {refSample.hex}
+                    </span>
+                    <div
+                      className="uxRefMatches5"
+                      role="group"
+                      aria-label="相近豆色候选"
+                    >
+                      {matched.topMatches.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          aria-pressed={color === m.id}
+                          onClick={() => pick(m.id)}
+                        >
+                          <i
+                            aria-hidden="true"
+                            className="uxRefDot5"
+                            style={{ backgroundColor: m.hex }}
+                          />
+                          {m.code} {m.nameZh} · ΔE {m.deltaE00}
+                          {m.inStock ? " 有货" : ""}
+                        </button>
+                      ))}
+                    </div>
+                    {!refStockOnly &&
+                      matched.best &&
+                      !matched.best.inStock &&
+                      matched.bestInStock && (
+                        <span className="uxRefStockSub5">
+                          有货平替：{matched.bestInStock.code}{" "}
+                          {matched.bestInStock.nameZh}（ΔE{" "}
+                          {matched.bestInStock.deltaE00}）
+                        </span>
+                      )}
+                    <button
+                      type="button"
+                      onClick={() => setRefSample(null)}
+                    >
+                      关闭取色条
+                    </button>
+                  </>
+                );
+              })()
+            ) : (
+              <small>点击空白格或切到「吸参考图」即可采集底图颜色匹配豆色</small>
+            )}
+          </div>
+        )}
         <div className="strip5">
           <b>{original ? "原稿只读" : base ? "定位底图" : tool}</b>
           {hoverCell && (
@@ -1155,10 +1378,10 @@ export function Canvas({
                   aria-label="搜索色号"
                   value={query}
                   onChange={(e) => Q(e.target.value)}
-                  placeholder="搜索色号，如 H7"
+                  placeholder="搜索色号或色名，如 H7 / 青绿"
                 />
                 <div>
-                  <Chip id={color} />
+                  <Chip id={color} /> {colorNamesZh[color]}
                   　库存 {db.stock[stockKey(p.spec, color)] ?? "未盘点"}
                 </div>
                 {!query && (
@@ -1169,9 +1392,14 @@ export function Canvas({
                 )}
                 全部色卡
                 {swatches(
-                  codes.flatMap((c, i) =>
-                    c.includes(query.trim().toUpperCase()) ? [i] : [],
-                  ),
+                  codes.flatMap((c, i) => {
+                    const q = query.trim();
+                    if (!q) return [i];
+                    return c.includes(q.toUpperCase()) ||
+                      colorNamesZh[i]?.includes(q)
+                      ? [i]
+                      : [];
+                  }),
                 )}
               </>
             )}

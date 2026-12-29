@@ -1,0 +1,23 @@
+DougeSans.ttf is a modified build of Noto Sans SC from Google Fonts.
+Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+Distributed under SIL OFL 1.1. See OFL.txt for the full notice and license.
+The reserved name is not used as the modified font's name.
+The app embeds a further subset of the glyphs used in each PDF.
+
+Original files and license
+https://github.com/google/fonts/tree/main/ofl/notosanssc
+https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf
+https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/OFL.txt
+https://openfontlicense.org/ofl-faq/
+Original variable TTF SHA-256 a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da
+
+Build with FontTools 4.69.1, static weight 500, simplified Chinese, Latin and symbols.
+fonttools varLib.instancer 'NotoSansSC[wght].ttf' wght=500 -o static.ttf
+pyftsubset static.ttf --unicodes='U+0020-007E,U+00A0-00FF,U+2000-206F,U+2100-22FF,U+2460-24FF,U+3000-303F,U+4E00-9FFF,U+FF01-FFEF' --no-hinting --layout-features='' --name-IDs='*' --output-file=DougeSans.ttf
+
+Name table IDs 1, 2, 3, 4, 6, 16, 17 and 25 were changed to Douge Sans, Regular, DougeSans-500, Douge Sans, DougeSans, Douge Sans, Regular and DougeSans respectively.
+
+DougeCode.ttf is a second modified build from the same source under the same OFL 1.1 license. It embeds bold Latin labels in PDFs for consistent rendering without system fonts.
+pyftsubset 'NotoSansSC[wght].ttf' --unicodes='U+0020-007E' --no-hinting --layout-features='' --name-IDs='*' --output-file=ascii.ttf
+fonttools varLib.instancer ascii.ttf wght=700 -o DougeCode.ttf
+Name table IDs 1, 2, 3, 4, 6, 16, 17 and 25 were changed to Douge Code, Regular, DougeCode-700, Douge Code, DougeCode, Douge Code, Regular and DougeCode respectively.

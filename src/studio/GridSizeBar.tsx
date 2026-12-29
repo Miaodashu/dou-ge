@@ -82,14 +82,16 @@ export function GridSizeBar({
     nextCols: number,
     nextRows: number,
     options?: { fromPreset?: boolean },
-  ) => void;
+  ) => void | boolean;
   onAutoLock?: () => void;
   autoLockDisabled?: boolean;
   hint?: string;
   extraActions?: ReactNode;
 }) {
-  const safeCols = Number.isInteger(cols) && cols >= 4 && cols <= 128 ? cols : 29;
-  const safeRows = Number.isInteger(rows) && rows >= 4 && rows <= 128 ? rows : 29;
+  const safeCols =
+    Number.isInteger(cols) && cols >= 4 && cols <= 128 ? cols : 29;
+  const safeRows =
+    Number.isInteger(rows) && rows >= 4 && rows <= 128 ? rows : 29;
 
   const [draftCols, setDraftCols] = useState(() => String(safeCols));
   const [draftRows, setDraftRows] = useState(() => String(safeRows));
@@ -107,6 +109,20 @@ export function GridSizeBar({
   const colsEdited = draftCols.trim() !== String(safeCols);
   const rowsEdited = draftRows.trim() !== String(safeRows);
   const isDirty = colsEdited || rowsEdited;
+
+  function requestSize(
+    w: number,
+    h: number,
+    options?: { fromPreset?: boolean },
+  ) {
+    if (onCommit(w, h, options) === false) {
+      setDraftCols(String(safeCols));
+      setDraftRows(String(safeRows));
+      lockedRatioRef.current = safeRows / safeCols;
+      return false;
+    }
+    return true;
+  }
 
   function commitFromDraft(source: "cols" | "rows" | "both") {
     const rawC = draftCols.trim();
@@ -151,7 +167,7 @@ export function GridSizeBar({
     setDraftCols(String(nextCols));
     setDraftRows(String(nextRows));
     if (nextCols !== cols || nextRows !== rows) {
-      onCommit(nextCols, nextRows);
+      requestSize(nextCols, nextRows);
     }
   }
 
@@ -167,7 +183,7 @@ export function GridSizeBar({
     setDraftCols(String(nextCols));
     setDraftRows(String(nextRows));
     if (nextCols !== cols || nextRows !== rows) {
-      onCommit(nextCols, nextRows);
+      requestSize(nextCols, nextRows);
     }
   }
 
@@ -179,7 +195,7 @@ export function GridSizeBar({
     setDraftCols(String(nextCols));
     setDraftRows(String(nextRows));
     if (nextCols !== cols || nextRows !== rows) {
-      onCommit(nextCols, nextRows);
+      requestSize(nextCols, nextRows);
     }
   }
 
@@ -351,12 +367,15 @@ export function GridSizeBar({
             aria-pressed={safeCols === p.w && safeRows === p.h}
             onClick={() => {
               lockedRatioRef.current = p.h / Math.max(1, p.w);
-              if (syncMode === "square" && p.w !== p.h) {
-                setSyncMode("free");
-              }
+
               setDraftCols(String(p.w));
               setDraftRows(String(p.h));
-              onCommit(p.w, p.h, { fromPreset: true });
+              if (
+                requestSize(p.w, p.h, { fromPreset: true }) &&
+                syncMode === "square" &&
+                p.w !== p.h
+              )
+                setSyncMode("free");
             }}
           >
             {p.label}

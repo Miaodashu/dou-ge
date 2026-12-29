@@ -1,4 +1,9 @@
-import { paletteOklab } from "./color";
+import {
+  clusterWalls,
+  summarizeFineClusters,
+  type FineClusterInfo,
+} from "./board-scan-wall-colors";
+import { CORE_PALETTE_COUNT, paletteOklab } from "./color";
 import type {
   CellFeature,
   BoardScanKind,
@@ -469,6 +474,17 @@ export function resolveBoardGrid(
       occupied[i] = dist > colorThreshold || contrastive ? 1 : 0;
     }
   }
+  // In a verified round-hole lattice use the original wall/contour evidence.
+  // Extreme sensitivity settings let the ordinary classifier break weak ties.
+  if (kind === "pegboard_wip") {
+    for (let i = 0; i < n; i++) {
+      const hint = features[i].holeEvidence;
+      if (!hint) continue;
+      if (hint.weak && sensitivity < 35 && occupied[i]) continue;
+      if (hint.weak && sensitivity > 65 && !occupied[i]) continue;
+      occupied[i] = Number(hint.occupied);
+    }
+  }
   // Explicit empty seeds always win so the user can correct a false positive.
   if (options.emptySeedCells) {
     for (const idx of options.emptySeedCells) {
@@ -651,20 +667,106 @@ export function resolveBoardGrid(
 
   const shadowChromaPriority = shading;
   const preferred = priorPaletteIds(options.dominantColors, effectiveAllowed);
+  const useFineClusters =
+    Boolean(features[0]?.holeEvidence) && options.clusterConvergence !== false;
+  const fineClusterOut = useFineClusters
+    ? (options.cachedFineClusterData ??
+      clusterWalls(
+        corrected,
+        occupied,
+        wmMask,
+        options.targetFineClusters ?? options.estimatedColorCount,
+        w,
+        h,
+      ))
+    : null;
+  const clustered = fineClusterOut ? fineClusterOut.clustered.slice() : corrected;
+  let fineClusters: FineClusterInfo[] | undefined;
+  if (fineClusterOut && fineClusterOut.centers.length > 0) {
+    fineClusters = summarizeFineClusters({
+      groupOfCell: fineClusterOut.groupOfCell,
+      centers: fineClusterOut.centers,
+      cols: w,
+      rows: h,
+      allowedPaletteIds: effectiveAllowed,
+      topK: 3,
+    });
+  }
+
+  // Protect measured detail before the cluster assigns an entire region one
+  // code. A second lookup uses exactly the same stock, pool and prior rules.
+  const detail = new Set<number>();
+  if (clustered !== corrected) {
+    const candidates = corrected.map((lab, i) =>
+      occupied[i] && !wmMask[i]
+        ? nearestPalette(lab, effectiveAllowed, [], preferred, shading, shading)
+            .id
+        : -1,
+    );
+    const centerIds = new Map<number[], number>();
+    for (let i = 0; i < n; i++) {
+      const id = candidates[i];
+      if (id < 0 || features[i].wallVar > 0.018) continue;
+      const lab = corrected[i],
+        center = clustered[i];
+      let assigned = centerIds.get(center);
+      if (assigned === undefined) {
+        assigned = nearestPalette(
+          center,
+          effectiveAllowed,
+          [],
+          preferred,
+          shading,
+          shading,
+        ).id;
+        centerIds.set(center, assigned);
+      }
+      if (assigned < 0) continue;
+      const precise =
+        !features[i].holeEvidence?.weak && features[i].wallVar < 0.006;
+      const d = labDist(lab, paletteOklab[id]);
+      const exact = precise && d < 0.012;
+      let support = 0;
+      const x = i % w,
+        y = Math.floor(i / w);
+      for (let r = Math.max(0, y - 1); r <= Math.min(h - 1, y + 1); r++)
+        for (let c = Math.max(0, x - 1); c <= Math.min(w - 1, x + 1); c++) {
+          const j = r * w + c;
+          if (
+            j !== i &&
+            candidates[j] === id &&
+            labDist(lab, corrected[j]) < 0.045
+          )
+            support++;
+        }
+      if (!exact && support < (precise ? 1 : 2)) continue;
+      const loss = labDist(lab, paletteOklab[assigned]) - d;
+      const shift = labDist(lab, center);
+      if (assigned === id || exact || (shift > 0.014 && loss > 0.008)) {
+        clustered[i] = lab;
+        detail.add(i);
+      }
+    }
+  }
+
   const cache: number[] = new Array(n);
   const grid: number[] = new Array(n).fill(EMPTY_CELL);
   const distances = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     if (!occupied[i]) continue;
     const { id, distance } = nearestPalette(
-      corrected[i],
+      clustered[i],
       effectiveAllowed,
       cache,
       preferred,
       shadowChromaPriority,
+      shading && !!features[i].holeEvidence,
     );
     grid[i] = id;
-    distances[i] = distance;
+    distances[i] =
+      clustered === corrected || id < 0
+        ? distance
+        : labDist(corrected[i], paletteOklab[id]);
   }
 
   const protectedAnchorCells = new Set(anchors.map((a) => a.cellIndex));
@@ -688,6 +790,7 @@ export function resolveBoardGrid(
         )
       : [];
 
+  const protectedDetails = new Set([...protectedAnchorCells, ...detail]);
   let totalOcc = 0;
   const rawCounts = new Map<number, number>();
   for (let i = 0; i < n; i++) {
@@ -696,20 +799,27 @@ export function resolveBoardGrid(
     rawCounts.set(grid[i], (rawCounts.get(grid[i]) ?? 0) + 1);
   }
 
-  // Lightweight intrinsic cluster convergence: collapse minor lighting-fringe
-  // satellite codes into dominant perceptual neighbours while strictly
-  // protecting high-contrast semantic accents (such as 2-bead eyes/highlights).
+  // Lightweight intrinsic cluster convergence: on non-hole scans collapse minor
+  // lighting-fringe satellite codes; on verified hole scans keep fine celadon
+  // layers intact by using a tight perceptual merge floor (0.032 vs 0.068).
+  const isSparseStockFilter =
+    Boolean(stockAllowed) &&
+    stockAllowed!.length !== CORE_PALETTE_COUNT &&
+    stockAllowed!.length !== paletteOklab.length;
   if (
     options.clusterConvergence !== false &&
     !preselected &&
-    !stockAllowed &&
+    !isSparseStockFilter &&
     !options.dominantColors?.length &&
     totalOcc >= 64 &&
     rawCounts.size > 16
   ) {
     const anchorIds = new Set(anchors.map((a) => a.paletteId));
     const sortedCodes = [...rawCounts.entries()].sort((a, b) => b[1] - a[1]);
-    const fringeCap = Math.max(3, Math.round(totalOcc * 0.04));
+    const fringeCap = useFineClusters
+      ? Math.max(2, Math.round(totalOcc * 0.008))
+      : Math.max(3, Math.round(totalOcc * 0.04));
+    const mergeMaxDist = useFineClusters ? 0.032 : 0.068;
     const remap = new Map<number, number>();
     for (let idx = sortedCodes.length - 1; idx >= 0; idx--) {
       const [smallId, smallCnt] = sortedCodes[idx];
@@ -721,7 +831,7 @@ export function resolveBoardGrid(
         const rootBig = remap.get(bigId) ?? bigId;
         if (bigCnt < smallCnt * 1.6) continue;
         const d = labDist(paletteOklab[smallId], paletteOklab[rootBig]);
-        if (d <= 0.068 && d < bestD) {
+        if (d <= mergeMaxDist && d < bestD) {
           bestD = d;
           bestTarget = rootBig;
         }
@@ -730,7 +840,7 @@ export function resolveBoardGrid(
     }
     if (remap.size > 0) {
       for (let i = 0; i < n; i++) {
-        if (protectedAnchorCells.has(i) || grid[i] < 0) continue;
+        if (protectedDetails.has(i) || grid[i] < 0) continue;
         const mapped = remap.get(grid[i]);
         if (
           mapped !== undefined &&
@@ -757,7 +867,7 @@ export function resolveBoardGrid(
       features,
       w,
       h,
-      protectedAnchorCells,
+      protectedDetails,
     );
   }
 
@@ -815,10 +925,14 @@ export function resolveBoardGrid(
   const lowConfidenceCells: number[] = [];
   for (let i = 0; i < n; i++) {
     if (!occupied[i]) continue;
-    if (distances[i] > 0.055) lowConfidenceCells.push(i);
+    if (features[i].holeEvidence?.weak || distances[i] > 0.055)
+      lowConfidenceCells.push(i);
   }
 
   return {
+    corrected,
+    fineClusters,
+    fineClusterData: fineClusterOut,
     grid,
     occupied,
     lowConfidenceCells,
