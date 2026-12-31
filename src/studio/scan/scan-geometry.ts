@@ -13,6 +13,7 @@ import {
   type HoleScan,
   type QuadCorners,
 } from "../../algorithm/board-scan";
+import { sampledAppearance } from "../../algorithm/scan-finish";
 import { cellTouchesNormalizedRegions } from "../../algorithm/board-scan-shared";
 import {
   calibrationCropPixels,
@@ -283,6 +284,7 @@ function applyHoleEvidence(
     const { occupied, weak, wallLab, wallRgb } = evidence[i];
     feature.holeEvidence = { occupied, weak };
     feature.wallRgb = wallRgb;
+    feature.ringSpread = evidence[i].spread;
     if (
       !cellTouchesNormalizedRegions(
         i % cols,
@@ -328,24 +330,25 @@ function watermarkFeatureKey(
   repairOn: boolean,
 ): string {
   if (!repairOn || !regions.length) return "none";
-  return regions.map((r) => r.map((v) => v.toFixed(4)).join(",")).join("|");
+  return JSON.stringify(regions);
 }
 
 function calibrationCacheKey(options: BoardScanOptions): string {
   return JSON.stringify({
-    scanKind: options.scanKind,
+    scanKind: options.scanKind ?? "pegboard_wip",
     backgroundType: options.backgroundType,
-    emptySensitivity: options.emptySensitivity,
+    emptySensitivity: options.emptySensitivity ?? 50,
     emptySeedCells: options.emptySeedCells,
     anchors: options.anchors,
-    shadingCompensation: options.shadingCompensation,
-    levelsNormalization: options.levelsNormalization,
+    shadingCompensation: options.shadingCompensation ?? true,
+    levelsNormalization: options.levelsNormalization !== false,
     autoWhiteBalance: options.autoWhiteBalance,
     lightingCast: options.lightingCast,
     subjectBox: options.subjectBox,
     watermarkRegions: options.watermarkRegions,
-    watermarkInpaint: options.watermarkInpaint,
-    clusterConvergence: options.clusterConvergence,
+    watermarkInpaint: options.watermarkInpaint !== false,
+    preserveMaskOccupancy: !!options.preserveMaskOccupancy,
+    clusterConvergence: options.clusterConvergence !== false,
     targetFineClusters: options.targetFineClusters,
     estimatedColorCount: options.estimatedColorCount,
   });
@@ -405,15 +408,27 @@ export function solveScan(
     scan.calibrationKey === calibrationKey
       ? scan.result.fineClusterData
       : undefined;
+  const result = resolveBoardGrid(features, cols, rows, {
+    ...options,
+    cachedFineClusterData: reusableClusters,
+  });
+  if (!result.appearance && result.corrected) {
+    const excluded = new Set([
+      ...result.inpaintedWatermarkCells,
+      ...(options.anchors ?? []).map((a) => a.cellIndex),
+    ]);
+    result.appearance = sampledAppearance(
+      result.grid,
+      result.corrected,
+      excluded,
+    );
+  }
   return {
     ...scan,
     features,
     featureKey,
     calibrationKey,
     optionsKey,
-    result: resolveBoardGrid(features, cols, rows, {
-      ...options,
-      cachedFineClusterData: reusableClusters,
-    }),
+    result,
   };
 }

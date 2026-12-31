@@ -38,6 +38,7 @@ export function ScanRepairPanel({
   pipelineClusters = [],
   onRecolorCluster,
   runPipeline,
+  runReview,
   runAnalyze,
   runPatch,
   invalidate,
@@ -61,7 +62,7 @@ export function ScanRepairPanel({
   canCancel: boolean;
   hasWarp: boolean;
   repaired: RepairOutcome | null;
-  repairKind: "ai_pipeline" | "ai" | "ai_patch" | "local" | null;
+  repairKind: "ai_pipeline" | "ai" | "ai_patch" | "local" | "import" | null;
   repairDepth?: number;
   reviewFinal: boolean;
   setReviewFinal: (value: boolean) => void;
@@ -82,6 +83,7 @@ export function ScanRepairPanel({
   pipelineClusters?: readonly PipelineClusterItem[];
   onRecolorCluster?: (clusterId: number, nextCode: string) => void;
   runPipeline?: () => void;
+  runReview?: () => void;
   runAnalyze: () => void;
   runPatch: () => void;
   invalidate: () => void;
@@ -141,7 +143,7 @@ export function ScanRepairPanel({
               <span>
                 {repairScope === "local_guarded"
                   ? `局部精修 · 可调整 ${suspectCount} 格`
-                  : "全图精修 · 保留手动锁定格"}
+                  : "全盘仅合色 · 保留占格与手动锁定格"}
               </span>
               <label>
                 <input
@@ -177,6 +179,15 @@ export function ScanRepairPanel({
                     : "AI 深度还原"}
               </button>
             </BeamAction>
+            {runReview && connected && !patchDisabledReason && (
+              <button
+                type="button"
+                onClick={runReview}
+                disabled={anyWorking || !hasWarp}
+              >
+                仅复核原图（只标疑点）
+              </button>
+            )}
             <button
               type="button"
               className={patchDisabledReason ? "solid5" : "line5"}
@@ -216,18 +227,18 @@ export function ScanRepairPanel({
             )}
             <span className="scan-hint">
               {repaired && repairKind === "ai_pipeline"
-                ? `${pipelineSummary || `已完成多节点深度还原（修正 ${repaired.changedCells.length} 格）`}；调灵敏度会退回本地结果`
+                ? `${pipelineSummary || `已完成多节点深度还原（修正 ${repaired.changedCells.length} 格）`}；调参保留已确认修改，可撤销`
                 : repaired && repairKind === "ai_patch"
-                  ? `已按 AI 语义补丁精确修正 ${repaired.changedCells.length} 格（0 几何漂移）；调灵敏度会退回本地结果`
+                  ? `已按 AI 语义补丁精确修正 ${repaired.changedCells.length} 格（0 几何漂移）；调参保留已确认修改，可撤销`
                   : repaired
                     ? repairKind === "local"
                       ? "已在本机补洞、折叠近色；不联网，可随时撤销"
                       : repaired.fellBack
                         ? "AI 结果不如当前稿，已保留当前豆稿；可再试一次"
-                        : `已按导入或 AI 结果更新 ${repaired.changedCells.length} 格${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调灵敏度会退回本地结果`
+                        : `已按导入或 AI 结果更新 ${repaired.changedCells.length} 格${repaired.candidates > 1 ? `（比较了 ${repaired.candidates} 张）` : ""}；调参保留已确认修改，可撤销`
                     : patchDisabledReason
                       ? "本机可离线修补。连接视觉模型后可辅助检查光影、近色和细节。"
-                      : "AI 默认只修改待修格。高级工具可切换到全图精修。"}
+                      : "AI 默认只建议调整待修格，确认采纳后更新。高级工具可切换至全盘合色。"}
             </span>
           </div>
 
@@ -249,6 +260,7 @@ export function ScanRepairPanel({
                     <b>
                       {statusSymbol(st.status)} {st.label}
                     </b>
+                    {st.status === "skipped" && <small>{st.summary}</small>}
                     {st.ms > 0 && <small>{(st.ms / 1000).toFixed(1)}s</small>}
                   </span>
                 ))}
@@ -399,7 +411,7 @@ export function ScanRepairPanel({
                 <span className="scan-hint">
                   {repairScope === "local_guarded"
                     ? `锁定高置信格 · 连同周围一起检查 ${suspectCount} 格`
-                    : "允许整盘重排（人工锁定的空位与色号仍保持不变）"}
+                    : "深度还原仅提议合色。单步重绘的增删须逐格确认。"}
                 </span>
               </div>
 
@@ -444,7 +456,8 @@ export function ScanRepairPanel({
                 >
                   {busy
                     ? "AI 修图中…"
-                    : repaired && repairKind === "ai"
+                    : repaired &&
+                        (repairKind === "ai" || repairKind === "import")
                       ? "再修一次"
                       : "AI 修图"}
                 </button>

@@ -12,7 +12,9 @@ export type PickMode =
   | "inpaint";
 
 export function ScanReviewGrid({
+  advisoryCells,
   previewCells,
+  fills,
   cols,
   rows,
   reviewCell,
@@ -24,7 +26,9 @@ export function ScanReviewGrid({
   pickMode,
   onPick,
 }: {
+  advisoryCells?: number[];
   previewCells: number[];
+  fills?: readonly string[];
   cols: number;
   rows: number;
   reviewCell?: number;
@@ -36,6 +40,7 @@ export function ScanReviewGrid({
   pickMode: PickMode;
   onPick: (index: number) => void;
 }) {
+  const advisory = useMemo(() => new Set(advisoryCells), [advisoryCells]);
   const lowCells = useMemo(
     () => new Set(lowConfidenceCells),
     [lowConfidenceCells],
@@ -67,7 +72,7 @@ export function ScanReviewGrid({
         const diff = changedSet.has(i);
         const seed = seeds.has(i);
         const anchor = anchorCells.has(i);
-        const pale = v >= 0 && isPaleColor(v);
+        const pale = v >= 0 && isPaleColor(fills?.[i] || colorOf(v));
         const spotHit = spotlightId !== null && v === spotlightId;
         const spotDim = spotlightId !== null && v >= 0 && v !== spotlightId;
         const cls = [
@@ -85,13 +90,15 @@ export function ScanReviewGrid({
           <span
             key={i}
             className={cls || undefined}
+            data-palette-id={v}
+            data-advisory={advisory.has(i) ? "true" : undefined}
             data-review={i === reviewCell ? "true" : undefined}
             data-seed={seed ? "true" : undefined}
             data-anchor={anchor ? "true" : undefined}
             data-diff={diff ? "true" : undefined}
             data-spot={spotHit ? "hit" : spotDim ? "dim" : undefined}
             style={{
-              ...(v >= 0 ? { background: colorOf(v) } : {}),
+              ...(v >= 0 ? { background: fills?.[i] || colorOf(v) } : {}),
               ...(cellPickActive ? { cursor: "crosshair" } : {}),
             }}
             onClick={() => {
@@ -110,8 +117,7 @@ function colorOf(id: number): string {
 }
 
 // High-luminance beads need an inner frame to stay visible against white paper.
-function isPaleColor(id: number): boolean {
-  const hex = paletteHex[id];
+function isPaleColor(hex: string): boolean {
   if (!hex || hex.length < 7) return false;
   const r = parseInt(hex.slice(1, 3), 16);
   const g = parseInt(hex.slice(3, 5), 16);

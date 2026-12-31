@@ -64,6 +64,8 @@ const {
   solveScan,
   allPaletteIds,
   corePaletteIds,
+  solidPaletteIds,
+  isSpecialOpticalPaletteId,
 } = await import(
   "data:text/javascript;base64," +
     Buffer.from(outputFiles[0].contents).toString("base64")
@@ -2623,4 +2625,254 @@ test("AC-01 & AC-03: detail-preserving wall clustering keeps subtle celadon stri
   assert.ok(tp / (tp + fn) >= 0.995, `recall ${tp / (tp + fn)}`);
   assert.ok(whiteKept / whiteTotal >= 0.98, `white retention ${whiteKept}/${whiteTotal}`);
   assert.ok(celadonTones.size >= 4, `celadon plate must keep >=3 distinct tones, got ${celadonTones.size}`);
+
+  // AC-03 (scan-cherrypick-v1): Default MARD-249 solid mode on Dongporou
+  const t249Start = performance.now();
+  const solved249 = solveScan(solved291, {
+    scanKind: "pegboard_wip",
+    shadingCompensation: true,
+    allowedPaletteIds: solidPaletteIds,
+  });
+  const switch249Ms = performance.now() - t249Start;
+  assert.ok(switch249Ms < 50, `cached switch to MARD-249 took ${switch249Ms.toFixed(1)}ms (<50ms)`);
+
+  const tLimStart = performance.now();
+  const solved249Lim23 = solveScan(solved249, {
+    scanKind: "pegboard_wip",
+    shadingCompensation: true,
+    allowedPaletteIds: solidPaletteIds,
+    maxColors: 23,
+  });
+  const switchLimMs = performance.now() - tLimStart;
+  assert.ok(switchLimMs < 50, `cached switch to limit 23 took ${switchLimMs.toFixed(1)}ms (<50ms)`);
+  assert.equal(new Set(solved249Lim23.result.grid.filter((id) => id >= 0)).size, 23);
+
+  const g249 = solved249.result.grid;
+  assert.equal(
+    g249.some((id) => id >= 0 && isSpecialOpticalPaletteId(id)),
+    false,
+    "MARD-249 default output must contain zero P/Q/T/Y/ZG optical beads",
+  );
+  const used249 = new Set(g249.filter((id) => id >= 0));
+  assert.ok(
+    used249.size >= 22 && used249.size <= 28,
+    `MARD-249 colour count must converge to 22..28, got ${used249.size}`,
+  );
+
+  const refCounts = new Map();
+  const candCounts = new Map();
+  let refBeadTotal = 0;
+  let sameExact = 0;
+  const hitByCode = { C1: 0, H2: 0, C25: 0, R17: 0 };
+  let ropeExact = 0;
+  const ROPE_SET = new Set(["G10", "G19", "G6", "G7"]);
+  for (let r = 0; r < 65; r++) {
+    for (let col = 0; col < 75; col++) {
+      const rc = csvRows[r][col];
+      const pid = g249[r * 75 + col];
+      const cc = pid >= 0 ? paletteCodes[pid] : "";
+      if (rc) {
+        refBeadTotal++;
+        refCounts.set(rc, (refCounts.get(rc) ?? 0) + 1);
+      }
+      if (cc) candCounts.set(cc, (candCounts.get(cc) ?? 0) + 1);
+      if (rc && rc === cc) {
+        sameExact++;
+        if (rc in hitByCode) hitByCode[rc]++;
+        if (ROPE_SET.has(rc)) ropeExact++;
+      }
+    }
+  }
+  const allCodesUnion = new Set([...refCounts.keys(), ...candCounts.keys()]);
+  let sumAbsDiff = 0;
+  for (const k of allCodesUnion) {
+    sumAbsDiff += Math.abs((candCounts.get(k) ?? 0) - (refCounts.get(k) ?? 0));
+  }
+  const sameRate = sameExact / refBeadTotal;
+  const usageDev = sumAbsDiff / (2 * refBeadTotal);
+  const lightSum = hitByCode.C1 + hitByCode.H2 + hitByCode.C25;
+
+  assert.ok(sameRate >= 0.58, `same-code rate ${(sameRate * 100).toFixed(2)}% must be >=58%`);
+  assert.ok(usageDev <= 0.28, `usage deviation ${(usageDev * 100).toFixed(2)}% must be <=28%`);
+  assert.ok(hitByCode.C1 > 0 && hitByCode.H2 > 0 && hitByCode.C25 > 0, `C1/H2/C25 must each be >0: ${JSON.stringify(hitByCode)}`);
+  assert.ok(lightSum >= 220, `C1+H2+C25 hits ${lightSum} must be >=220`);
+  assert.ok(hitByCode.R17 >= 220, `R17 hits ${hitByCode.R17} must be >=220`);
+  assert.ok(ropeExact >= 220, `rope 4-colour hits ${ropeExact} must be >=220`);
+});
+
+test("B2 regression: MARD-249 solidPaletteIds is not treated as sparse stock filter in non-hole clusterConvergence", () => {
+  // Pick a close pair (d <= 0.032) and 16 well-separated colours from 0..220
+  let mainId = 0,
+    fringeId = 1,
+    bestPairDist = Infinity;
+  for (let i = 0; i < 221; i++) {
+    for (let j = i + 1; j < 221; j++) {
+      const d = Math.hypot(
+        paletteOklab[i][0] - paletteOklab[j][0],
+        paletteOklab[i][1] - paletteOklab[j][1],
+        paletteOklab[i][2] - paletteOklab[j][2],
+      );
+      if (d > 0.004 && d < bestPairDist) {
+        bestPairDist = d;
+        mainId = i;
+        fringeId = j;
+      }
+    }
+  }
+  assert.ok(bestPairDist <= 0.03, `closest pair dist ${bestPairDist}`);
+  const majors = [mainId];
+  for (let i = 0; i < 221 && majors.length < 17; i++) {
+    if (i === mainId || i === fringeId) continue;
+    if (
+      majors.every(
+        (m) =>
+          Math.hypot(
+            paletteOklab[i][0] - paletteOklab[m][0],
+            paletteOklab[i][1] - paletteOklab[m][1],
+            paletteOklab[i][2] - paletteOklab[m][2],
+          ) > 0.11,
+      )
+    ) {
+      majors.push(i);
+    }
+  }
+  assert.equal(majors.length, 17);
+  // 12x12 non-hole board: row 0 bare white board, remaining 132 cells = 17 majors + 2 fringe cells
+  const features = Array.from({ length: 144 }, (_, i) => {
+    if (i < 12) {
+      return {
+        wallLab: [0.98, 0, 0],
+        holeL: 0.99,
+        rimGrad: 0.002,
+        centerOffset: [0, 0],
+        wallVar: 0.0001,
+      };
+    }
+    const k = i - 12;
+    const pid =
+      k < 2 ? fringeId : k < 18 ? mainId : majors[1 + ((k - 18) % 16)];
+    return {
+      wallLab: [...paletteOklab[pid]],
+      holeL: 0.15,
+      rimGrad: 0.14,
+      centerOffset: [0, 0],
+      wallVar: 0.02, // >0.018 so not protected as sharp detail
+    };
+  });
+  const baseOpts = {
+    scanKind: "pegboard_wip",
+    shadingCompensation: false,
+    levelsNormalization: false,
+    autoWhiteBalance: false,
+  };
+  const r221 = resolveBoardGrid(features, 12, 12, {
+    ...baseOpts,
+    allowedPaletteIds: corePaletteIds,
+  });
+  const r249 = resolveBoardGrid(features, 12, 12, {
+    ...baseOpts,
+    allowedPaletteIds: solidPaletteIds,
+  });
+  const r291 = resolveBoardGrid(features, 12, 12, {
+    ...baseOpts,
+    allowedPaletteIds: allPaletteIds,
+  });
+  assert.equal(r221.grid.includes(fringeId), false);
+  assert.equal(
+    r249.grid.includes(fringeId),
+    false,
+    "MARD-249 must converge minor lighting-fringe satellite codes just like MARD-221/291",
+  );
+  assert.equal(r291.grid.includes(fringeId), false);
+});
+
+test("measured finish preserves raw walls, separate display groups and exact lock exceptions", () => {
+  const a = idx("H7"), b = idx("R17"), locked = idx("H1");
+  const features = Array.from({ length: 144 }, (_, i) => {
+    const id = i % 12 < 6 ? a : b;
+    return {wallLab:[...paletteOklab[id]], wallRgb:[...paletteRgb[id]],
+      holeEvidence:{occupied:i!==0,weak:false}, holeL:.2,rimGrad:.15,
+      centerOffset:[0,0],wallVar:.0001,ringSpread:.01};
+  });
+  const original = structuredClone(features);
+  const opts = {levelsNormalization:false,shadingCompensation:false,scanKind:"pegboard_wip",
+    allowedPaletteIds:[a,b],estimatedColorCount:1};
+  const initial = resolveBoardGrid(features,12,12,opts);
+  assert.deepEqual([...new Set(initial.grid)].sort((a,b)=>a-b),[-1,a,b]);
+  assert.equal(initial.appearance.groups[0],-1);
+  assert.notEqual(initial.appearance.groups[1],initial.appearance.groups[7]);
+  const single = resolveBoardGrid(features,12,12,{...opts,maxColors:1,cachedFineClusterData:initial.fineClusterData});
+  assert.equal(new Set(single.grid.filter(id=>id>=0)).size,1);
+  assert.deepEqual(single.appearance,initial.appearance);
+  const reversed=resolveBoardGrid(features,12,12,{...opts,allowedPaletteIds:[b,a],maxColors:1,cachedFineClusterData:initial.fineClusterData});
+  assert.deepEqual(single.grid,reversed.grid);
+  assert.ok(single.materialAudit.steps.every(s=>s.gain>=0));
+  const narrow = resolveBoardGrid(features,12,12,{...opts,preselectedPaletteIds:[b],
+    anchors:[{cellIndex:2,paletteId:locked}]});
+  assert.equal(narrow.grid[2],locked);
+  assert.ok(narrow.grid.every((id,i)=>i===0 ? id===-1 : i===2 || id===b));
+  assert.throws(()=>resolveBoardGrid(features,12,12,{...opts,preselectedPaletteIds:[locked]}),/交集/);
+  assert.deepEqual(features,original);
+});
+
+test("a genuine white highlight inside a mask is not evidence of contamination", () => {
+  const main = idx("F5"), white=idx("H1"), middle=65;
+  const features=Array.from({length:144},(_,i)=>{
+    const id=i===middle ? white : main;
+    return {wallLab:[...paletteOklab[id]], wallRgb:[...paletteRgb[id]],
+      holeEvidence:{occupied:true,weak:false},holeL:.2,rimGrad:.15,
+      centerOffset:[0,0],wallVar:.0001,ringSpread:.01};
+  });
+  const options={shadingCompensation:false,levelsNormalization:false,allowedPaletteIds:[main,white],
+    watermarkRegions:[[5.4/12,5.4/12,5.6/12,5.6/12]]};
+  const off=resolveBoardGrid(features,12,12,{...options,watermarkInpaint:false});
+  const on=resolveBoardGrid(features,12,12,{...options,watermarkInpaint:true});
+  assert.deepEqual(on.occupied,off.occupied);
+  assert.deepEqual(off.inpaintedWatermarkCells,[]);
+  assert.deepEqual(on.inpaintedWatermarkCells,[]);
+  assert.equal(on.grid[middle],white);
+  assert.equal(off.grid[middle],white);
+  assert.ok(on.lowConfidenceCells.includes(middle));
+  features[middle].holeEvidence.occupied=false;
+  const gap=resolveBoardGrid(features,12,12,options);
+  assert.equal(gap.grid[middle],-1);
+  assert.deepEqual(gap.inpaintedWatermarkCells,[]);
+});
+
+test("directional continuation can cross a contaminated thin line without flooding the background",()=>{
+  const line=idx("F5"), bg=idx("H7"), center=65;
+  const samples=Array.from({length:144},(_,i)=>{
+    const rgb=i===center ? [237,174,170] : paletteRgb[Math.floor(i/12)===5 ? line : bg];
+    return {wallRgb:rgb,wallLab:rgbToOklab(...rgb),holeEvidence:{occupied:true,weak:false},
+      ringSpread:i===center?.23:.01,holeL:.2,rimGrad:.15,centerOffset:[0,0],wallVar:.0001};
+  });
+  const result=resolveBoardGrid(samples,12,12,{levelsNormalization:false,shadingCompensation:false,
+    allowedPaletteIds:[line,bg],watermarkRegions:[[.45,.45,.47,.47]]});
+  assert.ok(result.inpaintedWatermarkCells.includes(center));
+  assert.equal(result.grid[center],line);
+  assert.equal(result.grid[center-12],bg);
+});
+
+test("flat fill, thick and narrow lines need independent evidence of contamination",()=>{
+  const a=idx("F5"), b=idx("H7"),white=idx("H1"),mid=78;
+  for(const half of [0,1,6]){
+    const features=Array.from({length:144},(_,i)=>{
+      const id=i===mid?white:Math.abs(Math.floor(i/12)-6)<=half?a:b;
+      return {wallLab:[...paletteOklab[id]],wallRgb:[...paletteRgb[id]],holeEvidence:{occupied:true,weak:false},
+        holeL:.2,rimGrad:.15,centerOffset:[0,0],wallVar:.0001,ringSpread:i===mid?.20:.01};
+    });
+    const options={levelsNormalization:false,shadingCompensation:false,allowedPaletteIds:[a,b,white],watermarkRegions:[[.52,.52,.55,.55]]};
+    const out=resolveBoardGrid(features,12,12,options);
+    assert.deepEqual(out.inpaintedWatermarkCells,[mid]);
+    assert.equal(out.grid[mid],a);
+    features[mid].ringSpread=.01;
+    const clean=resolveBoardGrid(features,12,12,options);
+    assert.deepEqual(clean.inpaintedWatermarkCells,[]);
+    assert.equal(clean.grid[mid],white);
+    assert.deepEqual(out.occupied,clean.occupied);
+    const capped=resolveBoardGrid(features,12,12,{...options,maxColors:2,allowedPaletteIds:[white,b,a]});
+    assert.ok(new Set(capped.grid).size<=2);
+    assert.deepEqual(capped.appearance,clean.appearance);
+    assert.ok(capped.materialAudit?.groups.length);
+  }
 });

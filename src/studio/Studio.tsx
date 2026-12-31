@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   House,
   Plus,
@@ -20,11 +20,7 @@ import {
   ChevronRight,
   ScanLine,
 } from "lucide-react";
-import {
-  CATALOG_MARD_221,
-  CATALOG_MARD_291,
-  CORE_PALETTE_COUNT,
-} from "../algorithm/color";
+import { inferCatalogVersionForGrid } from "../algorithm/color";
 import { codes, colorNamesZh, stats } from "../render/render";
 import {
   type Work,
@@ -44,6 +40,7 @@ import {
   config,
   createWork,
   revise,
+  scanState,
 } from "./model";
 import { pickFile, Popup, Preview } from "./common";
 import { NewWork, type Draft } from "./NewWork";
@@ -130,6 +127,11 @@ function Library({
   );
 }
 export function Studio() {
+  // In-memory only. Neither the previous photo nor its editing state is
+  // serialized in the replacement work.
+  const beforeRescan = useRef<{ replacement: Work; previous: Work } | null>(
+    null,
+  );
   const [db, D] = useState(empty),
     [ready, R] = useState(false),
     [page, P] = useState(route),
@@ -150,13 +152,60 @@ export function Studio() {
     [filter, H] = useState("全部"),
     [size, Z] = useState(""),
     [color, C] = useState("");
+  const scanLeaveGuardRef = useRef<(() => boolean) | null>(null);
+  const restoringHashJumpRef = useRef(false);
+  const poppingSentinelRef = useRef(false);
+  const pendingGoRef = useRef<string | null>(null);
+  const scanRef = useRef(scan);
+  scanRef.current = scan;
+  const goRef = useRef<(name: string) => void>(() => {});
+  const activeHrefRef = useRef(
+    typeof window !== "undefined" ? window.location.href : "",
+  );
+  const historyIdxRef = useRef(0);
+  const registerScanLeaveGuard = useCallback(
+    (guard: (() => boolean) | null) => {
+      scanLeaveGuardRef.current = guard;
+    },
+    [],
+  );
+  const ensureScanBackFloor = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (historyIdxRef.current === 0 && !window.history.state?.scanSentinel) {
+      historyIdxRef.current = 1;
+      activeHrefRef.current = window.location.href;
+      window.history.pushState(
+        { dougeIdx: 1, scanSentinel: true },
+        "",
+        activeHrefRef.current,
+      );
+    }
+  }, []);
   useEffect(() => {
+    const rawState =
+      window.history.state && typeof window.history.state === "object"
+        ? { ...window.history.state }
+        : {};
+    delete rawState.scanSentinel;
+    const initIdx =
+      typeof rawState.dougeIdx === "number" ? rawState.dougeIdx : 0;
+    historyIdxRef.current = initIdx;
+    activeHrefRef.current = window.location.href;
+    window.history.replaceState(
+      { ...rawState, dougeIdx: initIdx },
+      "",
+      window.location.href,
+    );
     readDB()
       .then((d) => {
         ref.current = d;
         D(d);
         if (d.quarantined?.length)
-          notify("已隔离 " + d.quarantined.length + " 件损坏作品，原始数据仍保留在本机");
+          notify(
+            "已隔离 " +
+              d.quarantined.length +
+              " 件损坏作品，原始数据仍保留在本机",
+          );
         S("已保存");
       })
       .catch(() => {
@@ -165,16 +214,89 @@ export function Studio() {
         S("无法访问本机存储");
       })
       .finally(() => R(true));
+    const onPopState = (e: PopStateEvent) => {
+      if (restoringHashJumpRef.current || poppingSentinelRef.current) {
+        restoringHashJumpRef.current = false;
+        poppingSentinelRef.current = false;
+        if (typeof e.state?.dougeIdx === "number") {
+          historyIdxRef.current = e.state.dougeIdx;
+        }
+        activeHrefRef.current = window.location.href;
+        const pending = pendingGoRef.current;
+        if (pending !== null) {
+          pendingGoRef.current = null;
+          goRef.current(pending);
+        }
+        return;
+      }
+      if (window.location.href === activeHrefRef.current) {
+        if (
+          typeof e.state?.dougeIdx === "number" &&
+          e.state.dougeIdx < historyIdxRef.current &&
+          scanLeaveGuardRef.current?.()
+        ) {
+          window.history.pushState(
+            { dougeIdx: historyIdxRef.current, scanSentinel: true },
+            "",
+            activeHrefRef.current,
+          );
+        } else if (typeof e.state?.dougeIdx === "number") {
+          historyIdxRef.current = e.state.dougeIdx;
+        }
+        return;
+      }
+      if (scanLeaveGuardRef.current?.()) {
+        const incomingIdx =
+          typeof e.state?.dougeIdx === "number" ? e.state.dougeIdx : undefined;
+        if (incomingIdx !== undefined && incomingIdx < historyIdxRef.current) {
+          window.history.pushState(
+            { dougeIdx: historyIdxRef.current },
+            "",
+            activeHrefRef.current,
+          );
+        } else {
+          restoringHashJumpRef.current = true;
+          window.history.back();
+        }
+      }
+    };
     const change = () => {
-      P(route());
+      if (restoringHashJumpRef.current || poppingSentinelRef.current) return;
+      if (window.location.href === activeHrefRef.current) return;
+      if (scanLeaveGuardRef.current?.()) {
+        restoringHashJumpRef.current = true;
+        window.history.back();
+        return;
+      }
+      const stateIdx = window.history.state?.dougeIdx;
+      const nextIdx =
+        typeof stateIdx === "number" ? stateIdx : historyIdxRef.current + 1;
+      historyIdxRef.current = nextIdx;
+      const nextRoute = route();
+      activeHrefRef.current = window.location.href;
+      const cleanState =
+        window.history.state && typeof window.history.state === "object"
+          ? { ...window.history.state }
+          : {};
+      delete cleanState.scanSentinel;
+      window.history.replaceState(
+        { ...cleanState, dougeIdx: nextIdx },
+        "",
+        window.location.href,
+      );
+      P(nextRoute);
       E(undefined);
       O(false);
       setAiSettingsOpen(false);
       A(undefined);
       T(null);
     };
+    window.addEventListener("popstate", onPopState);
     window.addEventListener("hashchange", change);
-    return () => window.removeEventListener("hashchange", change);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("hashchange", change);
+    };
   }, []);
   useEffect(() => {
     if (!deleted) return;
@@ -225,8 +347,43 @@ export function Studio() {
     return queue.current.then(() => !failure.current);
   }
   function go(name: string) {
+    if (scanLeaveGuardRef.current?.()) return;
+    if (restoringHashJumpRef.current || poppingSentinelRef.current) {
+      pendingGoRef.current = name;
+      return;
+    }
+    let targetRoute = name || "首页";
+    try {
+      targetRoute = decodeURIComponent(targetRoute);
+    } catch {
+      // keep raw
+    }
+    if (window.history.state?.scanSentinel) {
+      if (targetRoute === route()) {
+        if (!scanRef.current) {
+          poppingSentinelRef.current = true;
+          historyIdxRef.current = Math.max(0, historyIdxRef.current - 1);
+          window.history.back();
+        }
+        return;
+      }
+      window.history.replaceState(
+        { dougeIdx: historyIdxRef.current },
+        "",
+        "#" + name,
+      );
+      activeHrefRef.current = window.location.href;
+      P(route());
+      E(undefined);
+      O(false);
+      setAiSettingsOpen(false);
+      A(undefined);
+      T(null);
+      return;
+    }
     window.location.hash = name;
   }
+  goRef.current = go;
   const works = db.works,
     p = works.find((v) => page === "work/" + v.id);
   function open(p: Work) {
@@ -256,7 +413,9 @@ export function Studio() {
         const doc = readWorkDocument(JSON.parse(await f.text()));
         if (doc.kind === "library") {
           const incoming = doc.works;
-          const warning = doc.skipped ? "已跳过 " + doc.skipped + " 件损坏作品。" : "";
+          const warning = doc.skipped
+            ? "已跳过 " + doc.skipped + " 件损坏作品。"
+            : "";
           if (!incoming.length) return notify(warning + "没有可导入的作品");
           if (confirm(warning + "另存 " + incoming.length + " 件作品到本机？"))
             write({
@@ -270,9 +429,13 @@ export function Studio() {
     );
   }
   const missing = (v: Work) => materials(v, db).some((r) => !!r.missing);
-  const specLocked = !!scan?.old && db.logs.some(
-    (log) => log.batch === scan.old?.batch && !db.logs.some((a) => a.reversal === log.id),
-  );
+  const specLocked =
+    !!scan?.old &&
+    db.logs.some(
+      (log) =>
+        log.batch === scan.old?.batch &&
+        !db.logs.some((a) => a.reversal === log.id),
+    );
   const home = page === "首页";
   const shortages = works.filter(missing),
     recent = home ? [...works].sort((a, b) => b.time - a.time) : [],
@@ -310,9 +473,29 @@ export function Studio() {
     </button>
   );
   // The photo-recovery wizard is one of the five workbench entry points now.
-  const start = (kind: string) =>
-    kind === "实拍还原" ? T({}) : A({ kind });
-  const desk = p && { ...shared, p, update: save };
+  const start = (kind: string) => (kind === "实拍还原" ? T({}) : A({ kind }));
+  const rescan = beforeRescan.current;
+  useEffect(() => {
+    if (p && rescan && beforeRescan.current === rescan)
+      beforeRescan.current = null;
+  }, [p, rescan]);
+  const desk = p && {
+    ...shared,
+    p,
+    update: (v: Work) => {
+      if (
+        v.id === p.id &&
+        v.batch === p.batch &&
+        ref.current.works.some(
+          (x) =>
+            x.id === p.id &&
+            x.batch === p.batch &&
+            x.fingerprint === p.fingerprint,
+        )
+      )
+        save(v);
+    },
+  };
   if (!ready) return <div className="page5">正在打开工作室…</div>;
   return (
     <div className="studio5" data-palette="reference-neo">
@@ -361,7 +544,16 @@ export function Studio() {
           <div className="stage5" key={p.id}>
             {p.stage === "创作" ? (
               <Canvas
-                key={p.fingerprint}
+                key={JSON.stringify([p.id, p.batch, p.fingerprint])}
+                beforeRescan={
+                  rescan &&
+                  rescan.replacement.id === p.id &&
+                  rescan.replacement.batch === p.batch &&
+                  rescan.replacement.grid === p.grid &&
+                  rescan.replacement.fingerprint === p.fingerprint
+                    ? rescan.previous
+                    : undefined
+                }
                 {...desk}
                 retake={() => {
                   if (p.origin === "实拍还原") T({ old: p });
@@ -381,12 +573,37 @@ export function Studio() {
             )}
           </div>
           {!!p.scanFlags?.length && (
-            <p className="scan-hint" role="status">
-              实拍待核 {p.scanFlags.length} 格 · AI 遮挡{" "}
-              {p.scanFlags.filter((f) => f.source === "ai-occluded").length} 格
-              · 本机补色{" "}
-              {p.scanFlags.filter((f) => f.source === "inferred").length} 格
-            </p>
+            <details className="scan-hint">
+              <summary>
+                实拍待核 {p.scanFlags.length} 格 · AI 遮挡{" "}
+                {p.scanFlags.filter((f) => f.source === "ai-occluded").length}{" "}
+                格 · 本机补色{" "}
+                {
+                  p.scanFlags.filter(
+                    (f) => f.inferred || f.source === "inferred",
+                  ).length
+                }{" "}
+                格
+              </summary>
+              {p.scanFlags.map((f) => (
+                <div key={f.i}>
+                  第 {Math.floor(f.i / p.cfg.w) + 1} 行第 {(f.i % p.cfg.w) + 1}{" "}
+                  列 ·{" "}
+                  {f.kind
+                    ? {
+                        color: "颜色",
+                        extra: "多豆",
+                        missing: "缺豆",
+                        alignment: "对齐",
+                        occluded: "遮挡",
+                      }[f.kind]
+                    : f.source === "inferred"
+                      ? "本机推断"
+                      : "待核"}{" "}
+                  {f.id >= 0 ? codes[f.id] : "空"}
+                </div>
+              ))}
+            </details>
           )}
           {output && (
             <Output p={p} db={db} update={save} close={() => O(false)} />
@@ -461,9 +678,7 @@ export function Studio() {
                           <button
                             key={name}
                             className={
-                              isHomePrimary
-                                ? "solid5 benchPrimary5"
-                                : undefined
+                              isHomePrimary ? "solid5 benchPrimary5" : undefined
                             }
                             aria-label={home ? name : undefined}
                             aria-describedby={
@@ -779,6 +994,7 @@ export function Studio() {
                     ...edit,
                     id: uid(),
                     batch: uid(),
+                    fingerprint: crypto.randomUUID(),
                     done: [],
                     ready: [],
                     stage: "创作",
@@ -814,7 +1030,18 @@ export function Studio() {
       )}
       {scan && (
         <BoardScan
-          close={() => T(null)}
+          close={() => {
+            scanLeaveGuardRef.current = null;
+            scanRef.current = null;
+            T(null);
+            if (window.history.state?.scanSentinel) {
+              poppingSentinelRef.current = true;
+              historyIdxRef.current = Math.max(0, historyIdxRef.current - 1);
+              window.history.back();
+            }
+          }}
+          registerLeaveGuard={registerScanLeaveGuard}
+          ensureBackFloor={ensureScanBackFloor}
           spec={scan.old?.spec}
           initialSize={scan.old?.cfg}
           specLocked={specLocked}
@@ -847,11 +1074,27 @@ export function Studio() {
                   );
             if (spec !== work.spec) work.ready = [];
             work.catalogVersion =
-              saveOptions?.catalogVersion ??
-              (grid.some((id) => id >= CORE_PALETTE_COUNT)
-                ? CATALOG_MARD_291
-                : CATALOG_MARD_221);
+              saveOptions?.catalogVersion ?? inferCatalogVersionForGrid(grid);
+            work.scanAppearance = saveOptions?.scanAppearance;
+            if (old && old.id === work.id) {
+              if (work.history === old.history)
+                work.history = [
+                  { ...scanState(old), grid: old.grid, time: old.time },
+                  ...old.history,
+                ].slice(0, 12);
+              work.fingerprint = crypto.randomUUID();
+              beforeRescan.current = { replacement: work, previous: old };
+            } else if (saveOptions?.initialGrid?.length === grid.length) {
+              work.original = saveOptions.initialGrid;
+            }
             work.scanFlags = saveOptions?.scanFlags;
+            work.scanLimit = saveOptions?.scanLimit;
+            work.scanLocks = saveOptions?.scanLocks;
+            work.scanOriginal = saveOptions?.scanOriginal;
+            work.history = [
+              ...(saveOptions?.history ?? []),
+              ...work.history,
+            ].slice(0, 12);
             work.scanOcclusion = saveOptions?.occluded === true;
             work.ref = warped ?? work.ref;
             work.layer = {
@@ -864,8 +1107,10 @@ export function Studio() {
             work.spec = spec;
             work.bw = w;
             work.bh = h;
-            create(work);
+            scanLeaveGuardRef.current = null;
+            scanRef.current = null;
             T(null);
+            create(work);
           }}
         />
       )}

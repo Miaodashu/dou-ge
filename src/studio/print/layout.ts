@@ -37,18 +37,36 @@ function drawGrid(p: Painter, c: Chart, a: Area) {
   const line = Math.min(0.32, cell * 0.043);
   for (let row = 0; row < a.height; row++) {
     for (let col = 0; col < a.width; col++) {
-      const id = c.grid[(a.y + row) * c.w + a.x + col];
+      const index = (a.y + row) * c.w + a.x + col;
+      const id = c.grid[index];
       if (id === -1) continue;
       const color = c.colors[id];
+      const fill = c.fills?.[index] ?? color;
       const x = left + col * cell,
         y = top + row * cell;
-      p.rect(x, y, cell, cell, color.hex);
+      p.rect(x, y, cell, cell, fill.hex);
+      if (c.fallback?.[index])
+        p.rect(
+          x + cell * 0.81,
+          y + cell * 0.06,
+          cell * 0.13,
+          cell * 0.13,
+          fill.ink,
+        );
+      if (c.inferred?.[index])
+        p.rect(
+          x + cell * 0.06,
+          y + cell * 0.06,
+          cell * 0.13,
+          cell * 0.13,
+          fill.ink,
+        );
       p.text(
         color.code,
         x + cell / 2,
         y + cell / 2,
         cell * 0.46,
-        color.ink,
+        fill.ink,
         cell * 0.86,
         "center",
         true,
@@ -173,6 +191,8 @@ export function drawPage(p: Painter, c: Chart, pageIndex: number, png = false) {
       mid = top + (pitch - 1.4) / 2;
     p.rect(x, top, 170, pitch - 1.4, (i % rows) % 2 ? "#fafbf9" : "#f1f6f4");
     p.rect(x + 4, mid - pitch * 0.32, 17, pitch * 0.64, item.hex);
+    if (item.sample)
+      p.rect(x + 4, mid - pitch * 0.32, 8.5, pitch * 0.64, item.sample);
     p.text(item.code, x + 27, mid, size, ink, 32, "left", true);
     p.text(item.name, x + 63, mid, size * 0.92, muted, 62);
     p.text(String(item.count), x + 162, mid, size, ink, 33, "right", true);

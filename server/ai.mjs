@@ -453,6 +453,7 @@ export function aiService(request = fetch, options = {}) {
         if (!lease.ok) return reply(429, { error: lease.reason });
         releaseGuard = lease.release;
         const rawText = await provider.analyze({
+          singleAttempt: true,
           apiKey: v.key,
           model: visionModel,
           prompt: buildVisionPrompt({
@@ -535,6 +536,8 @@ export function aiService(request = fetch, options = {}) {
           return reply(401, { error: "视觉模型配置无效，请重新连接" });
         }
 
+        if (b.allowedPalette?.length > 291 || b.suspectCells?.length > 240)
+          return reply(400, { error: "补丁授权列表超限" });
         const cleanPalette = [];
         const allowedCodes = [];
         if (Array.isArray(b.allowedPalette)) {
@@ -591,6 +594,7 @@ export function aiService(request = fetch, options = {}) {
         releaseGuard = lease.release;
 
         const rawText = await provider.analyze({
+          singleAttempt: true,
           apiKey: v.key,
           model: visionModel,
           prompt: buildPatchPrompt({
@@ -606,6 +610,7 @@ export function aiService(request = fetch, options = {}) {
           signal: ctrl.signal,
         });
         const out = sanitizeVisionPatch(rawText, {
+          rejectConflicts: true,
           cols: b.cols,
           rows: b.rows,
           allowedCodes: allowedCodes.length > 0 ? allowedCodes : undefined,

@@ -548,6 +548,18 @@ const REPAIR_STATS = `${REPAIR_BEADS} 颗　2 色`;
 // the plausibility gate must refuse it rather than overwrite a good draft.
 const BLANK = new Array(W * H).fill(-1);
 
+
+async function chooseOccupancy(p) {
+  const review = p.getByRole("dialog", {name:"核对增删格"});
+  await expect(review).toBeVisible();
+  await expect(review.getByRole("checkbox",{checked:true})).toHaveCount(0);
+  const choices = await review.getByRole("checkbox").all();
+  expect(choices.length).toBeGreaterThan(0);
+  await review.getByRole("button", { name: /^全选增删/ }).click();
+  await expect(review.getByRole("checkbox",{checked:true})).toHaveCount(choices.length);
+  await btn(review,"应用所选改动").click();
+}
+
 test("AI repair replaces the draft with the model's chart and can be undone", async ({
   page: p,
 }) => {
@@ -567,6 +579,7 @@ test("AI repair replaces the draft with the model's chart and can be undone", as
   // Switch to full redraw to exercise the whole-board replacement branch.
   await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
+  await chooseOccupancy(p);
 
   // The model's chart is what the panel now shows. Asking for the grid size in
   // the prompt is load-bearing: without it the model returns a plausible chart at
@@ -602,6 +615,7 @@ test("AI repair replaces the draft with the model's chart and can be undone", as
 
   // Re-apply, then commit: the saved work must carry the repaired grid.
   await btn(dialog, "AI 修图").click();
+  await chooseOccupancy(p);
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   await btn(dialog, "进入像素编辑").click();
   await saved(p);
@@ -628,6 +642,7 @@ test("the better of two model draws wins", async ({ page: p }) => {
   await openAdvancedTools(dialog);
   await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
+  await chooseOccupancy(p);
 
   // The blank first draw must not win: the panel shows the solid chart.
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
@@ -665,12 +680,10 @@ test("an unusable model result falls back instead of destroying the draft", asyn
   expect(work.grid).toEqual(TRUTH_IDS);
 });
 
-test("re-scanning after a repair drops back to the local reading", async ({
+test("retuning retains accepted changes and can return to the previous revision", async ({
   page: p,
 }) => {
-  // The button hint promises that nudging a tuning control returns to the local
-  // result. The repair is sampled from the *previous* reading, so leaving it on
-  // screen after a re-scan would show a grid that no longer describes the photo.
+  // Accepted changes survive local tuning until explicitly undone.
   const bodies = [];
   await mockAI(p, flatChart(REPAIR_CHART), bodies);
   await p.goto("/");
@@ -681,16 +694,18 @@ test("re-scanning after a repair drops back to the local reading", async ({
   await openAdvancedTools(dialog);
   await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
+  await chooseOccupancy(p);
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   const callsAfterRepair = bodies.length;
 
   await dialog.locator("#scan-sens").fill("80");
 
-  // Back to the local reading: the AI-only affordances are gone.
-  await expect(dialog.locator(".scan-stats")).not.toContainText("AI 修图后");
+  await expect(dialog.locator(".scan-stats")).toContainText("AI 修图后");
+  await expect(btn(dialog, "撤销修图")).toBeVisible();
+  await btn(dialog, "撤销本次调整").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
+  await btn(dialog, "撤销修图").click();
   await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
-  await expect(btn(dialog, "AI 修图")).toBeVisible();
-  await expect(btn(dialog, "撤销修图")).toHaveCount(0);
   // The model is not called again by a slider move.
   expect(bodies).toHaveLength(callsAfterRepair);
 });
@@ -740,6 +755,7 @@ test("vendors without a negative-prompt field get the negatives folded in", asyn
   await openAdvancedTools(dialog);
   await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
+  await chooseOccupancy(p);
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
 
   expect(bodies.length).toBeGreaterThan(0);
@@ -1174,7 +1190,7 @@ test("AC-08: AI analysis confirms first and +/-1 relocks locally without another
     dialog.getByRole("heading", { name: /对齐四个角/ }),
   ).toBeVisible();
 
-  p.once("dialog", (d) => d.accept());
+  acceptDialogs(p);
   await scanWithVision(dialog);
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
   await expect(dialog.locator(".scan-stats")).toContainText("8 × 8 格");
@@ -1697,6 +1713,7 @@ test("AC-09: switching from pure vision to an image-capable session unlocks AI r
   acceptDialogs(p);
   await btn(dialog, "全图重绘").click();
   await btn(dialog, "AI 修图").click();
+  await chooseOccupancy(p);
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   expect(bodies).toHaveLength(2);
 });
@@ -2360,8 +2377,9 @@ test("AC-01, AC-03, AC-04 & AC-05: pure-vision VLM Grid Patch locks high-confide
   expect(patchBodies).toHaveLength(0);
 
   // Accept confirmation -> applies suspect cell (3,2) while protecting manual anchors (1,1) & (2,1)
-  p.once("dialog", (d) => d.accept());
+  acceptDialogs(p);
   await btn(dialog, "AI 补丁精修").click();
+  await chooseOccupancy(p);
 
   await expect(dialog.locator(".scan-stats")).toContainText("AI 补丁精修后");
   expect(patchBodies).toHaveLength(1);
@@ -2388,6 +2406,7 @@ test("AC-01, AC-03, AC-04 & AC-05: pure-vision VLM Grid Patch locks high-confide
   await expect(dialog.locator(".scan-grid > span.diff-hit")).toHaveCount(0);
 
   await btn(dialog, "进入像素编辑").click();
+  await btn(p.getByRole("dialog",{name:"核对将保存的修后稿"}), "确认保存修后稿").click();
   await saved(p);
   const [work] = (await db(p)).works;
   expect(work.grid[10]).toBe(F5_ID);
@@ -2691,16 +2710,19 @@ test("scan-guard AC-01, AC-04 & AC-06: accepted external import survives 0-suspe
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   await expect(btn(dialog, "撤销修图")).toBeVisible();
 
-  // 5) Sequential stacking: `AI 补丁精修` starts from the 52-bead chart (not 40-bead initial scan!) -> 53 beads
-  mode = "ok";
-  await btn(dialog, "AI 补丁精修").click();
-  await expect(dialog.locator(".scan-stats")).toContainText(`${REPAIR_BEADS + 1} 颗`);
-  await expect(btn(dialog, "退回初稿")).toBeVisible();
-
-  // Step-by-step undo: 53 -> 52 -> 40
-  await btn(dialog, "撤销修图").click();
+  // Imported occupancy already exceeds the cumulative patch budget.
+  mode="ok";
+  await btn(dialog,"AI 补丁精修").click();
+  await expect(dialog.getByText(/增删占格过多/)).toBeVisible();
+  expect(patchCount).toBe(1);
   await expect(dialog.locator(".scan-stats")).toContainText(REPAIR_STATS);
   await btn(dialog, "撤销修图").click();
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
+  // The same one-cell patch fits the budget again on the original board.
+  await btn(dialog,"AI 补丁精修").click();
+  await chooseOccupancy(p);
+  await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS+1} 颗`);
+  await btn(dialog,"撤销修图").click();
   await expect(dialog.locator(".scan-stats")).toContainText(`${BEADS} 颗`);
 });
 
@@ -2903,6 +2925,7 @@ test("scan-guard AC-03 & AC-04: watermark inspect decoupled from local inpaint, 
   // Patch inside watermark region applies cleanly in `local_guarded` (not locked out!)
   await openAdvancedTools(dialog);
   await btn(dialog, "AI 补丁精修").click();
+  await chooseOccupancy(p);
   await expect(dialog.locator(".scan-stats")).toContainText("AI 补丁精修后");
 
   // Lock cell 2 as H7 via `点格改色`, then restrict palette pool to `F5 A4` (excludes H7)
@@ -3000,6 +3023,7 @@ test("scan-guard AC-05 & AC-06: 390x844 step scroll-to-top + focus, 12-colour 13
   acceptDialogs(p);
   await openAdvancedTools(dialog);
   await btn(dialog, "AI 补丁精修").click();
+  await chooseOccupancy(p);
   const limitRegion = dialog.getByRole("region", { name: "限色超限处理" });
   await expect(limitRegion).toContainText("新增颜色超出 12 色上限");
   await btn(limitRegion, "映射到当前 12 色并应用").click();
@@ -3010,6 +3034,7 @@ test("scan-guard AC-05 & AC-06: 390x844 step scroll-to-top + focus, 12-colour 13
   // Also verify `放开 12 色上限并应用`
   await btn(dialog, "撤销修图").click();
   await btn(dialog, "AI 补丁精修").click();
+  await chooseOccupancy(p);
   await expect(limitRegion).toBeVisible();
   await btn(limitRegion, "放开 12 色上限并应用").click();
   await expect(dialog.getByLabel("限色归并到 12 色")).not.toBeChecked();
@@ -3154,10 +3179,12 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
           return origFetch(url, init);
         }
         window.__pipeCount++;
+        window.__pipeBody = JSON.parse(init.body);
         const enc = new TextEncoder();
         const stream = new ReadableStream({
           start(controller) {
             window.__pushPipeLine = (obj) => {
+              if(obj.type==="result")Object.assign(obj,{draftRevision:window.__pipeBody.draftRevision,reviewRoundsUsed:0});
               controller.enqueue(enc.encode(JSON.stringify(obj) + "\n"));
             };
             window.__finishPipe = () => controller.close();
@@ -3259,7 +3286,35 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
   });
   await expect(loader).toContainText("Step 3/4 同屏比色卡合簇定色…");
 
-  // Push degraded Step 5 + final result -> preserves Step 4 unified clusters & shows warning
+  // A partial reply never replaces the pinned draft. Retry with a complete
+  // proposal from the actual client grid, keeping occupancy and locks.
+  const sent = await p.evaluate(()=>window.__pipeBody);
+  expect(sent.scanEvidence.version).toBe(1);
+  expect(sent.scanEvidence.groups.flatMap(g=>g.cells).sort((a,b)=>a-b)).toEqual(
+    sent.baseGrid.flatMap((id,i)=>id<0 ? [] : [i]));
+  await p.evaluate(()=>{
+    window.__pushPipeLine({type:"result",ok:true,degraded:true,cols:8,rows:8,
+      partialWarning:"微距限流",grid:window.__pipeFixture.pipeGrid,steps:[],clusters:[]});
+    window.__finishPipe();
+    window.__waitPipe=new Promise(resolve=>{window.__pipeReady=resolve;});
+  });
+  await expect(dialog.getByText(/已保留调用前原稿/)).toBeVisible();
+  await expect(dialog.locator(".scan-stats")).not.toContainText("AI 深度还原后");
+  await btn(dialog, "AI 深度还原").click();
+  await p.evaluate(()=>window.__waitPipe);
+  expect(await p.evaluate(()=>window.__pipeBody.baseGrid)).toEqual(sent.baseGrid);
+  const available=sent.baseGrid.flatMap((id,i)=>id>=0&&i!==1?[i]:[]);
+  // Keep the proposal under the same area guard used on the server.
+  const free=available.slice(0,Math.floor(available.length*.3));
+  expect(free.length).toBeGreaterThan(1);
+  const split = Math.ceil(free.length/2);
+  await p.evaluate(({free,split})=>{
+    const fx = window.__pipeFixture;
+    fx.cluster1Cells = free.slice(0,split);
+    fx.cluster2Cells = free.slice(split);
+    fx.accepted = window.__pipeBody.baseGrid.slice();
+    free.forEach((i,k)=>{fx.accepted[i]=fx.pipeGrid[k<split ? 8 : 40];});
+  },{free,split});
   await p.evaluate(() => {
     const fx = window.__pipeFixture;
     const steps = [
@@ -3304,19 +3359,19 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
         index: 5,
         total: 5,
         label: "微距切片精修五官细节",
-        status: "degraded",
-        summary: "微距限流跳过，已完整保住前序合簇定色成果",
+        status: "skipped",
+        summary: "全盘只提议合色，保留原有占格",
         ms: 300,
       },
     ];
     window.__pushPipeLine({
       type: "result",
       ok: true,
-      degraded: true,
-      partialWarning: "微距精修部分跳过（请求过于频繁），已完整保住前序合簇定色成果",
+      degraded: false,
+      partialWarning: "",
       cols: 8,
       rows: 8,
-      grid: fx.pipeGrid,
+      grid: fx.accepted,
       confirmedPaletteIds: [
         fx.pipeGrid[8],
         fx.pipeGrid[40],
@@ -3338,8 +3393,8 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
           mardCode: "H7",
           paletteId: fx.pipeGrid[40],
           hex: fx.blackHex,
-          cellCount: 16,
-          cellIndices: Array.from({ length: 16 }, (_, k) => 40 + k),
+          cellCount: fx.cluster2Cells.length,
+          cellIndices: fx.cluster2Cells,
           topCandidates: ["H7", "H6"],
           mergedFrom: [2],
         },
@@ -3362,9 +3417,9 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
   await expect(dialog.locator(".scan-stats")).toContainText("AI 深度还原后");
   await expect(
     dialog.getByRole("status", { name: "AI 流水线节点进度" }),
-  ).toContainText("已完整保住前序合簇定色成果");
+  ).toContainText("全盘只提议合色");
   pipelineCalls = await p.evaluate(() => window.__pipeCount);
-  expect(pipelineCalls).toBe(1);
+  expect(pipelineCalls).toBe(2);
 
   // AC-05: 0ms One-Click Cluster Recolor (`色簇一键换色`) swaps Cluster #1 from F5 -> G1 with 0 network calls!
   const recolorRegion = dialog.getByRole("region", { name: "色簇一键换色" });
@@ -3377,7 +3432,7 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
   await expect(
     recolorRegion.getByRole("button", { name: "换色簇 #1 G1" }),
   ).toBeVisible();
-  expect(await p.evaluate(() => window.__pipeCount)).toBe(1); // ZERO extra network calls!
+  expect(await p.evaluate(() => window.__pipeCount)).toBe(2); // ZERO extra network calls!
 
   // Check 390x844 layout has zero horizontal overflow with trace + cluster picker rendered
   over = await overflowOf(dialog);
@@ -3401,8 +3456,8 @@ test("ai-step-pipeline AC-04, AC-05 & AC-06: minimal config fold, NDJSON live st
   const [work] = (await db(p)).works;
   expect(work.grid[0]).toBe(-1);
   expect(work.grid[1]).toBe(H1_ID);
-  expect(work.grid[8]).toBe(G1_ID);
-  expect(work.grid[40]).toBe(BLACK_ID);
+  expect(work.grid[free[0]]).toBe(G1_ID);
+  expect(work.grid[free[split]]).toBe(BLACK_ID);
 });
 
 test("scan-finish-v1 S2/S3/S4: 291 Chinese names, swatch multi-group merge, Canvas reference eyedropper with stock filter, and 3-piece offline HTML/PNG/PDF export at 390px", async ({
@@ -3436,21 +3491,35 @@ test("scan-finish-v1 S2/S3/S4: 291 Chinese names, swatch multi-group merge, Canv
   await p.reload();
 
   const dialog = await scanBoard(p);
-  // Open Swatches workbench: verify 291/221 toggle, checkbox merge, and undo
+  // Open Swatches workbench: verify 249 default toggle, checkbox merge, and undo
   await dialog.locator(".scan-swatches summary").click();
   await expect(
-    dialog.getByRole("button", { name: "MARD 291 全色卡（含扩展）" }),
+    dialog.getByRole("button", { name: "MARD 249 实色（默认）" }),
   ).toHaveAttribute("aria-pressed", "true");
   const mergeBoxes = dialog.locator(
     '.scan-materials input[type="checkbox"][aria-label^="勾选合并 "]',
   );
   expect(await mergeBoxes.count()).toBeGreaterThanOrEqual(2);
+  const readIds = () => dialog.locator(".scan-grid > span").evaluateAll(nodes=>nodes.map(el=>el.dataset.paletteId));
+  const originalIds=await readIds();
+  await dialog.getByLabel("模拟照片填色 · 色号估配").uncheck();
+  expect(await readIds()).toEqual(originalIds);
+  await dialog.getByLabel("模拟照片填色 · 色号估配").check();
   await mergeBoxes.nth(0).check();
   await mergeBoxes.nth(1).check();
   await dialog.getByRole("button", { name: "一键合并色组" }).click();
   await expect(
     dialog.getByRole("button", { name: "撤销上次色组调整" }),
   ).toBeVisible();
+  const mergedIds=await readIds();
+  expect(mergedIds).not.toEqual(originalIds);
+  await dialog.getByLabel("离线色数上限").check();
+  await btn(dialog, "撤销本次调整").click();
+  expect(await readIds()).toEqual(mergedIds);
+  await btn(dialog, "撤销本次调整").click();
+  expect(await readIds()).toEqual(originalIds);
+  await btn(dialog, "重做调整").click();
+  expect(await readIds()).toEqual(mergedIds);
 
   let over = await overflowOf(dialog);
   expect(over.doc).toBeLessThanOrEqual(1);
@@ -3636,7 +3705,19 @@ test("P0-2 & P1-3 regression: Step 3 live MARD 291->221 switch remaps >=221 bead
   await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
 
   await dialog.locator(".scan-swatches summary").click();
-  // Default MARD 291 picks extended Q3 / Y1
+  // Default MARD 249 solid tier excludes optical beads Q3 / Y1!
+  await expect(
+    dialog.getByRole("button", { name: "MARD 249 实色（默认）" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.locator(".scan-materials")).not.toContainText(/Q3|Y1/);
+
+  // Click "MARD 291 全色（含珠光/夜光特殊豆）" -> unlocks extended optical Q3 / Y1
+  await dialog
+    .getByRole("button", { name: "MARD 291 全色（含珠光/夜光特殊豆）" })
+    .click();
+  await expect(
+    dialog.getByRole("button", { name: "MARD 291 全色（含珠光/夜光特殊豆）" }),
+  ).toHaveAttribute("aria-pressed", "true");
   await expect(dialog.locator(".scan-materials")).toContainText(/Q3|Y1/);
 
   // Click "MARD 221 核心色" -> immediately re-solves in <50ms and removes all P/Q/R/T/Y/ZG codes!
@@ -3688,4 +3769,317 @@ test("P0-2 & P1-3 regression: Step 3 live MARD 291->221 switch remaps >=221 bead
   const worksAfter = (await db(p)).works;
   const newest = worksAfter[0];
   expect(new Set(newest.grid.filter((x) => x >= 0)).size).toBeLessThanOrEqual(13);
+});
+
+test("occupancy review defaults to no grants, preserves cancellation and supports partial approval and redo", async ({page:p})=>{
+ const bodies=[];
+ await mockAI(p,flatChart(REPAIR_CHART),bodies);
+ await p.goto("/");
+ await connectAI(p);
+ acceptDialogs(p);
+ const dialog=await scanBoard(p);
+ await openAdvancedTools(dialog);
+ await btn(dialog,"全图重绘").click();
+ const ids=()=>dialog.locator(".scan-grid > span").evaluateAll(nodes=>nodes.map(n=>Number(n.dataset.paletteId)));
+ const original=await ids();
+ const changes=original.flatMap((id,i)=>(id<0)!==(REPAIR_CHART[i]===-1)?[i]:[]);
+ expect(changes.length).toBeGreaterThan(1);
+ const modal=p.getByRole("dialog",{name:"核对增删格"});
+ await btn(dialog,"AI 修图").click();
+ await expect(modal.getByRole("checkbox")).toHaveCount(changes.length);
+ await expect(modal.getByRole("checkbox",{checked:true})).toHaveCount(0);
+ await modal.getByRole("checkbox").first().check();
+ await btn(modal,"取消并保留原稿").click();
+ expect(await ids()).toEqual(original);
+ await expect(btn(dialog,"撤销修图")).toHaveCount(0);
+ await btn(dialog,"AI 修图").click();
+ await expect(modal).toBeVisible();
+ await expect(modal.getByRole("checkbox",{checked:true})).toHaveCount(0);
+ await modal.getByRole("checkbox").first().check();
+ await btn(modal,"应用所选改动").click();
+ await expect(btn(dialog,"撤销修图")).toBeVisible();
+ const after=await ids();
+ expect(after[changes[0]]<0).not.toBe(original[changes[0]]<0);
+ for(const i of changes.slice(1))expect(after[i]).toBe(original[i]);
+ await btn(dialog,"撤销修图").click();
+ expect(await ids()).toEqual(original);
+ await btn(dialog,"重做调整").click();
+ expect(await ids()).toEqual(after);
+ expect(bodies).toHaveLength(4);
+});
+
+test("read-only review keeps existing unresolved locations, warns on Esc and saves without adding undo steps",async({page:p})=>{
+  await mockAI(p,flatChart(REPAIR_CHART),[],{caps:{visionAnalyze:true}});
+  let calls=0;
+  await p.route("**/api/studio/pipeline",r=>{
+    const body=r.request().postDataJSON();
+    expect(body.reviewOnly).toBe(true);
+    expect(body.maxReviewRounds).toBe(1);
+    calls++;
+    return r.fulfill({json:{type:"result",ok:true,cols:body.cols,rows:body.rows,draftRevision:body.draftRevision,
+      degraded:false,partialWarning:"",reviewRoundsUsed:1,clusters:[],confirmedPaletteIds:[],grid:body.baseGrid,
+      reviewIssues:calls===1?[{cellIndex:2,kind:"occluded"}]:[],steps:[{id:"review",status:"done",index:1,total:1}]}});
+  });
+  await p.goto("/");
+  await connectAI(p);
+  acceptDialogs(p);
+  const dialog=await scanBoard(p);
+  const ids=()=>dialog.locator(".scan-grid > span").evaluateAll(nodes=>nodes.map(n=>Number(n.dataset.paletteId)));
+  const grid=await ids();
+  await btn(dialog,"仅复核原图（只标疑点）").click();
+  await expect(dialog.getByText(/本次新增 1 处/)).toBeVisible();
+  await btn(dialog,"仅复核原图（只标疑点）").click();
+  await expect(dialog.getByText(/本次新增 0 处，当前 1 处未决/)).toBeVisible();
+  await expect(btn(dialog,"撤销本次调整")).toHaveCount(0);
+  expect(await ids()).toEqual(grid);
+  await p.keyboard.press("Escape");
+  const guard=dialog.getByRole("region",{name:"未保存修改提醒"});
+  await expect(guard).toContainText("1 处未决批注");
+  await btn(guard,"先保存副本").click();
+  await saved(p);
+  const [work]=(await db(p)).works;
+  expect(work.grid).toEqual(grid);
+  expect(work.scanFlags.find(f=>f.i===2)).toMatchObject({kind:"occluded",source:"ai-occluded"});
+  expect(calls).toBe(2);
+});
+
+test("AC-05 (N4 & B1): read-only review annotations block hash jumps, goBack and goForward without scanSentinel leaks or forward-stack corruption", async ({
+  page: p,
+}) => {
+  await mockAI(p, flatChart(REPAIR_CHART), [], { caps: { visionAnalyze: true } });
+  await p.route("**/api/studio/pipeline", (r) => {
+    const body = r.request().postDataJSON();
+    return r.fulfill({
+      json: {
+        type: "result",
+        ok: true,
+        cols: body.cols,
+        rows: body.rows,
+        draftRevision: body.draftRevision,
+        degraded: false,
+        partialWarning: "",
+        reviewRoundsUsed: 1,
+        clusters: [],
+        confirmedPaletteIds: [],
+        grid: body.baseGrid.slice(),
+        reviewIssues: [{ cellIndex: 1, kind: "color" }],
+        steps: [{ id: "review", status: "done", index: 1, total: 1 }],
+      },
+    });
+  });
+
+  // B1 Repro A: about:blank -> /#首页 -> scan with unsaved annotation -> discard close -> 1 goBack() returns to about:blank and scanSentinel is cleared
+  await p.goto("about:blank");
+  await p.goto("/#首页");
+  await connectAI(p);
+  acceptDialogs(p);
+
+  let dialog = await scanBoard(p);
+  await btn(dialog, "仅复核原图（只标疑点）").click();
+  await expect(dialog.getByRole("region", { name: "AI 原图复核" })).toBeVisible();
+  await btn(dialog, "关闭").click();
+  let guard = dialog.getByRole("region", { name: "未保存修改提醒" });
+  await expect(guard).toContainText("还有 1 处未决批注");
+  await btn(guard, "放弃本次修改并关闭").click();
+  await expect(dialog).toHaveCount(0);
+  await expect
+    .poll(() => p.evaluate(() => window.history.state?.scanSentinel ?? null))
+    .toBeNull();
+  await p.goBack();
+  expect(p.url()).toBe("about:blank");
+
+  // Re-enter /#首页: test hash jump interception + immediate save race + goBack()
+  await p.goto("/#首页");
+  await connectAI(p);
+  dialog = await scanBoard(p);
+  await btn(dialog, "仅复核原图（只标疑点）").click();
+  await expect(dialog.getByRole("region", { name: "AI 原图复核" })).toBeVisible();
+
+  await p.evaluate(() => {
+    window.location.hash = "作品库";
+  });
+  guard = dialog.getByRole("region", { name: "未保存修改提醒" });
+  await expect(guard).toContainText("还有 1 处未决批注");
+  await expect(dialog).toBeVisible();
+  await expect
+    .poll(() => decodeURIComponent(new URL(p.url()).hash))
+    .toBe("#首页");
+  await btn(guard, "继续核对").click();
+  await expect(guard).toHaveCount(0);
+
+  // Real browser goBack() on #首页 must ALSO keep dialog & annotations intact
+  await p.goBack();
+  await p.waitForTimeout(200);
+  await expect(dialog).toBeVisible();
+  await expect(guard).toContainText("还有 1 处未决批注");
+  await expect(dialog.getByRole("region", { name: "AI 原图复核" })).toBeVisible();
+
+  // Save work -> transitions cleanly to #work/<id> and persists scanFlags details
+  await btn(dialog, "进入像素编辑").click();
+  await saved(p);
+  const workUrl = p.url();
+  expect(workUrl).toMatch(/#work\//);
+  const hintDetails = p.locator("details.scan-hint");
+  await expect(hintDetails).toBeVisible();
+  await hintDetails.locator("summary").click();
+  await expect(hintDetails).toContainText(/第 1 行第 2 列 · 颜色/);
+
+  // Retake from #work/<id> -> run read-only review -> real browser goBack()
+  await btn(p, "显示").click();
+  await btn(p, "重新框选实拍照片").click();
+  dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "retake.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  await btn(dialog, "开始还原").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  await btn(dialog, "仅复核原图（只标疑点）").click();
+  await expect(dialog.getByRole("region", { name: "AI 原图复核" })).toBeVisible();
+
+  await p.goBack();
+  await p.waitForTimeout(200);
+  await expect(dialog).toBeVisible();
+  expect(p.url()).toBe(workUrl);
+  const retakeGuard = dialog.getByRole("region", { name: "未保存修改提醒" });
+  await expect(retakeGuard).toContainText("还有 1 处未决批注");
+  await expect(dialog.getByRole("region", { name: "AI 原图复核" })).toBeVisible();
+
+  // Discard and close -> 1 goBack() cleanly returns to #首页 (history stack intact!)
+  await btn(retakeGuard, "放弃本次修改并关闭").click();
+  await expect(dialog).toHaveCount(0);
+  await p.goBack();
+  await expect(p.getByRole("heading", { name: "工作台" })).toBeVisible();
+
+  // B1 Repro B: #首页 -> #创作 -> #作品库 -> goBack() to #创作 -> open scan + annotation -> goForward() blocked WITHOUT overwriting forward #作品库 slot!
+  const nav = p.getByRole("navigation", { name: "工作室导航" });
+  await nav.getByRole("button", { name: "创作" }).click();
+  await expect
+    .poll(() => decodeURIComponent(new URL(p.url()).hash))
+    .toBe("#创作");
+  await nav.getByRole("button", { name: "作品库" }).click();
+  await expect
+    .poll(() => decodeURIComponent(new URL(p.url()).hash))
+    .toBe("#作品库");
+  await p.goBack();
+  await expect
+    .poll(() => decodeURIComponent(new URL(p.url()).hash))
+    .toBe("#创作");
+
+  await p.getByRole("button", { name: /^实拍还原/ }).click();
+  dialog = p.getByRole("dialog", { name: "实拍还原" });
+  await dialog.getByLabel("宽（格）").fill("8");
+  await dialog.getByLabel("高（格）").fill("8");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "board.png",
+    mimeType: "image/png",
+    buffer: photo(),
+  });
+  await expect(dialog.getByText(/左上 \(20, 20\)/)).toBeVisible();
+  await btn(dialog, "开始还原").click();
+  await expect(dialog.getByRole("heading", { name: /核对豆稿/ })).toBeVisible();
+  await btn(dialog, "仅复核原图（只标疑点）").click();
+  await expect(dialog.getByRole("region", { name: "AI 原图复核" })).toBeVisible();
+
+  await p.goForward();
+  guard = dialog.getByRole("region", { name: "未保存修改提醒" });
+  await expect(guard).toContainText("还有 1 处未决批注");
+  await expect(dialog).toBeVisible();
+  await expect
+    .poll(() => decodeURIComponent(new URL(p.url()).hash))
+    .toBe("#创作");
+
+  await btn(guard, "放弃本次修改并关闭").click();
+  await expect(dialog).toHaveCount(0);
+  await p.goForward();
+  await expect
+    .poll(() => decodeURIComponent(new URL(p.url()).hash))
+    .toBe("#作品库");
+  await p.goBack();
+  await expect
+    .poll(() => decodeURIComponent(new URL(p.url()).hash))
+    .toBe("#创作");
+  await p.goBack();
+  await expect
+    .poll(() => decodeURIComponent(new URL(p.url()).hash))
+    .toBe("#首页");
+});
+
+test("AC-05, AC-06 & B2: occupancy review 0-checked recolor copy + batch selection without 24 popups, Step 3 stockOnly resize blocks optical beads, and 710x820 zero overflow", async ({
+  page: p,
+}) => {
+  await p.setViewportSize({ width: 710, height: 820 });
+  // REPAIR_CHART has both additions (empty -> bead), deletions (bead -> empty) and recolored cells vs TRUTH
+  await mockAI(p, flatChart(REPAIR_CHART), []);
+  await p.goto("/");
+  // Seed stock with optical P12 and solid H7/C3 across both 2.6mm and 5mm specs to test B2 Step 3 stockOnly resize filter
+  await p.evaluate(async () => {
+    const { readDB, commit, ledger } = await import("/src/studio/model.ts");
+    const cur = await readDB();
+    const next = ledger(cur, "测试库存", {
+      "MARD · 2.6 mm/P12": 200,
+      "MARD · 2.6 mm/H7": 200,
+      "MARD · 2.6 mm/C3": 200,
+      "MARD · 5 mm/P12": 200,
+      "MARD · 5 mm/H7": 200,
+      "MARD · 5 mm/C3": 200,
+    });
+    await commit(cur.rev, { ...next, rev: cur.rev + 1 });
+  });
+  await p.reload();
+  await connectAI(p);
+  acceptDialogs(p);
+
+  const dialog = await scanBoard(p);
+  const over710 = await overflowOf(dialog);
+  expect(over710.doc).toBeLessThanOrEqual(1);
+
+  await openAdvancedTools(dialog);
+  await btn(dialog, "全图重绘").click();
+  await btn(dialog, "AI 修图").click();
+
+  const modal = p.getByRole("dialog", { name: "核对增删格" });
+  await expect(modal).toBeVisible();
+  await expect(modal.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  // M1/F3: 0 checked + recolored > 0 shows explicit recolor-only label
+  await expect(
+    modal.getByRole("button", { name: /^仅应用 \d+ 格改色（不增删）$/ }),
+  ).toBeVisible();
+
+  // Batch group buttons: 仅选新增, 仅选删除, 全选增删, 清空勾选
+  await modal.getByRole("button", { name: /^仅选新增/ }).click();
+  const addedChecked = await modal.getByRole("checkbox", { checked: true }).count();
+  expect(addedChecked).toBeGreaterThan(0);
+  await expect(btn(modal, "应用所选改动")).toBeVisible();
+
+  await modal.getByRole("button", { name: /^仅选删除/ }).click();
+  const deletedChecked = await modal.getByRole("checkbox", { checked: true }).count();
+  expect(deletedChecked).toBeGreaterThan(0);
+
+  const totalBoxes = await modal.getByRole("checkbox").count();
+  await modal.getByRole("button", { name: /^全选增删/ }).click();
+  await expect(modal.getByRole("checkbox", { checked: true })).toHaveCount(totalBoxes);
+
+  await btn(modal, "清空勾选").click();
+  await expect(modal.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  await expect(
+    modal.getByRole("button", { name: /^仅应用 \d+ 格改色（不增删）$/ }),
+  ).toBeVisible();
+
+  await modal.getByRole("button", { name: /^仅选新增/ }).click();
+  await btn(modal, "应用所选改动").click();
+  await expect(btn(dialog, "撤销修图")).toBeVisible();
+  expect((await overflowOf(dialog)).doc).toBeLessThanOrEqual(1);
+
+  // B2/F2: Step 3 stockOnly + commitGridSize under default MARD-249 must never leak P12 optical beads
+  await btn(dialog, "全部展开").click();
+  await dialog.getByLabel("仅用豆仓有货色号").check();
+  const colsInput = dialog.getByLabel("列数");
+  await colsInput.fill("9");
+  await colsInput.press("Enter");
+  await expect(dialog.locator(".scan-stats")).toContainText("9 × 8 格");
+  await dialog.locator(".scan-swatches summary").click();
+  await expect(dialog.locator(".scan-materials")).not.toContainText("P12");
 });

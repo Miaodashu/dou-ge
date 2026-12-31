@@ -1,21 +1,38 @@
 // Session-only measurements. Palette IDs are valid within the active MARD catalogue.
 import {
   CATALOG_MARD_221,
+  CATALOG_MARD_249,
   CATALOG_MARD_291,
   CORE_PALETTE_COUNT,
   ciede2000Lab,
+  isSolidPaletteId,
+  isSpecialOpticalPaletteId,
   paletteCalibrated,
   paletteCieLab,
   paletteCodes,
   paletteHex,
+  paletteIdsForCatalog,
   paletteNamesZh,
   rgbToCieLab,
   scanCatalog,
+  solidPaletteIds,
+  type CatalogMode,
 } from "./color";
 import { oklabToRgb } from "./board-scan-superpixel";
 
 type Triple = [number, number, number];
-export { CATALOG_MARD_221, CATALOG_MARD_291, CORE_PALETTE_COUNT, scanCatalog };
+export {
+  CATALOG_MARD_221,
+  CATALOG_MARD_249,
+  CATALOG_MARD_291,
+  CORE_PALETTE_COUNT,
+  isSolidPaletteId,
+  isSpecialOpticalPaletteId,
+  paletteIdsForCatalog,
+  scanCatalog,
+  solidPaletteIds,
+  type CatalogMode,
+};
 
 export type RankedSwatch = {
   id: number;

@@ -7,7 +7,8 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { Popup } from "./common";
+import { OccupancyReview, type Proposal } from "./scan/OccupancyReview";
+import { Popup, Preview } from "./common";
 import {
   loadImage,
   pixelsToDataUrl,
@@ -67,13 +68,15 @@ import {
   type Region,
 } from "./scan/scan-geometry";
 import {
-  allPaletteIds,
   CATALOG_MARD_221,
+  CATALOG_MARD_249,
   CATALOG_MARD_291,
   CORE_PALETTE_COUNT,
-  corePaletteIds,
+  isSpecialOpticalPaletteId,
   paletteCodes,
   paletteHex,
+  paletteIdsForCatalog,
+  type CatalogMode,
 } from "../algorithm/color";
 import { cellTouchesNormalizedRegions } from "../algorithm/board-scan-shared";
 import {
@@ -101,6 +104,7 @@ import {
   latticeToCalibration,
   type OrthoCalibration,
 } from "./OrthoGridCalibrator";
+import { scanEvidence, acceptsMeasuredMerge } from "./scan/scan-evidence";
 import { ScanSwatches, type ColorPreview } from "./scan/ScanSwatches";
 import { PreselectedPaletteBar } from "./PreselectedPaletteBar";
 import {
@@ -159,9 +163,13 @@ type VisionAnalysis = {
 
 const CORNER_LABELS = ["左上", "右上", "右下", "左下"];
 
-type RepairKind = "ai_pipeline" | "ai" | "ai_patch" | "local";
+type RepairKind = "ai_pipeline" | "ai" | "ai_patch" | "local" | "import";
 
 type PipelineMeta = {
+  merge?: boolean;
+  writable?: number[];
+  inferred?: number[];
+  constraints?: { groups: number[][]; pairs: [number, number][] }[];
   reviewIssues?: ReviewIssue[];
   lowConfidenceCells?: number[];
   clusters?: PipelineClusterItem[];
@@ -171,6 +179,9 @@ type PipelineMeta = {
 };
 
 type RepairHistoryEntry = {
+  scan: ScanSnapshot | null;
+  manual: Map<number, number>;
+  basedOn: number[];
   outcome: RepairOutcome;
   kind: RepairKind;
   scope: RepairScope;
@@ -180,6 +191,8 @@ type RepairHistoryEntry = {
 export function BoardScan({
   close,
   create,
+  registerLeaveGuard,
+  ensureBackFloor,
   spec,
   initialSize,
   specLocked,
@@ -187,6 +200,8 @@ export function BoardScan({
   stock = {},
 }: {
   close: () => void;
+  registerLeaveGuard?: (guard: (() => boolean) | null) => void;
+  ensureBackFloor?: () => void;
   create: (
     grid: number[],
     w: number,
@@ -197,6 +212,12 @@ export function BoardScan({
       saveAsNew?: boolean;
       occluded?: boolean;
       catalogVersion?: string;
+      scanLimit?: number | null;
+      scanLocks?: import("./model").Work["scanLocks"];
+      scanOriginal?: import("./model").Work["scanOriginal"];
+      history?: import("./model").Work["history"];
+      initialGrid?: number[];
+      scanAppearance?: import("./model").Work["scanAppearance"];
       scanFlags?: import("./model").Work["scanFlags"];
     },
   ) => void;
@@ -265,7 +286,7 @@ export function BoardScan({
   const [shading, setShading] = useState(true);
   const [stockOnly, setStockOnly] = useState(false);
   const [limitColors, setLimitColors] = useState(false);
-  const [catalogMode, setCatalogMode] = useState<"291" | "221">("291");
+  const [catalogMode, setCatalogMode] = useState<CatalogMode>("249");
   const [maxColorsCap, setMaxColorsCap] = useState<number | null>(null);
   const [refSampleState, setRefSampleState] = useState<{
     cellIndex: number;
@@ -274,7 +295,7 @@ export function BoardScan({
   } | null>(null);
   const [refPickerStockOnly, setRefPickerStockOnly] = useState(false);
   const [emptySeeds, setEmptySeeds] = useState<number[]>([]);
-  const [bgCalibrationHistory, setBgCalibrationHistory] = useState<number[][]>(
+  const [bgCalibrationHistory, setBgCalibrationHistory] = useState<number[]>(
     [],
   );
   const [pendingBgCalibration, setPendingBgCalibration] =
@@ -303,6 +324,7 @@ export function BoardScan({
   const [watermarkRepair, setWatermarkRepair] = useState(true);
   const [inspectWatermarkRegions, setInspectWatermarkRegions] = useState(true);
   const [pendingLimitCandidate, setPendingLimitCandidate] = useState<{
+    currentDraft?: boolean;
     outcome: RepairOutcome;
     kind: RepairKind;
     scope: RepairScope;
@@ -323,6 +345,7 @@ export function BoardScan({
     factor: number;
     usingFine: boolean;
   } | null>(null);
+  const initialGrid = useRef<number[] | undefined>(undefined);
   const [cachedScan, setCachedScan] = useState<ScanSnapshot | null>(null);
   const result = cachedScan?.result ?? null;
   const warpedUrl = cachedScan?.warpedUrl ?? "";
@@ -337,7 +360,33 @@ export function BoardScan({
   const activeTask = useRef<AbortController | null>(null);
   const scanGenRef = useRef(0);
 
+  const [proposal, setProposal] = useState<Proposal | null>(null);
+  const activeProposal = useRef<Proposal | null>(null);
+  function requestChoices(
+    before: number[],
+    after: number[],
+    cols: number,
+    description?: string,
+  ) {
+    return new Promise<Set<number> | null>((resolve) => {
+      const item = { before, after, cols, description, resolve };
+      activeProposal.current = item;
+      setProposal(item);
+    });
+  }
+  const finishChoices = useCallback((selection: Set<number> | null) => {
+    activeProposal.current?.resolve(selection);
+    activeProposal.current = null;
+    setProposal(null);
+  }, []);
+  const [saveAfter, setSaveAfter] = useState<{ saveAsNew?: boolean } | null>(
+    null,
+  );
+  const [inpaintPreview, setInpaintPreview] = useState<number[] | null>(null);
   const invalidate = useCallback(() => {
+    finishChoices(null);
+    setSaveAfter(null);
+    setInpaintPreview(null);
     scanGenRef.current++;
     setGridWarning("");
     setColorPreview(null);
@@ -352,7 +401,7 @@ export function BoardScan({
     setLivePipelineSteps([]);
     setExternalBusy(false);
     setRepairError("");
-  }, []);
+  }, [finishChoices]);
 
   function beginTask() {
     invalidate();
@@ -613,36 +662,143 @@ export function BoardScan({
     [visionAnalysis, manualInpaintRegions],
   );
 
-  const retune = useCallback(() => {
+  const [photoFill, setPhotoFill] = useState(true);
+  type Frame = import("./model").Work["history"][number];
+  const firstScan = useRef<import("./model").Work["scanOriginal"]>(undefined);
+  const [advisoryRegions, setAdvisoryRegions] = useState<Region[]>([]);
+  const [annotations, setAnnotations] = useState<{
+    scan: ScanSnapshot | null;
+    repair: RepairHistoryEntry | null;
+    issues: ReviewIssue[];
+  } | null>(null);
+  const actionToken = {};
+  function snapshot() {
+    return {
+      actionToken,
+      cols,
+      rows,
+      specChoice,
+      annotations,
+      advisoryRegions,
+      aiDefaultPaletteIds,
+      vlmReconcile,
+      frame: commitGrid ? saveFrame(commitGrid) : undefined,
+      repairHistory,
+      catalogMode,
+      maxColorsCap,
+      stockOnly,
+      limitColors,
+      sensitivity,
+      shading,
+      manualCellOverrides,
+      emptySeeds,
+      anchors,
+      bgCalibrationHistory,
+      manualInpaintRegions,
+      watermarkRepair,
+      inspectWatermarkRegions,
+      visionAnalysis,
+      confirmedPaletteIds,
+      useConfirmedPalette,
+      cachedScan,
+    };
+  }
+  type Revision = ReturnType<typeof snapshot>;
+  const [past, setPast] = useState<Revision[]>([]);
+  const [future, setFuture] = useState<Revision[]>([]);
+  function checkpoint() {
+    if (step !== 3 || !cachedScan) return;
+    const current = snapshot();
+    setPast((items) =>
+      items.at(-1)?.actionToken === current.actionToken
+        ? items
+        : [...items.slice(-19), current],
+    );
+    setFuture([]);
+  }
+  function restoreRevision(back: boolean) {
+    const s = (back ? past : future).at(-1);
+    if (!s) return;
     invalidate();
-    setRepairHistory([]);
+    const current = snapshot();
+    (back ? setFuture : setPast)((items) => [...items, current]);
+    (back ? setPast : setFuture)((items) => items.slice(0, -1));
+    setCols(s.cols);
+    setRows(s.rows);
+    setSpecChoice(s.specChoice);
+    setAnnotations(s.annotations);
+    setAdvisoryRegions(s.advisoryRegions);
+    setAiDefaultPaletteIds(s.aiDefaultPaletteIds);
+    setVlmReconcile(s.vlmReconcile);
+    setRepairHistory(s.repairHistory);
+    setCatalogMode(s.catalogMode);
+    setMaxColorsCap(s.maxColorsCap);
+    setStockOnly(s.stockOnly);
+    setLimitColors(s.limitColors);
+    setSensitivity(s.sensitivity);
+    setShading(s.shading);
+    setManualCellOverrides(s.manualCellOverrides);
+    setEmptySeeds(s.emptySeeds);
+    setAnchors(s.anchors);
+    setBgCalibrationHistory(s.bgCalibrationHistory);
+    setManualInpaintRegions(s.manualInpaintRegions);
+    setWatermarkRepair(s.watermarkRepair);
+    setInspectWatermarkRegions(s.inspectWatermarkRegions);
+    setVisionAnalysis(s.visionAnalysis);
+    setConfirmedPaletteIds(s.confirmedPaletteIds);
+    setUseConfirmedPalette(s.useConfirmedPalette);
+    setCachedScan(s.cachedScan);
+    setPendingBgCalibration(null);
+    setCompareStage("after");
+    setScanNotice("");
+  }
+  function retune() {
+    checkpoint();
+    if (currentAnnotations?.issues.length)
+      setScanNotice("采样变化后旧复核标记仅保留在原稿次，可撤销调整查看。");
+    else if (repairHistory.length)
+      setScanNotice(
+        "正在预览调整，已保留确认修改。若与色池冲突，请撤销本次调整或重新选色。",
+      );
+    invalidate();
     setPendingLimitCandidate(null);
     setPendingBgCalibration(null);
     setConfirmOverwriteOpen(false);
     setCompareStage("after");
-  }, [invalidate]);
+  }
 
-  const undoLastRepair = useCallback(() => {
+  function undoLastRepair() {
+    const prev = past.at(-1);
+    if (
+      prev &&
+      prev.cachedScan === cachedScan &&
+      prev.manualCellOverrides === manualCellOverrides &&
+      prev.repairHistory.at(-1) === repairHistory.at(-2) &&
+      prev.repairHistory.length === repairHistory.length - 1
+    ) {
+      restoreRevision(true);
+      return;
+    }
+    checkpoint();
     invalidate();
     setPendingLimitCandidate(null);
     setConfirmOverwriteOpen(false);
     setCompareStage("after");
     setRepairHistory((prev) => prev.slice(0, -1));
-  }, [invalidate]);
+  }
 
   const catalogAllowed = useMemo(
-    () => (catalogMode === "221" ? corePaletteIds : allPaletteIds),
+    () => paletteIdsForCatalog(catalogMode),
     [catalogMode],
   );
   const allowed = useMemo(() => {
     if (stockOnly) {
-      if (!stockedIds) return undefined;
-      return catalogMode === "221"
-        ? stockedIds.filter((id) => id < CORE_PALETTE_COUNT)
-        : stockedIds;
+      if (!stockedIds) return [];
+      const allowSet = new Set(catalogAllowed);
+      return stockedIds.filter((id) => allowSet.has(id));
     }
     return catalogAllowed;
-  }, [stockOnly, stockedIds, catalogMode, catalogAllowed]);
+  }, [stockOnly, stockedIds, catalogAllowed]);
   const activePoolIds =
     useConfirmedPalette && confirmedPaletteIds.length
       ? confirmedPaletteIds
@@ -650,7 +806,7 @@ export function BoardScan({
   const effectiveRepairAllowed = useMemo(() => {
     if (allowed && activePoolIds) {
       const inter = activePoolIds.filter((id) => allowed.includes(id));
-      return inter.length ? inter : allowed;
+      return inter;
     }
     return allowed ?? (activePoolIds ? [...activePoolIds] : undefined);
   }, [allowed, activePoolIds]);
@@ -670,14 +826,14 @@ export function BoardScan({
         return code && hex ? `${code} ${hex.toUpperCase()}` : "";
       })
       .filter(Boolean);
-  }, [effectiveRepairAllowed]);
+  }, [stockOnly, activePoolIds, effectiveRepairAllowed]);
 
   const stockKey = allowed?.join(",");
   const latestAllowed = useRef(allowed);
   useLayoutEffect(() => {
-    if (latestAllowed.current?.join(",") !== stockKey) retune();
+    if (latestAllowed.current?.join(",") !== stockKey) invalidate();
     latestAllowed.current = allowed;
-  }, [allowed, stockKey, retune]);
+  }, [allowed, stockKey, invalidate]);
   const maxColors = maxColorsCap ?? (limitColors ? 12 : undefined);
 
   function scanOptions(
@@ -702,6 +858,7 @@ export function BoardScan({
       preselectedPaletteIds: preselectedIds,
       estimatedColorCount: vision?.estimatedColorCount ?? undefined,
       watermarkInpaint: watermarkRepair,
+      preserveMaskOccupancy: true,
       maxColors,
       backgroundType,
       watermarkRegions: regions.length ? regions : undefined,
@@ -735,6 +892,10 @@ export function BoardScan({
   function commitLocal(next: ScanSnapshot, keepManualRegions = false) {
     if (!next.result.grid.some((id) => id >= 0))
       throw Error("未检测到豆子，已保留原稿。请检查四角、行列数和可用色池。");
+    setAnnotations(null);
+    setAdvisoryRegions([]);
+    firstScan.current = localFrame(next);
+    initialGrid.current = next.result.grid.slice();
     setCols(next.cols);
     setRows(next.rows);
     setEmptySeeds([]);
@@ -754,6 +915,8 @@ export function BoardScan({
     setConfirmOverwriteOpen(false);
     setCompareStage("after");
     setRepairError("");
+    setPast([]);
+    setFuture([]);
     setCachedScan(next);
     setStep(3);
   }
@@ -841,6 +1004,13 @@ export function BoardScan({
     invalidate();
     setError("");
     setScanNotice("");
+    if (kind === "ironed_piece" && !sizeTouched && !acceptEstimate) {
+      setStep2View("quad");
+      setGridWarning(
+        "熨烫作品无法可靠推算行列。请先核对四角与实际行列，再确认继续。",
+      );
+      return;
+    }
     setBusy(true);
     try {
       const detected = photoHoles();
@@ -898,11 +1068,38 @@ export function BoardScan({
           );
         }
         if (holes) {
+          if (holes.detachedCandidates)
+            setScanNotice(
+              `发现 ${holes.detachedCandidates} 处独立孔群，请核对主体外沿与独立图案。`,
+            );
           setCorners(holes.corners);
         }
         setVisionAnalysis(analysis);
         setVlmReconcile(null);
         commitLocal(draft);
+        firstScan.current = localFrame(local);
+        if (analysis)
+          setPast([
+            {
+              ...snapshot(),
+              cols: local.cols,
+              rows: local.rows,
+              frame: localFrame(local),
+              annotations: null,
+              advisoryRegions: [],
+              cachedScan: local,
+              visionAnalysis: null,
+              vlmReconcile: null,
+              repairHistory: [],
+              manualCellOverrides: new Map(),
+              emptySeeds: [],
+              anchors: [],
+              bgCalibrationHistory: [],
+              manualInpaintRegions: [],
+            },
+          ]);
+        if (draft.cols === local.cols && draft.rows === local.rows)
+          initialGrid.current = local.result.grid.slice();
       };
       const service = currentAIService();
       if (
@@ -941,9 +1138,10 @@ export function BoardScan({
     invalidate();
     if (step === 3 && sizeChanged) {
       setError("");
+      const allowSet = new Set(catalogAllowed);
       const pool = stockOnly
         ? paletteCodes.flatMap((code, i) =>
-            stock[nextSpec + "/" + code] > 0 ? [i] : [],
+            stock[nextSpec + "/" + code] > 0 && allowSet.has(i) ? [i] : [],
           )
         : undefined;
       if (pool && !pool.length) {
@@ -1168,7 +1366,7 @@ export function BoardScan({
       !confirm(
         "将向 " +
           service.name +
-          " 发送校正后的实拍图，分析水印、光照和色盘，可能产生费用。确认调用？",
+          " 发送校正后的实拍图，分析水印、光照和色盘，最多 1 次视觉调用，可能产生费用。确认调用？",
       )
     )
       return;
@@ -1288,14 +1486,12 @@ export function BoardScan({
               options,
             )
           : [];
-      let draft = solveScan(geometry, {
+      const draft = solveScan(geometry, {
         ...options,
-        preselectedPaletteIds: suggested.length ? suggested : activePoolIds,
+        preselectedPaletteIds: activePoolIds,
         ...(!commit ? { emptySeedCells: emptySeeds, anchors } : {}),
       });
-      // A compact AI palette is a suggestion. Reject a reduction that makes
-      // many more cells ambiguous than on the already aligned local draft.
-      // Neither AI-supplied masks nor phase alignment can be the control.
+      // An AI estimate can populate the picker but never restrict matching.
       const control = {
         ...scanOptions(null, commit ? [] : manualInpaintRegions, activePoolIds),
         ...(!commit ? { emptySeedCells: emptySeeds, anchors } : {}),
@@ -1314,17 +1510,6 @@ export function BoardScan({
             }),
         control,
       );
-      const restrict =
-        suggested.length > 0 &&
-        draft.result.lowConfidenceCells.length <=
-          baseline.result.lowConfidenceCells.length +
-            baseline.cols * baseline.rows * 0.04;
-      if (!restrict && suggested.length) {
-        draft = solveScan(geometry, {
-          ...options,
-          ...(!commit ? { emptySeedCells: emptySeeds, anchors } : {}),
-        });
-      }
       let nonWmBase = 0,
         nonWmKept = 0;
       const sameDims =
@@ -1366,20 +1551,73 @@ export function BoardScan({
         commit?.(local, null);
         return;
       }
+      const edits = diffGridCells(local.result.grid, draft.result.grid);
+      const declined = new Map<number, number>();
+      let compared = false;
+      if (sameDims && local.cols === draft.cols && local.rows === draft.rows) {
+        const occupancy = edits.filter(
+          (i) => local.result.grid[i] < 0 !== draft.result.grid[i] < 0,
+        );
+        if (
+          occupancy.length >
+          Math.max(1, Math.floor(draft.result.grid.length * 0.03))
+        ) {
+          if (
+            analysis.watermarkRegions?.length &&
+            confirm("分析建议增删过多，已拦截。仅保留遮挡框用于局部核对？")
+          ) {
+            if (commit) commit(local, null);
+            else checkpoint();
+            setAdvisoryRegions((prev) => [
+              ...(commit ? [] : prev),
+              ...(analysis.watermarkRegions ?? []),
+            ]);
+            setScanNotice("已保留本机稿，遮挡框只用于核对。");
+          } else commit?.(local, null);
+          return;
+        }
+        if (occupancy.length) {
+          const chosen = await requestChoices(
+            local.result.grid,
+            draft.result.grid,
+            draft.cols,
+            `分析建议标记 ${analysis.watermarkRegions?.length ?? 0} 处遮挡。`,
+          );
+          if (!task.live()) return;
+          if (!chosen) {
+            commit?.(local, null);
+            return;
+          }
+          compared = true;
+          for (const i of occupancy)
+            if (!chosen.has(i)) declined.set(i, local.result.grid[i]);
+        }
+      }
+      if (
+        !compared &&
+        !confirm(
+          `分析建议调整 ${edits.length} 格，标记 ${analysis.watermarkRegions?.length ?? 0} 处遮挡。采用建议并进入核对？取消保留本机稿。`,
+        )
+      ) {
+        commit?.(local, null);
+        return;
+      }
       if (commit) {
         commit(draft, analysis);
         setVlmReconcile(reconcile);
       } else {
+        checkpoint();
         // Re-analysis of an existing draft must not reset manual edits or anchors.
         setVisionAnalysis(analysis);
         setCachedScan(draft);
       }
+      if (declined.size)
+        setManualCellOverrides((prev) => new Map([...declined, ...prev]));
       if (suggested.length) {
         setAiDefaultPaletteIds(suggested);
         setConfirmedPaletteIds(suggested);
-        setUseConfirmedPalette(restrict);
-        if (!restrict)
-          setScanNotice("AI 限色增加了过多疑点，已保留候选色盘供手选。");
+        setUseConfirmedPalette(false);
+        setScanNotice("已保留 AI 候选色盘供手选，当前稿仍按允许色池匹配。");
       }
     } catch (e) {
       if (task.live()) {
@@ -1461,7 +1699,7 @@ export function BoardScan({
     ];
     const anchorMap = new Map<number, number>();
     for (const a of anchors) {
-      if (!eraseIdxSet.has(a.cellIndex)) {
+      if (!eraseIdxSet.has(a.cellIndex) && !emptySeeds.includes(a.cellIndex)) {
         anchorMap.set(a.cellIndex, a.paletteId);
       }
     }
@@ -1486,6 +1724,7 @@ export function BoardScan({
     setColorPreview(null);
     setPendingLimitCandidate(null);
   }, [
+    catalogMode,
     manualCellOverrides,
     emptySeeds,
     anchors,
@@ -1505,24 +1744,78 @@ export function BoardScan({
     return next;
   }, [result, manualCellOverrides]);
 
+  // Changing occupancy invalidates the precondition for a prior colour edit.
+  // Keep it in history, suspend it and block saving until explicitly resolved.
+  const conflicts = useMemo(() => {
+    if (!result || !latestRepair || repairKind === "import")
+      return new Set<number>();
+    const { basedOn, outcome } = latestRepair;
+    const locked = new Set([
+      ...allProtectedEmptyCells,
+      ...allProtectedAnchors.map((a) => a.cellIndex),
+    ]);
+    return new Set(
+      outcome.changedCells.filter(
+        (i) =>
+          !locked.has(i) &&
+          result.grid[i] < 0 !== basedOn[i] < 0 &&
+          result.grid[i] !== outcome.grid[i],
+      ),
+    );
+  }, [
+    result,
+    latestRepair,
+    repairKind,
+    allProtectedEmptyCells,
+    allProtectedAnchors,
+  ]);
   // Committed draft vs visual stage preview (which allows temporary before/after compare).
   const commitGrid = useMemo(() => {
-    const raw = repaired?.grid ?? baseGridWithManual;
-    if (!raw) return null;
-    if (!repaired || manualCellOverrides.size === 0) return raw;
-    const next = raw.slice();
-    for (const [idx, val] of manualCellOverrides) {
-      if (idx >= 0 && idx < next.length) next[idx] = val;
-    }
+    if (!result || !repaired) return baseGridWithManual;
+    // Replay only explicitly accepted changes against the new solution. The
+    // current locks always take precedence, including calibration anchors.
+    const next = result.grid.slice();
+    for (const i of repaired.changedCells)
+      if (i < next.length && !conflicts.has(i)) next[i] = repaired.grid[i];
+    for (const i of allProtectedEmptyCells) next[i] = -1;
+    for (const a of allProtectedAnchors) next[a.cellIndex] = a.paletteId;
     return next;
-  }, [repaired, baseGridWithManual, manualCellOverrides]);
+  }, [
+    repaired,
+    conflicts,
+    repairKind,
+    result,
+    baseGridWithManual,
+    allProtectedEmptyCells,
+    allProtectedAnchors,
+  ]);
 
+  const currentPipeline =
+    latestRepair && latestRepair.scan === cachedScan
+      ? latestRepair.pipeline
+      : undefined;
+  const activeClusters =
+    latestRepair?.manual === manualCellOverrides
+      ? currentPipeline?.clusters
+      : undefined;
+  const currentAnnotations =
+    annotations &&
+    annotations.scan === cachedScan &&
+    annotations.repair === latestRepair
+      ? annotations
+      : null;
   const reviewIssues = useMemo(
-    () =>
-      latestRepair?.pipeline?.reviewIssues?.filter(
-        (issue) => !manualCellOverrides.has(issue.cellIndex),
-      ) ?? [],
-    [latestRepair, manualCellOverrides],
+    () => [
+      ...new Map(
+        [
+          ...(currentPipeline?.reviewIssues ?? []),
+          ...(currentAnnotations?.issues ?? []),
+        ]
+          .filter((x) => !manualCellOverrides.has(x.cellIndex))
+          .map((x) => [x.cellIndex, x]),
+      ).values(),
+    ],
+    [currentPipeline, currentAnnotations, manualCellOverrides],
   );
   const reviewCell =
     reviewIssues[reviewIndex % (reviewIssues.length || 1)]?.cellIndex;
@@ -1536,16 +1829,16 @@ export function BoardScan({
     const pending = new Set(
       result.lowConfidenceCells.filter((i) => commitGrid[i] === result.grid[i]),
     );
-    for (const issue of latestRepair?.pipeline?.reviewIssues ?? [])
-      pending.add(issue.cellIndex);
+    for (const issue of reviewIssues) pending.add(issue.cellIndex);
     for (const i of result.inpaintedWatermarkCells) pending.add(i);
-    for (const i of latestRepair?.pipeline?.lowConfidenceCells ?? [])
-      pending.add(i);
+    for (const i of currentPipeline?.inferred ?? []) pending.add(i);
+    for (const i of currentPipeline?.lowConfidenceCells ?? []) pending.add(i);
     return [...pending].filter((i) => !locked.has(i));
   }, [
     result,
+    reviewIssues,
     commitGrid,
-    latestRepair,
+    currentPipeline,
     allProtectedEmptyCells,
     allProtectedAnchors,
   ]);
@@ -1553,7 +1846,7 @@ export function BoardScan({
   const suspectInfo = useMemo(() => {
     if (!result) return null;
     const currentGrid = commitGrid ?? result.grid;
-    return buildSuspectMask({
+    const info = buildSuspectMask({
       grid: currentGrid,
       w: cols,
       h: rows,
@@ -1569,6 +1862,30 @@ export function BoardScan({
       anchors: allProtectedAnchors,
       bufferRadius: 1,
     });
+    if (!inspectWatermarkRegions) {
+      const excluded = new Set(
+        result.watermarkSuspects ?? result.inpaintedWatermarkCells,
+      );
+      for (const i of info.suspectCells) {
+        if (
+          excluded.has(i) ||
+          cellTouchesNormalizedRegions(
+            i % cols,
+            Math.floor(i / cols),
+            cols,
+            rows,
+            mergedWatermarkRegions,
+          )
+        )
+          info.mask[i] = 0;
+      }
+      return {
+        ...info,
+        suspectCells: info.suspectCells.filter((i) => info.mask[i]),
+        coreCells: info.coreCells.filter((i) => info.mask[i]),
+      };
+    }
+    return info;
   }, [
     result,
     commitGrid,
@@ -1591,12 +1908,19 @@ export function BoardScan({
         ...allProtectedEmptyCells,
         ...allProtectedAnchors.map((a) => a.cellIndex),
         ...(result?.inpaintedWatermarkCells ?? []),
+        ...(inspectWatermarkRegions ? [] : (result?.watermarkSuspects ?? [])),
         ...reviewIssues
           .filter((i) => i.kind === "occluded")
           .map((i) => i.cellIndex),
         ...(result?.grid.flatMap((id, i) => (id < 0 ? [i] : [])) ?? []),
       ]),
-    [allProtectedEmptyCells, allProtectedAnchors, result, reviewIssues],
+    [
+      allProtectedEmptyCells,
+      allProtectedAnchors,
+      result,
+      reviewIssues,
+      inspectWatermarkRegions,
+    ],
   );
   const colorDraft = colorPreview?.base === commitCells ? colorPreview : null;
   const swatchPool = useMemo(() => {
@@ -1605,13 +1929,10 @@ export function BoardScan({
           (id) => !activePoolIds || activePoolIds.includes(id),
         )
       : activePoolIds;
-    if (catalogMode === "221") {
-      return (basePool ?? corePaletteIds).filter(
-        (id) => id < CORE_PALETTE_COUNT,
-      );
-    }
-    return basePool;
-  }, [stockOnly, stockedIds, activePoolIds, catalogMode]);
+    if (catalogMode === "291") return basePool;
+    const allowSet = new Set(catalogAllowed);
+    return (basePool ?? catalogAllowed).filter((id) => allowSet.has(id));
+  }, [stockOnly, stockedIds, activePoolIds, catalogMode, catalogAllowed]);
   const draftVisible =
     compareStage === "after" &&
     !holdOriginal &&
@@ -1632,22 +1953,29 @@ export function BoardScan({
 
   const countsByColor = useMemo(() => {
     const m = new Map<number, number>();
-    if (!commitCells) return m;
-    for (const v of commitCells) {
+    if (!stageCells) return m;
+    for (const v of stageCells) {
       if (v >= 0) m.set(v, (m.get(v) ?? 0) + 1);
     }
     return m;
-  }, [commitCells]);
+  }, [stageCells]);
 
   const occupied = useMemo(() => {
-    if (!commitCells) return 0;
+    if (!stageCells) return 0;
     let n = 0;
-    for (const v of commitCells) if (v >= 0) n++;
+    for (const v of stageCells) if (v >= 0) n++;
     return n;
-  }, [commitCells]);
+  }, [stageCells]);
 
   const lowConf = pendingCells.length;
-  const colorsUsed = countsByColor.size;
+  const previewCounts = useMemo(() => {
+    if (!colorDraft || !draftVisible) return countsByColor;
+    const counts = new Map<number, number>();
+    for (const id of colorDraft.grid)
+      if (id >= 0) counts.set(id, (counts.get(id) ?? 0) + 1);
+    return counts;
+  }, [colorDraft, draftVisible, countsByColor]);
+  const colorsUsed = previewCounts.size;
   const lockedConflicts = useMemo(
     () =>
       detectLockedPaletteConflicts(allProtectedAnchors, effectiveRepairAllowed),
@@ -1665,15 +1993,43 @@ export function BoardScan({
         colorCount: 0,
       };
     }
-    const anchorPaletteSet = new Set(
-      allProtectedAnchors.map((a) => a.paletteId),
+
+    if (catalogMode === "221" && grid.some((id) => id >= CORE_PALETTE_COUNT))
+      return {
+        error: "稿件含扩展色，请切换到 291 色卡或重新指定锁格。",
+        colorLimitExceeded: false,
+        colorCount: 0,
+      };
+    if (
+      catalogMode === "249" &&
+      grid.some((id) => isSpecialOpticalPaletteId(id))
+    )
+      return {
+        error: "稿件含珠光或夜光特殊色，请切换到 291 色卡或重新指定锁格。",
+        colorLimitExceeded: false,
+        colorCount: 0,
+      };
+    const locks = new Map(
+      allProtectedAnchors.map((a) => [a.cellIndex, a.paletteId]),
     );
+    if (
+      allProtectedEmptyCells.some((i) => grid[i] !== -1) ||
+      allProtectedAnchors.some((a) => grid[a.cellIndex] !== a.paletteId) ||
+      grid.some(
+        (id) => !Number.isInteger(id) || id < -1 || id >= paletteCodes.length,
+      )
+    )
+      return {
+        error: "锁定位置或色号无效，已保留原稿",
+        colorLimitExceeded: false,
+        colorCount: 0,
+      };
     const totalIds = new Set<number>();
     const nonAnchorIds = new Set<number>();
-    for (const id of grid) {
+    for (const [index, id] of grid.entries()) {
       if (id >= 0) {
         totalIds.add(id);
-        if (!anchorPaletteSet.has(id)) nonAnchorIds.add(id);
+        if (locks.get(index) !== id) nonAnchorIds.add(id);
       }
     }
     if (!totalIds.size) {
@@ -1683,24 +2039,20 @@ export function BoardScan({
         colorCount: 0,
       };
     }
-    const current = latestAllowed.current;
+    const current = effectiveRepairAllowed;
     if (
-      stockOnly &&
-      (!current || [...nonAnchorIds].some((id) => !current.includes(id)))
+      !current?.length ||
+      [...nonAnchorIds].some((id) => !current.includes(id))
     ) {
       return {
-        error: "库存色号不足或已变化，请重新识别或取消仅用有货色号",
+        error: stockOnly
+          ? "库存色号不足或已变化，请重新识别或取消仅用有货色号"
+          : "当前色卡与限定色池冲突，请核对色号",
         colorLimitExceeded: false,
         colorCount: totalIds.size,
       };
     }
-    if (
-      !bypassColorLimit &&
-      maxColors &&
-      totalIds.size > maxColors &&
-      nonAnchorIds.size > 0 &&
-      totalIds.size > anchorPaletteSet.size
-    ) {
+    if (!bypassColorLimit && maxColors && totalIds.size > maxColors) {
       return {
         error: "",
         colorLimitExceeded: true,
@@ -1710,13 +2062,26 @@ export function BoardScan({
     return { error: "", colorLimitExceeded: false, colorCount: totalIds.size };
   }
 
-  function acceptCandidate(
+  async function acceptCandidate(
     outcome: RepairOutcome,
     nextKind: RepairKind,
     appliedScope: RepairScope = repairScope,
-    bypassColorLimit = false,
+    limitAction: false | "project" | "release" = false,
     pipelineMeta?: PipelineMeta,
   ) {
+    if (
+      outcome.grid.length !== cols * rows ||
+      outcome.grid.some(
+        (id) => !Number.isInteger(id) || id < -1 || id >= paletteCodes.length,
+      )
+    ) {
+      setRepairError("格数或色号不合法，已保留当前稿");
+      return;
+    }
+    if (conflicts.size) {
+      setRepairError("占格变化与已确认改稿冲突，请先撤销调整或撤回对应修图。");
+      return;
+    }
     const currentBase = commitGrid ?? baseGridWithManual ?? outcome.grid;
     const originGrid = baseGridWithManual ?? currentBase;
     const effectiveScope = appliedScope;
@@ -1729,11 +2094,127 @@ export function BoardScan({
       manualEmptyCells: allProtectedEmptyCells,
       manualAnchors: allProtectedAnchors,
     });
-    const carried = latestRepair?.pipeline;
-    if (carried) {
+    if (!inspectWatermarkRegions) {
+      const excluded = new Set(
+        result?.watermarkSuspects ?? result?.inpaintedWatermarkCells,
+      );
+      for (let i = 0; i < guardedGrid.length; i++)
+        if (
+          excluded.has(i) ||
+          cellTouchesNormalizedRegions(
+            i % cols,
+            Math.floor(i / cols),
+            cols,
+            rows,
+            mergedWatermarkRegions,
+          )
+        )
+          guardedGrid[i] = currentBase[i];
+    }
+    const constraints = [
+      ...new Set([
+        ...(currentPipeline?.constraints ?? []),
+        ...(pipelineMeta?.constraints ?? []),
+      ]),
+    ];
+    if (constraints.length) pipelineMeta = { ...pipelineMeta, constraints };
+    if (nextKind !== "local" && nextKind !== "import" && !limitAction) {
+      const diff = diffGridCells(currentBase, guardedGrid);
+      const occupancy = diff.filter(
+        (i) => guardedGrid[i] < 0 !== currentBase[i] < 0,
+      );
+      const cumulative = currentBase.filter(
+        (id, i) => id < 0 !== originGrid[i] < 0,
+      ).length;
+      // A deliberate whole-image redraw is distinct from a small corrective
+      // patch. Both still require a separate decision per addition/deletion.
+      const maxOccupancyDelta =
+        nextKind === "ai" && appliedScope === "full_redraw" ? 0.35 : 0.03;
+      if (
+        cumulative >
+        Math.max(1, Math.floor(currentBase.length * maxOccupancyDelta))
+      ) {
+        setRepairError("候选增删占格过多，已保留当前稿。");
+        return;
+      }
+      if (occupancy.length) {
+        const generation = scanGenRef.current,
+          epoch = currentAIService().epoch;
+        const chosen = await requestChoices(currentBase, guardedGrid, cols);
+        if (
+          !chosen ||
+          generation !== scanGenRef.current ||
+          epoch !== currentAIService().epoch
+        )
+          return;
+        for (const i of occupancy)
+          if (!chosen.has(i)) guardedGrid[i] = currentBase[i];
+        const final = diffGridCells(currentBase, guardedGrid);
+        if (!final.length) return;
+        if (
+          Math.max(
+            chosen.size,
+            guardedGrid.filter((id, i) => id < 0 !== originGrid[i] < 0).length,
+          ) > Math.max(1, Math.floor(currentBase.length * maxOccupancyDelta))
+        ) {
+          setRepairError("所选增删累计超出范围，已保留当前稿。");
+          return;
+        }
+      } else if (
+        diff.length &&
+        !confirm(
+          `候选修改 ${diff.length} 格。采纳到当前稿？可撤销，取消保留原稿。`,
+        )
+      )
+        return;
+    }
+    for (const { groups, pairs } of constraints) {
+      const ids = groups.map(
+        (cells) =>
+          new Set(cells.map((i) => guardedGrid[i]).filter((id) => id >= 0)),
+      );
+      if (
+        pairs.some(
+          ([a, b]) =>
+            !ids[a - 1] ||
+            !ids[b - 1] ||
+            [...ids[a - 1]].some(
+              (id) =>
+                ids[b - 1].has(id) &&
+                [...groups[a - 1], ...groups[b - 1]].some(
+                  (i) => guardedGrid[i] === id && currentBase[i] !== id,
+                ),
+            ),
+        )
+      ) {
+        setRepairError("建议使要求分开的颜色合并，已保留当前稿。");
+        return;
+      }
+    }
+    const corrective = nextKind === "ai_patch" || nextKind === "ai_pipeline";
+    if (
+      (corrective || pipelineMeta?.merge) &&
+      cachedScan &&
+      !acceptsMeasuredMerge(cachedScan, currentBase, guardedGrid)
+    ) {
+      setRepairError("补丁与实采或同料成员色差过大，已保留当前稿。");
+      return;
+    }
+    if (
+      corrective &&
+      Math.max(
+        diffGridCells(currentBase, guardedGrid).length,
+        diffGridCells(originGrid, guardedGrid).length,
+      ) > Math.max(4, currentBase.filter((id) => id >= 0).length * 0.35)
+    ) {
+      setRepairError("补丁修改面积过大，已保留当前稿。");
+      return;
+    }
+    const carried = currentPipeline ?? {};
+    if (currentPipeline || reviewIssues.length) {
       const retained = (i: number) => guardedGrid[i] === currentBase[i];
       const issues = new Map(
-        (carried.reviewIssues ?? [])
+        reviewIssues
           .filter((item) => retained(item.cellIndex))
           .map((item) => [item.cellIndex, item]),
       );
@@ -1742,9 +2223,13 @@ export function BoardScan({
       pipelineMeta = {
         ...pipelineMeta,
         reviewIssues:
-          carried.reviewIssues || pipelineMeta?.reviewIssues
+          reviewIssues.length || pipelineMeta?.reviewIssues
             ? [...issues.values()]
             : undefined,
+        inferred: [
+          ...(carried.inferred ?? []).filter(retained),
+          ...(pipelineMeta?.inferred ?? []),
+        ],
         lowConfidenceCells: [
           ...new Set([
             ...(carried.lowConfidenceCells ?? []).filter(retained),
@@ -1766,7 +2251,23 @@ export function BoardScan({
       });
       pipelineMeta = { ...pipelineMeta, clusters };
     }
-    const check = validateGridForCommit(guardedGrid, bypassColorLimit);
+    if (
+      corrective &&
+      guardedGrid.some(
+        (id, i) =>
+          currentBase[i] !== id &&
+          ((appliedScope === "local_guarded" && !suspectInfo?.mask[i]) ||
+            (id >= 0 && !effectiveRepairAllowed?.includes(id))),
+      )
+    ) {
+      setRepairError("补丁超出当前授权范围，已保留当前稿。");
+      return;
+    }
+    const check = validateGridForCommit(guardedGrid, limitAction === "release");
+    if (limitAction === "project" && check.colorLimitExceeded) {
+      setRepairError("映射后仍超出上限，已保留当前稿。");
+      return;
+    }
     if (check.error) {
       setRepairError(check.error);
       return;
@@ -1801,12 +2302,35 @@ export function BoardScan({
     // A manual paint/erase is a removable overlay. Store only the operation
     // beneath it, otherwise clearing the lock silently bakes it into history.
     const storedGrid = guardedGrid.slice();
-    for (const i of manualCellOverrides.keys())
+    for (const i of [
+      ...allProtectedEmptyCells,
+      ...allProtectedAnchors.map((a) => a.cellIndex),
+    ])
       storedGrid[i] = (repaired?.grid ?? result?.grid ?? guardedGrid)[i];
+    checkpoint();
+    if (limitAction === "release") {
+      setLimitColors(false);
+      setMaxColorsCap(null);
+    }
     setRepairHistory((prev) => [
       ...prev.slice(-9),
       {
-        outcome: { ...normalizedOutcome, grid: storedGrid },
+        scan: cachedScan,
+        manual: manualCellOverrides,
+        basedOn: (result?.grid ?? originGrid).slice(),
+        outcome: {
+          ...normalizedOutcome,
+          grid: storedGrid,
+          changedCells:
+            nextKind === "import"
+              ? storedGrid.map((_, i) => i)
+              : [
+                  ...new Set([
+                    ...(repaired?.changedCells ?? []),
+                    ...diffGridCells(currentBase, guardedGrid),
+                  ]),
+                ],
+        },
         kind: nextKind,
         scope: effectiveScope,
         pipeline: pipelineMeta,
@@ -1842,7 +2366,7 @@ export function BoardScan({
     );
   }
 
-  async function runPipeline() {
+  async function runPipeline(onlyReview = false) {
     if (
       !warpedUrl ||
       !result ||
@@ -1859,9 +2383,15 @@ export function BoardScan({
       setRepairError("请先连接支持视觉分析的 AI 服务");
       return;
     }
+    if (!cachedScan || !effectiveRepairAllowed?.length) {
+      setRepairError("没有可用实采稿或色池，未调用 AI");
+      return;
+    }
     const local = repairScope === "local_guarded";
     const suspectCells = suspectInfo?.suspectCells ?? [];
-    if (local && !suspectCells.length && !reviewFinal) {
+    const reviewOnly =
+      onlyReview || (local && !suspectCells.length && reviewFinal);
+    if (!reviewOnly && local && !suspectCells.length && !reviewFinal) {
       setRepairError(
         "没有待修格，未调用 AI。可选择原图复核，或在高级工具切换到全图重绘。",
       );
@@ -1870,7 +2400,9 @@ export function BoardScan({
     const pinnedEpoch = svc.epoch;
     if (
       !confirm(
-        `将向 ${svc.name}（${svc.visionModel}）发送拉直照片和比色图，进行 AI 深度还原（${local ? "局部 " + suspectCells.length + " 格" : "全图"}）。${reviewFinal ? "将额外发送原图与成稿对照图，最多增加 1 次视觉调用，复核只标疑点。" : ""}可能产生费用。确认调用？`,
+        reviewOnly
+          ? `将向 ${svc.name}（${svc.visionModel}）发送原照拉直图与当前稿对照，最多 1 次视觉调用，可能产生费用。仅标疑点，不修改稿件。继续？`
+          : `将向 ${svc.name}（${svc.visionModel}）发送拉直照片、当前稿和实采比色表，最多 4 次视觉调用，不生图。进行 AI 深度还原（${local ? "局部 " + suspectCells.length + " 格" : "全盘仅合色"}）。${reviewFinal ? "将额外发送原图与成稿对照图，最多增加 1 次视觉调用，复核只标疑点。" : ""}可能产生费用。确认调用？`,
       )
     ) {
       return;
@@ -1894,6 +2426,12 @@ export function BoardScan({
       }
       if (!task.live()) return;
 
+      const evidence = scanEvidence(
+        cachedScan,
+        baseGrid,
+        pendingCells,
+        new Set(allProtectedAnchors.map((a) => a.cellIndex)),
+      );
       const out = await callPipelineAI(
         {
           confirm: true,
@@ -1903,8 +2441,11 @@ export function BoardScan({
           lockDimensions: true,
           repairScope,
           suspectCells: local ? suspectCells : undefined,
-          reviewFinal,
-          maxReviewRounds: reviewFinal ? 2 : 1,
+          reviewOnly,
+          reviewFinal: reviewOnly || reviewFinal,
+          maxReviewRounds: 1,
+          enablePhotometricCleanse: false,
+          scanEvidence: evidence,
           warpedImage: sendPngUrl,
           baseGrid,
           emptySensitivity: sensitivity,
@@ -1944,6 +2485,101 @@ export function BoardScan({
       ) {
         throw new Error("还原结果尺寸或色号异常，已保留原稿");
       }
+      if (
+        !out.ok ||
+        (out.reviewRoundsUsed ?? 0) > Number(reviewOnly || reviewFinal) ||
+        out.lowConfidenceCells?.some(
+          (i) => !Number.isInteger(i) || i < 0 || i >= baseGrid.length,
+        ) ||
+        (reviewOnly &&
+          (out.reviewRoundsUsed !== 1 ||
+            out.grid.some((id, i) => id !== baseGrid[i]))) ||
+        (out.reviewIssues &&
+          (!Array.isArray(out.reviewIssues) || out.reviewIssues.length > 24)) ||
+        out.reviewIssues?.some(
+          (item) =>
+            !["color", "missing", "extra", "alignment", "occluded"].includes(
+              item.kind,
+            ) ||
+            !Number.isInteger(item.cellIndex) ||
+            item.cellIndex < 0 ||
+            item.cellIndex >= baseGrid.length ||
+            allProtectedEmptyCells.includes(item.cellIndex) ||
+            allProtectedAnchors.some((a) => a.cellIndex === item.cellIndex),
+        )
+      ) {
+        throw Error("复核回包与授权不符，已保留原稿");
+      }
+      if (
+        out.degraded ||
+        out.steps?.some((step) => step.status === "degraded")
+      ) {
+        setRepairError(
+          "AI 还原未完整完成，已保留调用前原稿。" + (out.partialWarning ?? ""),
+        );
+        return;
+      }
+      if (
+        out.grid.some(
+          (id, i) =>
+            id !== baseGrid[i] &&
+            ((local && !suspectInfo?.mask[i]) ||
+              allProtectedEmptyCells.includes(i) ||
+              allProtectedAnchors.some((a) => a.cellIndex === i) ||
+              !effectiveRepairAllowed.includes(id)),
+        ) ||
+        diffGridCells(baseGrid, out.grid).length >
+          Math.max(4, baseGrid.filter((id) => id >= 0).length * 0.35)
+      ) {
+        throw Error("建议越权或面积过大，已保留调用前原稿。");
+      }
+      if (out.grid.some((id, i) => id < 0 !== baseGrid[i] < 0)) {
+        setRepairError("AI 建议改变占格，已拦截。请对照原图逐格确认。");
+        return;
+      }
+      const ids = new Set(out.clusters.map((c) => c.clusterId));
+      if (ids.size !== out.clusters.length)
+        throw Error("返回色簇编号重复，已保留原稿。");
+      const listed = new Set<number>();
+      if (
+        out.clusters.some(
+          (c) =>
+            !Number.isInteger(c.clusterId) ||
+            c.clusterId < 1 ||
+            !Array.isArray(c.cellIndices) ||
+            c.cellIndices.length !== c.cellCount ||
+            !c.cellCount ||
+            !paletteCodes[c.paletteId] ||
+            paletteCodes[c.paletteId] !== c.mardCode ||
+            c.cellIndices.some((i) => {
+              if (
+                !Number.isInteger(i) ||
+                listed.has(i) ||
+                out.grid[i] !== c.paletteId
+              )
+                return true;
+              listed.add(i);
+              return false;
+            }),
+        )
+      )
+        throw Error("返回的色簇与稿件不匹配，已保留原稿。");
+      if (reviewOnly) {
+        const combined = new Map(reviewIssues.map((x) => [x.cellIndex, x]));
+        for (const issue of out.reviewIssues ?? [])
+          combined.set(issue.cellIndex, issue);
+        setAnnotations({
+          scan: cachedScan,
+          repair: latestRepair,
+          issues: [...combined.values()],
+        });
+        setReviewIndex(0);
+        setLivePipelineSteps([]);
+        setScanNotice(
+          `本次新增 ${combined.size - reviewIssues.length} 处，当前 ${combined.size} 处未决，未修改稿件。`,
+        );
+        return;
+      }
       const beforeScore = craftScore(baseGrid, cols, rows);
       const afterScore = craftScore(out.grid, cols, rows);
       const changed = diffGridCells(baseGrid, out.grid);
@@ -1959,9 +2595,18 @@ export function BoardScan({
         changedCells: changed,
       };
       setLivePipelineSteps([]);
-      acceptCandidate(outcome, "ai_pipeline", repairScope, false, {
+      await acceptCandidate(outcome, "ai_pipeline", repairScope, false, {
+        constraints: out.keepSeparate?.length
+          ? [
+              {
+                groups: evidence.groups.map((g) => g.cells),
+                pairs: out.keepSeparate,
+              },
+            ]
+          : undefined,
         reviewIssues: out.reviewIssues,
         lowConfidenceCells: out.lowConfidenceCells,
+        writable: local ? suspectCells : undefined,
         clusters: out.clusters,
         summary: out.summary,
         warning: out.degraded ? out.partialWarning : "",
@@ -1977,12 +2622,35 @@ export function BoardScan({
   }
 
   function recolorCluster(clusterId: number, nextCode: string) {
-    if (!result || !latestRepair?.pipeline?.clusters) return;
+    if (!result || !latestRepair || !activeClusters || !currentPipeline) return;
+    if (latestRepair.scope !== repairScope) {
+      setRepairError("修图范围已切换，请先恢复原授权范围。");
+      return;
+    }
     const pid = paletteCodes.indexOf(nextCode.trim().toUpperCase());
-    if (pid < 0) return;
-    const clusters = latestRepair.pipeline.clusters;
+    if (pid < 0 || !effectiveRepairAllowed?.includes(pid)) {
+      setRepairError("目标色号不在当前允许池内");
+      return;
+    }
+    const clusters = activeClusters;
     const target = clusters.find((c) => c.clusterId === clusterId);
     if (!target || target.paletteId === pid) return;
+    const scope = latestRepair.scope;
+    const writable = new Set(currentPipeline.writable);
+    if (
+      target.cellIndices.some(
+        (i) =>
+          !Number.isInteger(i) ||
+          commitGrid?.[i] !== target.paletteId ||
+          allProtectedAnchors.some((a) => a.cellIndex === i) ||
+          allProtectedEmptyCells.includes(i) ||
+          (scope === "local_guarded" &&
+            (!writable.has(i) || !suspectInfo?.mask[i])),
+      )
+    ) {
+      setRepairError("簇成员或授权范围已变化，请重新核对。");
+      return;
+    }
 
     invalidate();
     const curGrid = (commitGrid ?? baseGridWithManual ?? result.grid).slice();
@@ -2022,18 +2690,17 @@ export function BoardScan({
         changedCells: diffGridCells(baseGridWithManual ?? result.grid, curGrid),
       },
       "ai_pipeline",
-      "full_redraw",
+      scope,
       false,
       {
+        writable: currentPipeline.writable,
         clusters: nextClusters,
-        lowConfidenceCells: latestRepair.pipeline.lowConfidenceCells?.filter(
+        lowConfidenceCells: currentPipeline.lowConfidenceCells?.filter(
           (i) => curGrid[i] === commitGrid?.[i],
         ),
         summary: `已将色簇 #${clusterId}（${target.cellCount} 颗）一键换为 ${paletteCodes[pid]}`,
-        warning: latestRepair.pipeline.warning,
-        steps: latestRepair.pipeline.steps?.filter(
-          (step) => step.id !== "review",
-        ),
+        warning: currentPipeline.warning,
+        steps: currentPipeline.steps?.filter((step) => step.id !== "review"),
       },
     );
   }
@@ -2059,21 +2726,23 @@ export function BoardScan({
       repairScope === "local_guarded" &&
       (suspectInfo?.suspectCells.length ?? 0) === 0
     ) {
-      setRepairError(
-        "当前没有待检查的可疑格，已保留当前豆稿；如需整盘重排请切换「全图重绘」",
-      );
+      setRepairError("当前没有待检查的可疑格，已保留当前豆稿。");
       return;
     }
     const pinnedEpoch = svc.epoch;
     if (
       !confirm(
-        `将向 ${svc.name}（${svc.visionModel}）发送带行列标尺的实拍图与当前豆稿进行 AI 补丁精修，可能产生费用。确认调用？`,
+        `将向 ${svc.name}（${svc.visionModel}）发送带行列标尺的实拍图与当前豆稿进行 AI 补丁精修，最多 1 次视觉调用，可能产生费用。确认调用？`,
       )
     ) {
       return;
     }
 
     const baseGrid = commitGrid ?? baseGridWithManual ?? result.grid;
+    if (!effectiveRepairAllowed?.length) {
+      setRepairError("没有可用色号，未调用 AI");
+      return;
+    }
     const activeMask = suspectInfo?.mask;
     const sampledSuspectIndices = suspectInfo
       ? sampleSuspectCellsStratified({
@@ -2137,22 +2806,31 @@ export function BoardScan({
       if (!Array.isArray((out as { patches?: unknown })?.patches))
         throw Error("AI 缺少补丁列表，已保留原稿");
       const rawPatches = (out as { patches: GridPatchItem[] }).patches;
-      const outcome = applyGridPatches(rawPatches, {
-        cols,
-        rows,
-        grid: baseGrid,
-        allowedPaletteIds: effectiveRepairAllowed,
-        suspectMask: activeMask,
-        repairScope,
-        manualEmptyCells: allProtectedEmptyCells,
-        manualAnchors: allProtectedAnchors,
-      });
+      if (rawPatches.length > 512) throw Error("补丁列表过长，已保留原稿。");
+      const authorized = new Set(sampledSuspectIndices);
+      const outcome = applyGridPatches(
+        rawPatches.filter(
+          (p) =>
+            repairScope !== "local_guarded" ||
+            authorized.has((p.row - 1) * cols + p.col - 1),
+        ),
+        {
+          cols,
+          rows,
+          grid: baseGrid,
+          allowedPaletteIds: effectiveRepairAllowed,
+          suspectMask: activeMask,
+          repairScope,
+          manualEmptyCells: allProtectedEmptyCells,
+          manualAnchors: allProtectedAnchors,
+        },
+      );
       if (outcome.fellBack) {
         setRepairError(
           outcome.reason ?? "AI 未发现需修改的可疑格，已保留当前豆稿",
         );
       } else {
-        acceptCandidate(outcome, "ai_patch", repairScope);
+        await acceptCandidate(outcome, "ai_patch", repairScope);
       }
     } catch (e) {
       if (!task.live()) return;
@@ -2175,6 +2853,10 @@ export function BoardScan({
       return;
     }
     const svc = currentAIService();
+    if (!effectiveRepairAllowed?.length) {
+      setRepairError("没有可用色号，未调用 AI");
+      return;
+    }
     if (!svc.connected || svc.capabilities.referenceImage !== true) {
       setRepairError("请连接支持参考图修图的模型");
       return;
@@ -2245,6 +2927,8 @@ export function BoardScan({
           break;
         }
       }
+      if (failure || images.length !== 2)
+        throw Error(failure || "修图未完整返回，已保留原稿");
       const outcome = await gridFromRepairedImages(images, {
         warped: sendUrl,
         cols,
@@ -2262,7 +2946,7 @@ export function BoardScan({
       if (!outcome.image || outcome.fellBack) {
         setRepairError(outcome.reason ?? "AI 修图未生效，已保留本地识别结果");
       } else {
-        acceptCandidate(outcome, "ai", repairScope);
+        await acceptCandidate(outcome, "ai", repairScope);
       }
     } catch (e) {
       if (!task.live()) return;
@@ -2274,6 +2958,10 @@ export function BoardScan({
 
   function runLocalRepair() {
     if (!result) return;
+    if (!effectiveRepairAllowed?.length) {
+      setRepairError("没有可用色号，已保留原稿");
+      return;
+    }
     const baseGrid = commitGrid ?? baseGridWithManual ?? result.grid;
     const activeMask = suspectInfo?.mask;
     invalidate();
@@ -2355,7 +3043,7 @@ export function BoardScan({
       if (!outcome.image || outcome.fellBack) {
         setRepairError(outcome.reason ?? "导入的图片无法识别为有效豆稿");
       } else {
-        acceptCandidate(outcome, "ai", "full_redraw");
+        acceptCandidate(outcome, "import", "full_redraw");
       }
     } catch (e) {
       if (!task.live()) return;
@@ -2415,7 +3103,13 @@ export function BoardScan({
   const hasUnsavedStep3Edits =
     step === 3 &&
     Boolean(
+      currentAnnotations?.issues.length ||
+      advisoryRegions.length ||
+      visionAnalysis ||
+      future.length ||
       repaired ||
+      past.length ||
+      colorDraft ||
       manualCellOverrides.size > 0 ||
       emptySeeds.length > 0 ||
       anchors.length > 0 ||
@@ -2430,11 +3124,46 @@ export function BoardScan({
     (!specLocked || specChoice === spec),
   );
 
-  function requestClose() {
-    if (hasUnsavedStep3Edits && !confirmCloseOpen) {
+  const hasUnsavedRef = useRef(false);
+  hasUnsavedRef.current = hasUnsavedStep3Edits;
+
+  useLayoutEffect(() => {
+    if (!registerLeaveGuard) return;
+    registerLeaveGuard(() => {
+      if (!hasUnsavedRef.current) return false;
       setConfirmCloseOpen(true);
+      return true;
+    });
+    return () => registerLeaveGuard(null);
+  }, [registerLeaveGuard]);
+
+  useLayoutEffect(() => {
+    if (hasUnsavedStep3Edits) ensureBackFloor?.();
+  }, [hasUnsavedStep3Edits, ensureBackFloor]);
+
+  useEffect(() => {
+    if (!hasUnsavedStep3Edits) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    const guard = (e: HashChangeEvent) => {
+      if (registerLeaveGuard) return;
+      e.stopImmediatePropagation();
+      window.history.replaceState(null, "", e.oldURL);
+      setConfirmCloseOpen(true);
+    };
+    window.addEventListener("beforeunload", warn);
+    window.addEventListener("hashchange", guard, true);
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+      window.removeEventListener("hashchange", guard, true);
+    };
+  }, [hasUnsavedStep3Edits, registerLeaveGuard]);
+  function requestClose() {
+    if (hasUnsavedStep3Edits) {
+      setConfirmCloseOpen(!confirmCloseOpen);
       return;
     }
+    hasUnsavedRef.current = false;
+    registerLeaveGuard?.(null);
     invalidate();
     close();
   }
@@ -2450,8 +3179,17 @@ export function BoardScan({
   }
 
   function commitCreate(saveOptions?: { saveAsNew?: boolean }) {
+    if (compareStage === "before" && !colorDraft) {
+      setCompareStage("after");
+      setSaveAfter(saveOptions ?? {});
+      return;
+    }
+    if (conflicts.size) {
+      setRepairError("请先处理占格冲突。");
+      return;
+    }
     if (colorDraft) {
-      setRepairError("请先确认或取消换色预览，再保存作品。");
+      setRepairError("请先返回当前稿并确认或取消换色预览，再保存作品。");
       return;
     }
     if (!result) return;
@@ -2478,41 +3216,139 @@ export function BoardScan({
           changedCells: diffGridCells(originGrid, grid),
         },
         kind: repairKind ?? "local",
-        scope: repairScope,
+        currentDraft: true,
+        scope: "full_redraw",
         colorCount: check.colorCount,
       });
       return;
     }
+    hasUnsavedRef.current = false;
+    registerLeaveGuard?.(null);
     invalidate();
+    const frame = saveFrame(grid);
+    create(grid, cols, rows, warpedUrl || undefined, specChoice, {
+      ...frame,
+      initialGrid:
+        firstScan.current?.w === cols && firstScan.current.h === rows
+          ? firstScan.current.grid
+          : initialGrid.current,
+      scanOriginal: firstScan.current,
+      history: past
+        .slice()
+        .reverse()
+        .flatMap((s) =>
+          s.cols === cols && s.rows === rows && s.frame ? [s.frame] : [],
+        )
+        .slice(0, 10),
+      ...saveOptions,
+      occluded: frame.scanOcclusion,
+    });
+  }
+  function localFrame(scan: ScanSnapshot) {
+    const { result: r, cols: w, rows: h } = scan;
+    const inferred = new Set(r.inpaintedWatermarkCells);
+    return {
+      w,
+      h,
+      grid: r.grid.slice(),
+      scanLimit: maxColors ?? null,
+      time: Date.now(),
+      scanAppearance: r.appearance,
+      catalogVersion:
+        catalogMode === "221" && !r.grid.some((id) => id >= CORE_PALETTE_COUNT)
+          ? CATALOG_MARD_221
+          : catalogMode === "249" &&
+              !r.grid.some((id) => isSpecialOpticalPaletteId(id))
+            ? CATALOG_MARD_249
+            : CATALOG_MARD_291,
+      scanOcclusion: !!inferred.size,
+      scanFlags: [...new Set([...r.lowConfidenceCells, ...inferred])].map(
+        (i) => ({
+          i,
+          id: r.grid[i],
+          source: inferred.has(i)
+            ? ("inferred" as const)
+            : ("uncertain" as const),
+        }),
+      ),
+    };
+  }
+  function saveFrame(grid: number[]): Frame {
+    const scanLocks: Frame["scanLocks"] = [
+      ...allProtectedEmptyCells.map((i) => ({
+        i,
+        id: -1,
+        kind: manualCellOverrides.has(i)
+          ? ("empty" as const)
+          : ("background" as const),
+      })),
+      ...allProtectedAnchors.map(({ cellIndex: i, paletteId: id }) => ({
+        i,
+        id,
+        kind: manualCellOverrides.has(i)
+          ? ("paint" as const)
+          : ("anchor" as const),
+      })),
+    ];
+    if (!result) return { grid, time: Date.now() };
     const flags = new Map<
       number,
       "ai-occluded" | "ai-review" | "inferred" | "uncertain"
     >();
     for (const i of pendingCells) flags.set(i, "uncertain");
     for (const i of result.inpaintedWatermarkCells)
-      if (!manualCellOverrides.has(i)) flags.set(i, "inferred");
+      if (!manualCellOverrides.has(i) && grid[i] === result.grid[i])
+        flags.set(i, "inferred");
     for (const issue of reviewIssues)
       flags.set(
         issue.cellIndex,
         issue.kind === "occluded" ? "ai-occluded" : "ai-review",
       );
-    create(grid, cols, rows, warpedUrl || undefined, specChoice, {
+    const inferred = new Set([
+      ...result.inpaintedWatermarkCells,
+      ...(currentPipeline?.inferred ?? []),
+    ]);
+    const issueKind = new Map(reviewIssues.map((x) => [x.cellIndex, x.kind]));
+    for (const i of currentPipeline?.inferred ?? [])
+      if (!issueKind.has(i) && !manualCellOverrides.has(i))
+        flags.set(i, "inferred");
+    return {
+      grid,
+      time: Date.now(),
+      scanLimit: maxColors ?? null,
+      scanLocks,
       catalogVersion:
         catalogMode === "221" && !grid.some((id) => id >= CORE_PALETTE_COUNT)
           ? CATALOG_MARD_221
-          : CATALOG_MARD_291,
-      scanFlags: [...flags].map(([i, source]) => ({ i, source, id: grid[i] })),
-      ...saveOptions,
-      occluded:
+          : catalogMode === "249" &&
+              !grid.some((id) => isSpecialOpticalPaletteId(id))
+            ? CATALOG_MARD_249
+            : CATALOG_MARD_291,
+
+      scanAppearance: appearance,
+      scanFlags: [...flags].map(([i, source]) => ({
+        i,
+        source,
+        kind: issueKind.get(i),
+        id: grid[i],
+        inferred:
+          inferred.has(i) &&
+          (grid[i] === result.grid[i] ||
+            !!currentPipeline?.inferred?.includes(i)) &&
+          !manualCellOverrides.has(i),
+      })),
+      scanOcclusion:
         mergedWatermarkRegions.length > 0 ||
-        !!result.inpaintedWatermarkCells.length ||
+        !!inferred.size ||
         reviewIssues.some((i) => i.kind === "occluded"),
-    });
+    };
   }
 
   function handleCellPick(i: number) {
     invalidate();
     if (pickMode === "erase_cell") {
+      checkpoint();
+      setEmptySeeds((prev) => prev.filter((idx) => idx !== i));
       setManualCellOverrides((prev) => {
         const next = new Map(prev);
         next.set(i, -1);
@@ -2525,6 +3361,8 @@ export function BoardScan({
     if (pickMode === "paint_cell") {
       const pid = paletteCodes.indexOf(anchorColor);
       if (pid < 0) return;
+      checkpoint();
+      setAnchors((prev) => prev.filter((a) => a.cellIndex !== i));
       setManualCellOverrides((prev) => {
         const next = new Map(prev);
         next.set(i, pid);
@@ -2550,8 +3388,8 @@ export function BoardScan({
           baseGrid: previewSnap.result.grid,
           cols,
           rows,
-          manualEmptyCells: manualEraseCells,
-          manualAnchors: manualPaintAnchors,
+          manualEmptyCells: [...manualEraseCells, i],
+          manualAnchors: manualPaintAnchors.filter((a) => a.cellIndex !== i),
         });
         let beforeBeads = 0;
         let afterBeads = 0;
@@ -2590,7 +3428,8 @@ export function BoardScan({
         const matched = matchReferenceColorToPalette({
           rgb: sampled.rgb,
           topK: 5,
-          includeExtended: catalogMode === "291",
+          includeExtended: catalogMode !== "221",
+          allowedIds: catalogMode === "249" ? catalogAllowed : undefined,
           stockOnly: refPickerStockOnly && !!stockedIds?.length,
           stock,
           spec: specChoice,
@@ -2619,6 +3458,27 @@ export function BoardScan({
     }
   }
 
+  const appearance = useMemo(() => {
+    const a = result?.appearance;
+    if (!a || !result || !commitCells || commitCells.length !== a.groups.length)
+      return undefined;
+    return {
+      ...a,
+      groups: a.groups.map((g, i) =>
+        commitCells[i] === result.grid[i] ? g : -1,
+      ),
+    };
+  }, [commitCells, result]);
+  const displayFills = useMemo(
+    () =>
+      appearance &&
+      stageCells?.map((id, i) =>
+        id >= 0 && id === commitCells?.[i]
+          ? (appearance.swatches[appearance.groups[i]] ?? "")
+          : "",
+      ),
+    [appearance, stageCells, commitCells],
+  );
   const prevSizeButton =
     prevPhotoSize && (prevPhotoSize.w !== cols || prevPhotoSize.h !== rows) ? (
       <button type="button" onClick={restorePrevPhotoSize}>
@@ -2626,9 +3486,80 @@ export function BoardScan({
       </button>
     ) : null;
 
+  const advisoryCells = useMemo(
+    () =>
+      advisoryRegions.length
+        ? (commitCells?.flatMap((_, i) =>
+            cellTouchesNormalizedRegions(
+              i % cols,
+              Math.floor(i / cols),
+              cols,
+              rows,
+              advisoryRegions,
+            )
+              ? [i]
+              : [],
+          ) ?? [])
+        : [],
+    [advisoryRegions, commitCells, cols, rows],
+  );
+  function previewAdvisory() {
+    if (!cachedScan || !commitCells || !inspectWatermarkRegions) return;
+    try {
+      const preview = solveScan(cachedScan, {
+        ...scanOptions(
+          visionAnalysis,
+          [...mergedWatermarkRegions, ...advisoryRegions],
+          activePoolIds,
+        ),
+        emptySeedCells: emptySeeds,
+        anchors,
+        watermarkInpaint: true,
+      });
+      const grid = commitCells.slice();
+      const allowed = new Set(advisoryCells);
+      for (const i of preview.result.inpaintedWatermarkCells) {
+        if (
+          allowed.has(i) &&
+          grid[i] >= 0 &&
+          preview.result.grid[i] >= 0 &&
+          !allProtectedAnchors.some((a) => a.cellIndex === i) &&
+          !allProtectedEmptyCells.includes(i)
+        )
+          grid[i] = preview.result.grid[i];
+      }
+      setInpaintPreview(grid);
+    } catch {
+      setRepairError("无法生成续纹预览，已保留原稿。");
+    }
+  }
+  function applyInpaint(grid: number[], base: number[]) {
+    const changedCells = diffGridCells(base, grid);
+    const score = craftScore(grid, cols, rows);
+    invalidate();
+    void acceptCandidate(
+      {
+        grid,
+        image: "",
+        changedCells,
+        scoreBefore: craftScore(base, cols, rows).total,
+        scoreAfter: score.total,
+        colors: score.colors,
+        beads: score.beads,
+        candidates: 1,
+        fellBack: false,
+      },
+      "local",
+      "full_redraw",
+      false,
+      { inferred: changedCells, summary: "已按预览应用框内续纹推断。" },
+    );
+  }
   const gridNode = stageCells && (
     <ScanReviewGrid
+      advisoryCells={advisoryCells}
       previewCells={stageCells}
+      fills={photoFill ? displayFills : undefined}
       cols={cols}
       rows={rows}
       reviewCell={compareStage === "after" ? reviewCell : undefined}
@@ -2651,14 +3582,13 @@ export function BoardScan({
 
   const displayedPipelineSteps = pipelining
     ? livePipelineSteps
-    : (latestRepair?.pipeline?.steps ?? []);
+    : (currentPipeline?.steps ?? []);
   const runningPipelineStep =
     livePipelineSteps.find((s) => s.status === "running") ??
     livePipelineSteps[livePipelineSteps.length - 1];
-  const effectivePipelineTotal =
-    (visionOnlySession ? 4 : 5) + Number(reviewFinal);
+  const effectivePipelineTotal = 4 + Number(reviewFinal);
   const effectivePipelineIdx = runningPipelineStep
-    ? visionOnlySession && runningPipelineStep.index > 2
+    ? runningPipelineStep.index > 2
       ? runningPipelineStep.index - 1
       : runningPipelineStep.index
     : 1;
@@ -2699,6 +3629,9 @@ export function BoardScan({
               >
                 <span>
                   当前豆稿包含未保存的精修或标定修改，关闭弹窗后无法找回本次预览。
+                  {reviewIssues.length > 0 &&
+                    `还有 ${reviewIssues.length} 处未决批注。`}
+                  {!!advisoryRegions.length && "只读建议框不会写入作品。"}
                 </span>
                 <div className="scan-chips">
                   <button
@@ -2720,6 +3653,8 @@ export function BoardScan({
                     type="button"
                     className="warn5"
                     onClick={() => {
+                      hasUnsavedRef.current = false;
+                      registerLeaveGuard?.(null);
                       invalidate();
                       close();
                     }}
@@ -2885,6 +3820,10 @@ export function BoardScan({
                   </div>
 
                   <div className="scan-col-controls">
+                    <p className="scan-hint">
+                      保存规格 {specChoice} · 按行列建议{" "}
+                      {specForSize(cols, rows)}，请按实物豆径确认。
+                    </p>
                     <div className="scan-controls-scroll">
                       <div className="scan-row">
                         <ScanKindPicker
@@ -3027,9 +3966,37 @@ export function BoardScan({
                     {colorDraft && (
                       <p role="status">
                         换色预览 · {colorDraft.indices.length}{" "}
-                        格，备豆数按确认稿计算。
+                        格，确认后更新备料。
                       </p>
                     )}
+                    <div className="scan-chips">
+                      {appearance && (
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={photoFill}
+                            onChange={(e) => setPhotoFill(e.target.checked)}
+                          />{" "}
+                          模拟照片填色 · 色号估配
+                        </label>
+                      )}
+                      {past.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => restoreRevision(true)}
+                        >
+                          撤销本次调整
+                        </button>
+                      )}
+                      {future.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => restoreRevision(false)}
+                        >
+                          重做调整
+                        </button>
+                      )}
+                    </div>
                     <p className="scan-stats">
                       {cols} × {rows} 格　{occupied} 颗　{colorsUsed} 色
                       {lowConf > 0 && `　${lowConf} 格识别不确定（虚线标出）`}
@@ -3041,7 +4008,9 @@ export function BoardScan({
                               ? "AI 补丁精修后"
                               : repairKind === "ai_pipeline"
                                 ? "AI 深度还原后"
-                                : "AI 修图后"
+                                : repairKind === "import"
+                                  ? "外部导入后"
+                                  : "AI 修图后"
                         }　结构整齐度 ${repaired.scoreBefore} → ${repaired.scoreAfter}（改 ${totalChangedCells.length} 格 · 现 ${colorsUsed} 色）`}
                     </p>
                     <p className="scan-hint">
@@ -3050,6 +4019,13 @@ export function BoardScan({
                         : "透视校正 · 网格取色"}
                       {visionAnalysis ? " · AI 辅助" : " · 本机还原"}
                     </p>
+
+                    {conflicts.size > 0 && (
+                      <p role="alert">
+                        {conflicts.size}{" "}
+                        处占格变化，已暂停冲突改色。请撤销调整或撤回对应修图。
+                      </p>
+                    )}
                     {scanNotice && (
                       <p role="alert" className="scan-error">
                         {scanNotice}
@@ -3057,17 +4033,78 @@ export function BoardScan({
                     )}
                     {compareStage === "after" &&
                       commitCells &&
-                      latestRepair?.pipeline?.reviewIssues && (
+                      (currentAnnotations || currentPipeline?.reviewIssues) && (
                         <ScanPhotoReview
                           issues={reviewIssues}
                           index={reviewIndex}
                           onIndex={setReviewIndex}
                           photo={warpedUrl}
+                          fills={photoFill ? displayFills : undefined}
                           grid={commitCells}
                           cols={cols}
                           rows={rows}
                         />
                       )}
+                    {!!advisoryRegions.length && (
+                      <div>
+                        遮挡建议 {advisoryRegions.length} 框 ·
+                        蓝框只作标记，未改稿。
+                        <button
+                          disabled={
+                            !inspectWatermarkRegions ||
+                            !!colorDraft ||
+                            pipelining ||
+                            analyzing ||
+                            patching ||
+                            busy ||
+                            compareStage === "before"
+                          }
+                          onClick={previewAdvisory}
+                        >
+                          预览框内续纹
+                        </button>
+                        <button
+                          onClick={() => {
+                            invalidate();
+                            checkpoint();
+                            setAdvisoryRegions([]);
+                          }}
+                        >
+                          移除建议框
+                        </button>
+                      </div>
+                    )}
+                    {result?.materialAudit && (
+                      <details>
+                        <summary>
+                          实采分色依据 · {result.materialAudit.groups.length}{" "}
+                          个细簇
+                        </summary>
+                        <p>
+                          仅本次识别。按可信采样与邻接边界分配材料，色号为估配。停点{" "}
+                          {result.materialAudit.stopCost.toFixed(2)}。
+                        </p>
+                        <div style={{ maxHeight: 210, overflow: "auto" }}>
+                          {result.materialAudit.groups.map((g) => (
+                            <div key={g.fine}>
+                              簇 {g.fine} · 可信 {g.trusted}/{g.count} · 最近{" "}
+                              {paletteCodes[g.nearest]} → {paletteCodes[g.id]} ·
+                              ΔE00 {g.distance.toFixed(1)} · 相邻分界{" "}
+                              {g.edges.join("、") || "无"}
+                            </div>
+                          ))}
+                          {Object.entries(result.materialAudit.reasons).map(
+                            ([i, reasons]) => (
+                              <div key={i}>
+                                第 {Math.floor(Number(i) / cols) + 1} 行第{" "}
+                                {(Number(i) % cols) + 1} 列 ·{" "}
+                                {reasons.join("、")}
+                              </div>
+                            ),
+                          )}
+                        </div>
+                      </details>
+                    )}
                     <div className="scan-stage-toolbar">
                       <div
                         className="scan-toggle"
@@ -3215,6 +4252,10 @@ export function BoardScan({
                   </div>
 
                   <div className="scan-col-controls">
+                    <p className="scan-hint">
+                      按 {specChoice} 保存。行列建议 {specForSize(cols, rows)}
+                      ，请按实物核对豆径。
+                    </p>
                     <div
                       className="scan-mobile-tabs scan-chips"
                       role="group"
@@ -3316,16 +4357,15 @@ export function BoardScan({
                               if (nextMode === catalogMode) return;
                               retune();
                               setColorPreview(null);
-                              if (nextMode === "221") {
-                                if (
-                                  paletteCodes.indexOf(anchorColor) >=
-                                  CORE_PALETTE_COUNT
-                                ) {
-                                  setAnchorColor("H1");
-                                }
-                                setConfirmedPaletteIds((prev) =>
-                                  prev.filter((id) => id < CORE_PALETTE_COUNT),
-                                );
+                              const nextAllowed = new Set(
+                                paletteIdsForCatalog(nextMode),
+                              );
+                              if (
+                                !nextAllowed.has(
+                                  paletteCodes.indexOf(anchorColor),
+                                )
+                              ) {
+                                setAnchorColor("H1");
                               }
                               setCatalogMode(nextMode);
                             }}
@@ -3369,11 +4409,11 @@ export function BoardScan({
                                 "local",
                                 "full_redraw",
                                 false,
-                                { summary: summaryText },
+                                { summary: summaryText, merge: true },
                               );
                             }}
-                            canUndoGroupEdit={repairHistory.length > 0}
-                            onUndoGroupEdit={undoLastRepair}
+                            canUndoGroupEdit={past.length > 0}
+                            onUndoGroupEdit={() => restoreRevision(true)}
                             disabled={
                               busy ||
                               analyzing ||
@@ -3390,7 +4430,7 @@ export function BoardScan({
                             setUseConfirmedPalette(next);
                           }}
                           poolIds={confirmedPaletteIds}
-                          countsByColor={countsByColor}
+                          countsByColor={previewCounts}
                           spotlightId={spotlightId}
                           onSpotlightChange={setSpotlightId}
                           onRemoveColor={(id) => {
@@ -3438,6 +4478,7 @@ export function BoardScan({
                           }
                           hasAiPool={aiDefaultPaletteIds.length > 0}
                           hasWatermarkRegions={
+                            !!cachedScan?.evidence ||
                             mergedWatermarkRegions.length > 0
                           }
                           watermarkRepair={watermarkRepair}
@@ -3446,13 +4487,15 @@ export function BoardScan({
                             setWatermarkRepair(next);
                           }}
                           inspectWatermarkRegions={inspectWatermarkRegions}
-                          onToggleInspectWatermarkRegions={(next) =>
-                            setInspectWatermarkRegions(next)
-                          }
+                          onToggleInspectWatermarkRegions={(next) => {
+                            invalidate();
+                            checkpoint();
+                            setInspectWatermarkRegions(next);
+                          }}
                           inpaintedCount={
-                            repaired
-                              ? 0
-                              : (result?.inpaintedWatermarkCells.length ?? 0)
+                            result?.inpaintedWatermarkCells.filter(
+                              (i) => commitGrid?.[i] === result.grid[i],
+                            ).length ?? 0
                           }
                         />
                         {lockedConflicts.count > 0 && (
@@ -3471,6 +4514,7 @@ export function BoardScan({
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    checkpoint();
                                     setConfirmedPaletteIds((prev) => [
                                       ...new Set([
                                         ...prev,
@@ -3485,6 +4529,7 @@ export function BoardScan({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  checkpoint();
                                   const conflictSet = new Set(
                                     lockedConflicts.paletteIds,
                                   );
@@ -3524,9 +4569,18 @@ export function BoardScan({
                           onApplyBgCalibration={() => {
                             if (!pendingBgCalibration) return;
                             retune();
+                            const idx = pendingBgCalibration.cellIndex;
+                            setAnchors((prev) =>
+                              prev.filter((a) => a.cellIndex !== idx),
+                            );
+                            setManualCellOverrides((prev) => {
+                              const next = new Map(prev);
+                              next.delete(idx);
+                              return next;
+                            });
                             setBgCalibrationHistory((prev) => [
-                              ...prev,
-                              emptySeeds,
+                              ...prev.filter((i) => i !== idx),
+                              idx,
                             ]);
                             setEmptySeeds((prev) =>
                               prev.includes(pendingBgCalibration.cellIndex)
@@ -3538,6 +4592,13 @@ export function BoardScan({
                           onEraseOnlyFromPending={() => {
                             if (!pendingBgCalibration) return;
                             const idx = pendingBgCalibration.cellIndex;
+                            checkpoint();
+                            setAnchors((prev) =>
+                              prev.filter((a) => a.cellIndex !== idx),
+                            );
+                            setEmptySeeds((prev) =>
+                              prev.filter((i) => i !== idx),
+                            );
                             setManualCellOverrides((prev) => {
                               const next = new Map(prev);
                               next.set(idx, -1);
@@ -3548,26 +4609,31 @@ export function BoardScan({
                           onCancelBgCalibration={() =>
                             setPendingBgCalibration(null)
                           }
-                          canUndoBgCalibration={
-                            emptySeeds.length > 0 ||
-                            bgCalibrationHistory.length > 0
-                          }
+                          canUndoBgCalibration={emptySeeds.length > 0}
                           onUndoBgCalibration={() => {
                             retune();
-                            setBgCalibrationHistory((prev) => {
-                              if (!prev.length) {
-                                setEmptySeeds([]);
-                                return [];
-                              }
-                              const last = prev[prev.length - 1];
-                              setEmptySeeds(last);
-                              return prev.slice(0, -1);
-                            });
+                            const previous =
+                              [...bgCalibrationHistory]
+                                .reverse()
+                                .find((i) => emptySeeds.includes(i)) ??
+                              emptySeeds.at(-1);
+                            setEmptySeeds((prev) =>
+                              prev.filter((i) => i !== previous),
+                            );
+                            setBgCalibrationHistory((prev) =>
+                              prev.filter(
+                                (i) => i !== previous && emptySeeds.includes(i),
+                              ),
+                            );
                             setPendingBgCalibration(null);
                           }}
                           clearCalibration={() => {
                             invalidate();
-                            if (emptySeeds.length > 0 || anchors.length > 0) {
+                            if (
+                              manualCellOverrides.size ||
+                              emptySeeds.length > 0 ||
+                              anchors.length > 0
+                            ) {
                               retune();
                             }
                             setEmptySeeds([]);
@@ -3588,7 +4654,11 @@ export function BoardScan({
                             const matched = matchReferenceColorToPalette({
                               rgb: refSampleState.rgb,
                               topK: 5,
-                              includeExtended: catalogMode === "291",
+                              includeExtended: catalogMode !== "221",
+                              allowedIds:
+                                catalogMode === "249"
+                                  ? catalogAllowed
+                                  : undefined,
                               stockOnly:
                                 refPickerStockOnly && !!stockedIds?.length,
                               stock,
@@ -3611,10 +4681,11 @@ export function BoardScan({
                                       }}
                                     />{" "}
                                     {refSampleState.hex}（第{" "}
-                                    {Math.floor(refSampleState.cellIndex / cols) +
-                                      1}{" "}
-                                    行{" "}
-                                    {(refSampleState.cellIndex % cols) + 1} 列）
+                                    {Math.floor(
+                                      refSampleState.cellIndex / cols,
+                                    ) + 1}{" "}
+                                    行 {(refSampleState.cellIndex % cols) + 1}{" "}
+                                    列）
                                   </span>
                                   {!!stockedIds?.length && (
                                     <label>
@@ -3646,11 +4717,20 @@ export function BoardScan({
                                       onClick={() => {
                                         if (
                                           refSampleState.cellIndex < 0 ||
-                                          refSampleState.cellIndex >= cols * rows
+                                          refSampleState.cellIndex >=
+                                            cols * rows
                                         ) {
                                           setRefSampleState(null);
                                           return;
                                         }
+                                        checkpoint();
+                                        setAnchors((prev) =>
+                                          prev.filter(
+                                            (a) =>
+                                              a.cellIndex !==
+                                              refSampleState.cellIndex,
+                                          ),
+                                        );
                                         setAnchorColor(m.code);
                                         setManualCellOverrides((prev) => {
                                           const next = new Map(prev);
@@ -3718,17 +4798,12 @@ export function BoardScan({
                           repairError={repairError}
                           setRepairError={setRepairError}
                           pipelineSteps={displayedPipelineSteps}
-                          pipelineSummary={
-                            latestRepair?.pipeline?.summary ?? ""
-                          }
-                          pipelineWarning={
-                            latestRepair?.pipeline?.warning ?? ""
-                          }
-                          pipelineClusters={
-                            latestRepair?.pipeline?.clusters ?? []
-                          }
+                          pipelineSummary={currentPipeline?.summary ?? ""}
+                          pipelineWarning={currentPipeline?.warning ?? ""}
+                          pipelineClusters={activeClusters ?? []}
                           onRecolorCluster={recolorCluster}
-                          runPipeline={runPipeline}
+                          runPipeline={() => runPipeline()}
+                          runReview={() => runPipeline(true)}
                           runAnalyze={() =>
                             cachedScan && analyzeDraft(cachedScan)
                           }
@@ -3737,7 +4812,11 @@ export function BoardScan({
                           runLocalRepair={runLocalRepair}
                           runRepair={runRepair}
                           undoLastRepair={undoLastRepair}
-                          retune={retune}
+                          retune={() => {
+                            retune();
+                            setRepairHistory([]);
+                            setScanNotice("已撤销修补，保留本机识别和锁格。");
+                          }}
                           copiedSpell={copiedSpell}
                           setCopiedSpell={setCopiedSpell}
                           externalBusy={externalBusy}
@@ -3784,6 +4863,23 @@ export function BoardScan({
                                             manualAnchors: allProtectedAnchors,
                                           },
                                         );
+                                      if (
+                                        new Set(
+                                          projected.filter((id) => id >= 0),
+                                        ).size > activeLimit ||
+                                        repaired?.changedCells.some(
+                                          (i) =>
+                                            projected[i] !== base[i] &&
+                                            pendingLimitCandidate.outcome.grid[
+                                              i
+                                            ] === base[i],
+                                        )
+                                      ) {
+                                        setRepairError(
+                                          "限色与已确认改色或锁格冲突，请放开上限或撤销调整。",
+                                        );
+                                        return;
+                                      }
                                       acceptCandidate(
                                         {
                                           ...pendingLimitCandidate.outcome,
@@ -3791,7 +4887,7 @@ export function BoardScan({
                                         },
                                         pendingLimitCandidate.kind,
                                         pendingLimitCandidate.scope,
-                                        true,
+                                        "project",
                                         pendingLimitCandidate.pipeline,
                                       );
                                     }}
@@ -3802,13 +4898,17 @@ export function BoardScan({
                                     type="button"
                                     onClick={() => {
                                       const cand = pendingLimitCandidate;
-                                      setLimitColors(false);
-                                      setMaxColorsCap(null);
+                                      if (cand.currentDraft) {
+                                        retune();
+                                        setLimitColors(false);
+                                        setMaxColorsCap(null);
+                                        return;
+                                      }
                                       acceptCandidate(
                                         cand.outcome,
                                         cand.kind,
                                         cand.scope,
-                                        true,
+                                        "release",
                                         cand.pipeline,
                                       );
                                     }}
@@ -3889,7 +4989,7 @@ export function BoardScan({
                       >
                         <span>
                           即将用当前豆稿覆盖原作品《{retakeWorkName}
-                          》，也可另存副本保留原稿。
+                          》，也可另存副本保留原稿。覆盖后首撤仅本次画布有效，离开后可在历史中恢复格网。
                         </span>
                         <div className="scan-actions">
                           <button
@@ -3976,6 +5076,52 @@ export function BoardScan({
           </div>
         </>
       </Popup>
+      {inpaintPreview && commitCells && (
+        <Popup title="框内续纹预览" close={() => setInpaintPreview(null)}>
+          <p>只改框内已有豆，保留锁格。下列推断将按标准色回退显示。</p>
+          <Preview w={cols} g={inpaintPreview} />
+          {diffGridCells(commitCells, inpaintPreview).map((i) => (
+            <div key={i}>
+              第 {Math.floor(i / cols) + 1} 行第 {(i % cols) + 1} 列 ·{" "}
+              {paletteCodes[commitCells[i]]} → {paletteCodes[inpaintPreview[i]]}
+            </div>
+          ))}
+          {!diffGridCells(commitCells, inpaintPreview).length ? (
+            <p>没有足够证据支持改色。</p>
+          ) : (
+            <button onClick={() => applyInpaint(inpaintPreview, commitCells)}>
+              确认应用续纹
+            </button>
+          )}
+          <button onClick={() => setInpaintPreview(null)}>
+            取消并保留原稿
+          </button>
+        </Popup>
+      )}
+      {proposal && (
+        <OccupancyReview proposal={proposal} finish={finishChoices} />
+      )}
+      {saveAfter && commitGrid && (
+        <Popup title="核对将保存的修后稿" close={() => setSaveAfter(null)}>
+          <Preview w={cols} g={commitGrid} />
+          <p>
+            已切回修后稿，共 {commitGrid.filter((id) => id >= 0).length}{" "}
+            颗，修改 {totalChangedCells.length} 格。
+            {willOverwriteRetake && !saveAfter.saveAsNew
+              ? "将覆盖原作品。"
+              : ""}
+          </p>
+          <button onClick={() => setSaveAfter(null)}>返回核对</button>
+          <button
+            onClick={() => {
+              setSaveAfter(null);
+              commitCreate(saveAfter);
+            }}
+          >
+            确认保存修后稿
+          </button>
+        </Popup>
+      )}
       {configOpen && canConfigureAI && <AI close={closeConfig} />}
     </>
   );

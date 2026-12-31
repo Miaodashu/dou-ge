@@ -144,8 +144,10 @@ export type PaletteEntry = {
 
 export const CORE_PALETTE_COUNT = Object.keys(corePalette).length; // 221
 export const CATALOG_MARD_221 = "MARD-221/v1";
+export const CATALOG_MARD_249 = "MARD-249/v1";
 export const CATALOG_MARD_291 = "MARD-291/v1";
-export const scanCatalog = CATALOG_MARD_291;
+export const scanCatalog = CATALOG_MARD_249;
+export type CatalogMode = "249" | "221" | "291";
 
 export const paletteEntries: readonly PaletteEntry[] = palette291Entries;
 export const paletteCodes: string[] = paletteEntries.map((item) => item.code);
@@ -160,10 +162,41 @@ export const corePaletteIds: number[] = Array.from(
   { length: CORE_PALETTE_COUNT },
   (_, i) => i,
 );
+export const solidPaletteIds: number[] = paletteEntries.flatMap((item, i) =>
+  i < CORE_PALETTE_COUNT || item.series === "R" ? [i] : [],
+);
+const solidPaletteIdSet: ReadonlySet<number> = new Set(solidPaletteIds);
 export const allPaletteIds: number[] = Array.from(
   { length: paletteEntries.length },
   (_, i) => i,
 );
+
+export function isSolidPaletteId(id: number): boolean {
+  return solidPaletteIdSet.has(id);
+}
+
+export function isSpecialOpticalPaletteId(id: number): boolean {
+  return (
+    Number.isInteger(id) &&
+    id >= CORE_PALETTE_COUNT &&
+    id < paletteEntries.length &&
+    !solidPaletteIdSet.has(id)
+  );
+}
+
+export function paletteIdsForCatalog(
+  mode: CatalogMode | string | undefined,
+): number[] {
+  if (mode === "221" || mode === CATALOG_MARD_221) return corePaletteIds;
+  if (mode === "291" || mode === CATALOG_MARD_291) return allPaletteIds;
+  return solidPaletteIds;
+}
+
+export function inferCatalogVersionForGrid(grid: readonly number[]): string {
+  if (grid.some((id) => isSpecialOpticalPaletteId(id))) return CATALOG_MARD_291;
+  if (grid.some((id) => id >= CORE_PALETTE_COUNT)) return CATALOG_MARD_249;
+  return CATALOG_MARD_221;
+}
 export const paletteRgb: [number, number, number][] =
   paletteHex.map(parseHexRgb);
 export const paletteOklab: [number, number, number][] = paletteRgb.map(

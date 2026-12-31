@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {measured,signed} from "./scan-fixture.mjs";
 import { spawnSync } from "node:child_process";
 import {
   createProviderRegistry,
@@ -128,6 +129,9 @@ test("AC-02, AC-04 & S2: DeepSeek pure-vision streams NDJSON, skips Step 2 with 
   const board = makeBoardPngDataUrl(10, 10);
   const seenUrls = [];
   let failStep5 = false;
+  const neighbour=algo.paletteOklab.findIndex((lab,i)=>i!==paletteCodes.indexOf("F15")&&
+    Math.hypot(...lab.map((v,k)=>v-algo.paletteOklab[paletteCodes.indexOf("F15")][k]))<.12);
+  assert.ok(neighbour>=0);
 
   const { postJson, postNdjson } = await startPipelineServer(
     t,
@@ -204,6 +208,7 @@ test("AC-02, AC-04 & S2: DeepSeek pure-vision streams NDJSON, skips Step 2 with 
               message: {
                 content: JSON.stringify({
                   patches: [
+                    { col: 6, row: 4, mardCode: paletteCodes[neighbour] },
                     { col: 7, row: 4, mardCode: "H7" }, // symmetric right eye at (x=6, y=3 -> idx 36)
                     { col: 1, row: 1, mardCode: "F15" }, // outside window & manualEmpty 0
                   ],
@@ -230,12 +235,12 @@ test("AC-02, AC-04 & S2: DeepSeek pure-vision streams NDJSON, skips Step 2 with 
   seenUrls.length = 0;
 
   const h1Id = paletteCodes.indexOf("H1");
-  const h7Id = paletteCodes.indexOf("H7");
+
   const f15Id = paletteCodes.indexOf("F15");
 
   // 1. Full NDJSON streaming run
   const run1 = await postNdjson(
-    {
+    measured({
       confirm: true,
       scanKind: "pegboard_wip",
       cols: 10,
@@ -243,7 +248,7 @@ test("AC-02, AC-04 & S2: DeepSeek pure-vision streams NDJSON, skips Step 2 with 
       warpedImage: board.dataUrl,
       manualEmptyCells: [0],
       manualAnchors: [{ cellIndex: 1, paletteId: h1Id }],
-    },
+    },algo),
     token,
   );
   assert.equal(run1.status, 200);
@@ -260,7 +265,8 @@ test("AC-02, AC-04 & S2: DeepSeek pure-vision streams NDJSON, skips Step 2 with 
   assert.equal(result1.degraded, false);
   const cleanseStep = result1.steps.find((s) => s.id === "cleanse");
   assert.equal(cleanseStep.status, "skipped");
-  assert.equal(result1.grid[3 * 10 + 6], h7Id, "Step 5 micro-patch applied");
+  assert.equal(result1.grid[35],neighbour,"an authorised near-colour patch is accepted");
+  assert.equal(result1.grid[3 * 10 + 6], f15Id, "far micro-patch blocked by measured colour");
   assert.equal(result1.grid[0], -1, "manualEmptyCells 100% preserved");
   assert.equal(result1.grid[1], h1Id, "manualAnchors 100% preserved");
   assert.ok(result1.clusters.length >= 1);
@@ -276,7 +282,7 @@ test("AC-02, AC-04 & S2: DeepSeek pure-vision streams NDJSON, skips Step 2 with 
   failStep5 = true;
   const run2 = await postJson(
     "pipeline",
-    {
+    measured({
       confirm: true,
       stream: false,
       scanKind: "pegboard_wip",
@@ -285,7 +291,7 @@ test("AC-02, AC-04 & S2: DeepSeek pure-vision streams NDJSON, skips Step 2 with 
       warpedImage: board.dataUrl,
       manualEmptyCells: [0],
       manualAnchors: [{ cellIndex: 1, paletteId: h1Id }],
-    },
+    },algo),
     token,
   );
   assert.equal(run2.status, 200);
@@ -299,7 +305,7 @@ test("AC-02, AC-04 & S2: DeepSeek pure-vision streams NDJSON, skips Step 2 with 
   assert.equal(run2.doc.grid[1], h1Id);
 });
 
-test("AC-02: Step 2 image-edit triggers on heavyGlare and falls back seamlessly when model distorts geometry", async (t) => {
+test("AC-02: missing evidence rejected, even valid heavy glare cannot trigger image generation", async (t) => {
   const board = makeBoardPngDataUrl(10, 10);
   // Distorted blank white image from rogue image-edit model
   const blankPng = encodePngRgba(
@@ -368,18 +374,13 @@ test("AC-02: Step 2 image-edit triggers on heavyGlare and falls back seamlessly 
     },
     connected.doc.token,
   );
-  assert.equal(res.status, 200);
-  assert.equal(imageGenCalls, 1);
-  const cleanseStep = res.doc.steps.find((s) => s.id === "cleanse");
-  assert.equal(
-    cleanseStep.status,
-    "fallback",
-    "distorted blank image must be rejected by Step 2 quality gate",
-  );
-  assert.ok(
-    res.doc.grid.filter((v) => v >= 0).length >= 30,
-    "original board beads must survive Step 2 fallback",
-  );
+  assert.equal(res.status,400);
+  assert.equal(imageGenCalls,0);
+  const valid=await postJson("pipeline",measured({confirm:true,repairScope:"full_redraw",cols:10,rows:10,warpedImage:board.dataUrl},algo),connected.doc.token);
+  assert.equal(valid.status,200);
+  assert.equal(imageGenCalls,0);
+  assert.equal(valid.doc.steps.find(s=>s.id==="cleanse").status,"skipped");
+  assert.equal(valid.doc.grid.filter(id=>id>=0).length,100);
 });
 
 test("S2 vision-first probe fallback: allowVisionFallback connects cleanly when image model endpoint is 404", async (t) => {
@@ -506,14 +507,7 @@ test("AC-01: isolated temp directory WITHOUT node_modules or src/algorithm runs 
         "Content-Type": "application/json",
         "X-Studio-Session": conn.token,
       },
-      body: JSON.stringify({
-        confirm: true,
-        stream: false,
-        scanKind: "pegboard_wip",
-        cols: 8,
-        rows: 8,
-        warpedImage: ${JSON.stringify(board.dataUrl)},
-      }),
+      body: JSON.stringify(${JSON.stringify(measured({confirm:true,stream:false,scanKind:"pegboard_wip",cols:8,rows:8,warpedImage:board.dataUrl},algo))}),
     });
     const doc = await pipeRes.json();
     assert.equal(pipeRes.status, 200, doc.error);
@@ -535,7 +529,7 @@ test("AC-01: isolated temp directory WITHOUT node_modules or src/algorithm runs 
   );
 });
 
-test("AC-04: PatternCorrector supports mergeColorGroups/keepSeparate/replaceColors(291)/repairCells guards, and PatternReviewer caps closed-loop at <=2 rounds", async () => {
+test("AC-04: PatternCorrector supports mergeColorGroups/keepSeparate/replaceColors(291)/repairCells guards, and PatternReviewer makes one read-only call", async () => {
   // 1) Unit test sanitizeClusterDecisions with PatternCorrector dialect + MARD-291 codes
   const parsed = sanitizeClusterDecisions(
     JSON.stringify({
@@ -567,7 +561,7 @@ test("AC-04: PatternCorrector supports mergeColorGroups/keepSeparate/replaceColo
   assert.deepEqual(parsed.repairCells, [{ col: 4, row: 5, mardCode: "R13" }]);
   assert.equal(parsed.uncertainCells.length, 1);
 
-  // 2) Full 3-module pipeline test: ImageAnalyzer -> PatternCorrector -> PatternReviewer (<=2 rounds cap + manual lock immutability)
+  // 2) Full 3-module pipeline test: ImageAnalyzer -> PatternCorrector -> PatternReviewer (one review + manual lock immutability)
   const photo = makeBoardPngDataUrl();
   const algo = await loadPipelineAlgorithm();
   const paletteCodes = algo.paletteCodes;
@@ -605,7 +599,7 @@ test("AC-04: PatternCorrector supports mergeColorGroups/keepSeparate/replaceColo
       }
       if (prompt.includes("拼豆成稿复核")) {
         reviewerCalls++;
-        // Round 1 flags an occluded cell at (4,7); Round 2 still flags (5,7) -> pipeline MUST stop at round 2!
+        // The second response must never be requested, even with unresolved issues.
         return JSON.stringify({
           issues:
             reviewerCalls === 1
@@ -629,7 +623,7 @@ test("AC-04: PatternCorrector supports mergeColorGroups/keepSeparate/replaceColo
 
   const baseGrid = Array(100).fill(paletteCodes.indexOf("C1"));
   const result = await runStudioPipeline({
-    body: {
+    body: measured({
       cols: 10,
       rows: 10,
       baseGrid,
@@ -638,7 +632,7 @@ test("AC-04: PatternCorrector supports mergeColorGroups/keepSeparate/replaceColo
       maxReviewRounds: 2,
       manualEmptyCells: [0],
       manualAnchors: [{ cellIndex: 1, paletteId: h7 }],
-    },
+    },algo),
     warpedImg: { bytes: photo.png, mime: "image/png" },
     apiKey: "mock",
     provider,
@@ -647,18 +641,22 @@ test("AC-04: PatternCorrector supports mergeColorGroups/keepSeparate/replaceColo
   });
 
   assert.equal(result.ok, true);
-  assert.equal(result.reviewRoundsUsed, 2, "closed-loop Reviewer must cap strictly at 2 rounds");
-  assert.equal(reviewerCalls, 2);
+  assert.equal(result.reviewRoundsUsed, 1, "client cannot authorize another review or mutation");
+  assert.equal(reviewerCalls, 1);
   assert.ok(microCalls >= 1);
   // Manual empty seed [0] and manual anchor [1] are 100% immutable!
   assert.equal(result.grid[0], -1);
   assert.equal(result.grid[1], h7);
   // Outside-watermark cell (10,10 -> index 99) was blocked by repairableMask!
   assert.notEqual(result.grid[99], r17);
-  // Round-2 targeted repair inside Reviewer window updated cell (4,7 -> index 63) to R17!
-  assert.equal(result.grid[6 * 10 + 3], r17);
-  // Residual issue on (5,7 -> index 64) reported in reviewIssues while locked cell 0 is excluded!
-  assert.deepEqual(result.reviewIssues, [{ cellIndex: 6 * 10 + 4, kind: "occluded" }]);
+  assert.deepEqual(result.reviewIssues, [{ cellIndex: 6 * 10 + 3, kind: "occluded" }]);
+  assert.ok(microCalls <= 2);
+  const { buildMicroTilePrompt } = await import("../server/pipeline.mjs");
+  const prompt = buildMicroTilePrompt({
+    window: { colStart: 1, rowStart: 1, cols: 10, rows: 10 },
+    allowedPalette: paletteCodes.map((code) => ({ code, hex: "#112233" })),
+  });
+  for (const code of paletteCodes) assert.ok(prompt.includes(code + "(#112233)"));
 
   // Verify parsePhotoReview unit rules directly
   const parsedIssues = parsePhotoReview(
@@ -732,6 +730,16 @@ test("P1-1 & P2-1 regression: single-member residual merge cannot swallow keepSe
     "B10 must 100% stay B10 when merge is blocked down to <2 members by keepSeparate!",
   );
 
+  const assigned = applyClusterDecisions(wbMock, {
+    keepSeparate: [[1, 2]],
+    assignments: [{clusterId:1,mardCode:"C22"}],
+  });
+  assert.deepEqual(assigned.grid, wbMock.step3Grid);
+
+  const repaired=applyClusterDecisions(wbMock,{
+    keepSeparate:[[1,2]],repairCells:[{col:1,row:1,mardCode:"C22"}]
+  },{repairableMask:new Uint8Array([1,0,0,0])});
+  assert.deepEqual(repaired.grid,wbMock.step3Grid);
   // [P2-1] Part A: <think>[16, 47] {row: 48} 分析中</think> + ```json ... ``` fenced block parsing
   const thinkObjRaw = [
     "<think>[16, 47] 水印坐标范围 {row: 48, badJson} 正在分析色簇</think>",
@@ -782,4 +790,100 @@ test("P1-1 & P2-1 regression: single-member residual merge cannot swallow keepSe
     sanitizeClusterDecisions(volcContent, { maxClusterId: 8, cols: 8, rows: 8 }).merges[0].mardCode,
     "C22",
   );
+});
+
+test("measured review rejects duplicate group membership before billing and cannot mutate or retry", async () => {
+  const algo = await loadPipelineAlgorithm();
+  const id = algo.paletteCodes.indexOf("R17");
+  const baseGrid = Array(100).fill(id);
+  const photo = makeBoardPngDataUrl();
+  const group = {cells:baseGrid.map((_,i)=>i),raw:algo.paletteRgb[id],corrected:algo.paletteRgb[id]};
+  const scanEvidence = {version:1,cols:10,rows:10,pending:[2],groups:[group]};
+  let calls = 0;
+  const run = (evidence,overrides={},stale=false) => runStudioPipeline({
+    body:{...signed({baseGrid,cols:10,rows:10,scanEvidence:evidence,manualEmptyCells:[],repairScope:"full_redraw",allowedPaletteIds:[id],
+      reviewOnly:true,reviewFinal:true,maxReviewRounds:9,manualAnchors:[{cellIndex:1,paletteId:id}],...overrides}),...(stale?{draftRevision:"obsolete"}:{})},
+    warpedImg:{bytes:photo.png,mime:"image/png"},
+    apiKey:"mock",resolvedVisionModel:"mock",signal:new AbortController().signal,
+    provider:{analyze:async ({singleAttempt,prompt})=>{
+      calls++;
+      assert.equal(singleAttempt,true);
+      assert.match(prompt,/拼豆成稿复核/);
+      return JSON.stringify({issues:[{row:1,col:2,kind:"color"},{row:1,col:3,kind:"color"}],
+        patches:[{row:1,col:3,mardCode:"EMPTY"}]});
+    }},
+  });
+  await assert.rejects(run({...scanEvidence,groups:[group,group]}),/实采色组/);
+  await assert.rejects(run(undefined));
+  await assert.rejects(run(scanEvidence,{},true));
+  for(const invalid of [{reviewOnly:"false"},{manualEmptyCells:[1]},{manualAnchors:[{cellIndex:1,paletteId:"1"}]},{allowedPaletteIds:[id,-1]},{repairScope:undefined}]){
+    await assert.rejects(run(scanEvidence,invalid));
+  }
+  await assert.rejects(run({...scanEvidence,version:0}));
+  assert.equal(calls,0);
+  const out = await run(scanEvidence);
+  assert.equal(calls,1);
+  assert.equal(out.reviewRoundsUsed,1);
+  assert.deepEqual(out.grid,baseGrid);
+  assert.deepEqual(out.reviewIssues.map(i=>i.cellIndex),[2]);
+});
+
+test("mixed errors and overlong lists cannot be partial decisions",()=>{
+  const ok={merges:[],assignments:[{clusterId:1,mardCode:"H1"}]};
+  assert.throws(()=>sanitizeClusterDecisions({...ok,errors:["timeout"]}));
+  assert.throws(()=>sanitizeVisionPatch({patches:[{col:2,row:2,mardCode:"F5"}],errors:["timeout"]},{rejectConflicts:true}));
+  assert.throws(()=>sanitizeVisionPatch({patches:Array(97).fill({col:2,row:2,mardCode:"F5"})},{patchLimit:96,rejectConflicts:true}));
+  assert.throws(()=>sanitizeClusterDecisions({...ok,repairCells:Array(257).fill({col:1,row:1,mardCode:"H1"})}));
+  assert.throws(()=>parsePhotoReview({issues:[{col:1,row:1,kind:"color"}],error:"timeout"},8,8,new Set()));
+});
+
+test("complete measured workbench and read-only requests support 128,129,162,256 groups and reject 257",async()=>{
+  const photo = makeBoardPngDataUrl();
+  const id = algo.paletteCodes.indexOf("G1");
+  const near = algo.paletteCodes.indexOf("G18");
+  const rgb = algo.paletteRgb[id];
+  for (const count of [128, 129, 162, 256]) {
+    const groups = Array.from({length:count}, (_,i)=>({
+      cells:[i],raw:rgb,corrected:rgb,
+      cellRgb:[i===1 ? [0,0,0] : rgb],
+      ...(i===0 ? {} : {trusted:true}),
+    }));
+    for (const reviewOnly of [false,true]) {
+      let calls=0;
+      const body=signed({
+        cols:18,rows:16,baseGrid:Array.from({length:288},(_,i)=>i<count?id:-1),
+        scanEvidence:{version:1,cols:18,rows:16,pending:[],groups},allowedPaletteIds:[id,near],
+        repairScope:"full_redraw",reviewOnly,reviewFinal:reviewOnly,manualEmptyCells:[],manualAnchors:[]
+      });
+      const result=await runStudioPipeline({
+        body,warpedImg:{bytes:photo.png,mime:"image/png"},
+        provider:{analyze:async({prompt})=>{
+          calls++;
+          if(reviewOnly)return JSON.stringify({issues:[]});
+          if(prompt.includes("场景诊断专家"))return JSON.stringify({backgroundType:"pegboard",confidence:.9});
+          return JSON.stringify({merges:[],assignments:[1,2,count].map(clusterId=>({clusterId,mardCode:"G18"}))});
+        }},
+        signal:new AbortController().signal,resolvedVisionModel:"mock"
+      });
+      assert.equal(calls,reviewOnly?1:2);
+      const expected=body.baseGrid.slice();
+      if(!reviewOnly) expected[count-1]=near;
+      assert.deepEqual(result.grid,expected);
+      assert.equal(result.degraded,false);
+   }
+ }
+  // 257 groups exceeds MAX_SCAN_GROUPS (256) -> rejected cleanly
+  const overGroups = Array.from({length:257}, (_,i)=>({
+    cells:[i],raw:rgb,corrected:rgb,trusted:true,
+  }));
+  const overBody = signed({
+    cols:18,rows:16,baseGrid:Array.from({length:288},(_,i)=>i<257?id:-1),
+    scanEvidence:{version:1,cols:18,rows:16,pending:[],groups:overGroups},allowedPaletteIds:[id,near],
+    repairScope:"full_redraw",reviewOnly:true,reviewFinal:true,manualEmptyCells:[],manualAnchors:[]
+  });
+  await assert.rejects(() => runStudioPipeline({
+    body:overBody,warpedImg:{bytes:photo.png,mime:"image/png"},
+    provider:{analyze:async()=>JSON.stringify({issues:[]})},
+    signal:new AbortController().signal,resolvedVisionModel:"mock"
+  }));
 });

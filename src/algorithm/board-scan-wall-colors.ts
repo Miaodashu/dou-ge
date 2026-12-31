@@ -197,6 +197,34 @@ export function clusterWalls(
   return { clustered, groupOfCell: compactGroups, centers: compactCenters };
 }
 
+type CachedClusterSummaryEntry = {
+  clusterId: number;
+  cellCount: number;
+  cellIndices: number[];
+  zone: FineClusterInfo["zone"];
+  touchBorder: boolean;
+  centerLab: [number, number, number];
+  calibratedRgb: [number, number, number];
+  hex: string;
+  allRanked: {
+    paletteId: number;
+    code: string;
+    nameZh: string;
+    hex: string;
+    deltaE00: number;
+  }[];
+};
+
+const summaryCache = new WeakMap<
+  readonly Lab[],
+  {
+    groupOfCell: Int16Array;
+    cols: number;
+    rows: number;
+    entries: CachedClusterSummaryEntry[];
+  }
+>();
+
 export function summarizeFineClusters(input: {
   groupOfCell: Int16Array;
   centers: readonly Lab[];
@@ -215,69 +243,106 @@ export function summarizeFineClusters(input: {
   const effectivePool =
     pool.length > 0 ? pool : paletteCodes.map((_, i) => i);
 
-  const buckets: number[][] = centers.map(() => []);
-  for (let i = 0; i < groupOfCell.length; i++) {
-    const g = groupOfCell[i];
-    if (g >= 0 && g < buckets.length) buckets[g].push(i);
+  let cached = summaryCache.get(centers);
+  if (
+    !cached ||
+    cached.groupOfCell !== groupOfCell ||
+    cached.cols !== cols ||
+    cached.rows !== rows
+  ) {
+    const buckets: number[][] = centers.map(() => []);
+    for (let i = 0; i < groupOfCell.length; i++) {
+      const g = groupOfCell[i];
+      if (g >= 0 && g < buckets.length) buckets[g].push(i);
+    }
+    const entries: CachedClusterSummaryEntry[] = [];
+    for (let g = 0; g < centers.length; g++) {
+      const cellIndices = buckets[g];
+      if (!cellIndices.length) continue;
+      let sumX = 0,
+        sumY = 0,
+        touchBorder = false;
+      for (const idx of cellIndices) {
+        const x = idx % cols,
+          y = Math.floor(idx / cols);
+        sumX += x;
+        sumY += y;
+        if (x <= 1 || x >= cols - 2 || y <= 1 || y >= rows - 2) {
+          touchBorder = true;
+        }
+      }
+      const mx = sumX / cellIndices.length / Math.max(1, cols - 1);
+      const my = sumY / cellIndices.length / Math.max(1, rows - 1);
+      const zone: FineClusterInfo["zone"] =
+        my < 0.25
+          ? "top"
+          : my > 0.75
+            ? "bottom"
+            : mx < 0.25
+              ? "left"
+              : mx > 0.75
+                ? "right"
+                : "center";
+
+      const rgb = oklabToSrgbTuple(centers[g]);
+      const cie = rgbToCieLab(rgb[0], rgb[1], rgb[2]);
+      const allRanked = paletteCodes
+        .map((code, id) => ({
+          paletteId: id,
+          code,
+          nameZh: paletteNamesZh[id],
+          hex: paletteHex[id],
+          deltaE00: +ciede2000Lab(cie, paletteCieLab[id]).toFixed(2),
+        }))
+        .sort((a, b) => a.deltaE00 - b.deltaE00 || a.paletteId - b.paletteId);
+
+      entries.push({
+        clusterId: g + 1,
+        cellCount: cellIndices.length,
+        cellIndices,
+        zone,
+        touchBorder,
+        centerLab: [centers[g][0], centers[g][1], centers[g][2]],
+        calibratedRgb: rgb,
+        hex: rgbToHex(rgb),
+        allRanked,
+      });
+    }
+    cached = { groupOfCell, cols, rows, entries };
+    summaryCache.set(centers, cached);
   }
 
-  const out: FineClusterInfo[] = [];
-  for (let g = 0; g < centers.length; g++) {
-    const cellIndices = buckets[g];
-    if (!cellIndices.length) continue;
-    let sumX = 0,
-      sumY = 0,
-      touchBorder = false;
-    for (const idx of cellIndices) {
-      const x = idx % cols,
-        y = Math.floor(idx / cols);
-      sumX += x;
-      sumY += y;
-      if (x <= 1 || x >= cols - 2 || y <= 1 || y >= rows - 2) {
-        touchBorder = true;
-      }
+  const allowMask = new Uint8Array(paletteCodes.length);
+  for (let i = 0; i < effectivePool.length; i++) allowMask[effectivePool[i]] = 1;
+
+  return cached.entries.map((entry) => {
+    const ranked: CachedClusterSummaryEntry["allRanked"] = [];
+    for (let i = 0; i < entry.allRanked.length && ranked.length < topK; i++) {
+      const c = entry.allRanked[i];
+      if (allowMask[c.paletteId]) ranked.push(c);
     }
-    const mx = sumX / cellIndices.length / Math.max(1, cols - 1);
-    const my = sumY / cellIndices.length / Math.max(1, rows - 1);
-    const zone: FineClusterInfo["zone"] =
-      my < 0.25
-        ? "top"
-        : my > 0.75
-          ? "bottom"
-          : mx < 0.25
-            ? "left"
-            : mx > 0.75
-              ? "right"
-              : "center";
-
-    const rgb = oklabToSrgbTuple(centers[g]);
-    const cie = rgbToCieLab(rgb[0], rgb[1], rgb[2]);
-    const ranked = effectivePool
-      .map((id) => ({
-        paletteId: id,
-        code: paletteCodes[id],
-        nameZh: paletteNamesZh[id],
-        hex: paletteHex[id],
-        deltaE00: +ciede2000Lab(cie, paletteCieLab[id]).toFixed(2),
-      }))
-      .sort((a, b) => a.deltaE00 - b.deltaE00 || a.paletteId - b.paletteId)
-      .slice(0, topK);
-
     const primary = ranked[0];
-    out.push({
-      clusterId: g + 1,
-      cellCount: cellIndices.length,
-      cellIndices,
-      zone,
-      touchBorder,
-      centerLab: [centers[g][0], centers[g][1], centers[g][2]],
-      calibratedRgb: rgb,
-      hex: rgbToHex(rgb),
+    return {
+      clusterId: entry.clusterId,
+      cellCount: entry.cellCount,
+      cellIndices: entry.cellIndices,
+      zone: entry.zone,
+      touchBorder: entry.touchBorder,
+      centerLab: [
+        entry.centerLab[0],
+        entry.centerLab[1],
+        entry.centerLab[2],
+      ],
+      calibratedRgb: [
+        entry.calibratedRgb[0],
+        entry.calibratedRgb[1],
+        entry.calibratedRgb[2],
+      ],
+      hex: entry.hex,
       initialPaletteId: primary.paletteId,
       initialCode: primary.code,
       initialNameZh: primary.nameZh,
       topCandidates: ranked,
-    });
-  }
-  return out;
+    };
+  });
 }

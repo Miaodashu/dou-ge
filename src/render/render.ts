@@ -49,6 +49,7 @@ export type PaintSeam = {
   right?: number[];
 };
 export type PaintLayout = {
+  fills?: readonly string[];
   // 0-based global column/row of the first cell on this sheet.
   offsetX?: number;
   offsetY?: number;
@@ -266,7 +267,7 @@ export function paint(
     const x = (k % w) * s,
       y = Math.floor(k / w) * s;
     if (id >= 0) {
-      const color = colors[id];
+      const color = layout?.fills?.[k] || colors[id];
       ctx.fillStyle = color;
       ctx.fillRect(x, y, s, s);
       if (print) {
@@ -278,7 +279,7 @@ export function paint(
           r * 0.3 + b * 0.59 + t * 0.11 > 145 ? "#151515" : "white";
         ctx.fillText(codes[id], x + 16, y + 16);
       }
-      if ((grid || print) && nearWhite[id]) {
+      if ((grid || print) && (layout?.fills ? oklabLightness(color) > 0.955 : nearWhite[id])) {
         const inset = Math.max(1.5, s * 0.14);
         ctx.save();
         ctx.strokeStyle = "#6f858c";

@@ -3,13 +3,14 @@ import {
   summarizeFineClusters,
   type FineClusterInfo,
 } from "./board-scan-wall-colors";
-import { CORE_PALETTE_COUNT, paletteOklab } from "./color";
+import { CORE_PALETTE_COUNT, paletteOklab, solidPaletteIds } from "./color";
 import type {
   CellFeature,
   BoardScanKind,
   BoardScanOptions,
   BoardScanResult,
 } from "./board-scan-types";
+import { correctLocalCast, finishMeasured } from "./scan-finish";
 import { assertBoardSize } from "./board-scan-shared";
 import {
   labDist,
@@ -42,6 +43,40 @@ const PEG_SIGN_MARGIN = 0.004;
 // itself is sensitivity-dependent and lives further down.
 const RIM_FREE_MAX = 0.015;
 
+type FineClusterData = NonNullable<BoardScanOptions["cachedFineClusterData"]>;
+type CachedPhotometry = {
+  features: readonly CellFeature[];
+  w: number;
+  h: number;
+  calibSig: string;
+  occupied: Uint8Array;
+  wmMask: Uint8Array;
+  anchors: NonNullable<BoardScanOptions["anchors"]>;
+  corrected: [number, number, number][];
+  boardRef: [number, number, number];
+};
+const photometryByCluster = new WeakMap<FineClusterData, CachedPhotometry>();
+
+function photometrySig(options: BoardScanOptions): string {
+  return JSON.stringify({
+    scanKind: options.scanKind ?? "pegboard_wip",
+    backgroundType: options.backgroundType,
+    emptySensitivity: options.emptySensitivity ?? 50,
+    emptySeedCells: options.emptySeedCells,
+    anchors: options.anchors,
+    shadingCompensation: options.shadingCompensation ?? true,
+    levelsNormalization: options.levelsNormalization !== false,
+    autoWhiteBalance: options.autoWhiteBalance,
+    lightingCast: options.lightingCast,
+    subjectBox: options.subjectBox,
+    watermarkRegions: options.watermarkRegions,
+    watermarkInpaint: options.watermarkInpaint !== false,
+    preserveMaskOccupancy: !!options.preserveMaskOccupancy,
+    clusterConvergence: options.clusterConvergence !== false,
+    targetFineClusters: options.targetFineClusters,
+  });
+}
+
 export function resolveBoardGrid(
   features: readonly CellFeature[],
   w: number,
@@ -51,6 +86,77 @@ export function resolveBoardGrid(
   assertBoardSize(w, h);
   const n = w * h;
   if (features.length !== n) throw Error("格子特征数量与宽高不一致");
+  const calibSig = photometrySig(options);
+  if (options.cachedFineClusterData?.centers.length) {
+    const hit = photometryByCluster.get(options.cachedFineClusterData);
+    if (
+      hit &&
+      hit.features === features &&
+      hit.w === w &&
+      hit.h === h &&
+      hit.calibSig === calibSig &&
+      features[0]?.holeEvidence &&
+      features[0]?.wallRgb !== undefined &&
+      options.clusterConvergence !== false
+    ) {
+      if (options.allowedPaletteIds?.length === 0)
+        throw Error("当前没有可用色号");
+      const stockAllowed =
+        options.allowedPaletteIds && options.allowedPaletteIds.length
+          ? options.allowedPaletteIds
+          : undefined;
+      const preselected =
+        options.preselectedPaletteIds && options.preselectedPaletteIds.length
+          ? options.preselectedPaletteIds
+          : undefined;
+      let effectiveAllowed: number[] | undefined = stockAllowed;
+      if (preselected) {
+        effectiveAllowed = [
+          ...new Set(
+            preselected.filter(
+              (id) =>
+                !!paletteOklab[id] &&
+                (!stockAllowed || stockAllowed.includes(id)),
+            ),
+          ),
+        ];
+        if (!effectiveAllowed.length)
+          throw Error("当前色卡、库存与指定色池没有交集");
+      }
+      const pool = (stockAllowed ?? paletteOklab.map((_, i) => i)).filter(
+        (id) => !!paletteOklab[id] && (!preselected || preselected.includes(id)),
+      );
+      if (!pool.length) throw Error("当前色卡、库存与指定色池没有交集");
+      const fineClusters = summarizeFineClusters({
+        groupOfCell: options.cachedFineClusterData.groupOfCell,
+        centers: options.cachedFineClusterData.centers,
+        cols: w,
+        rows: h,
+        allowedPaletteIds: effectiveAllowed,
+        topK: 3,
+      });
+      const finished = finishMeasured(
+        options.cachedFineClusterData,
+        hit.corrected,
+        features,
+        hit.occupied,
+        hit.wmMask,
+        w,
+        pool,
+        hit.anchors,
+        options.maxColors,
+        options.watermarkInpaint !== false,
+      );
+      return {
+        ...finished,
+        occupied: hit.occupied,
+        corrected: hit.corrected,
+        fineClusters,
+        fineClusterData: options.cachedFineClusterData,
+        estimatedBoardLab: hit.boardRef,
+      };
+    }
+  }
   const sensitivity = Math.min(
     100,
     Math.max(0, options.emptySensitivity ?? 50),
@@ -494,9 +600,15 @@ export function resolveBoardGrid(
   // Watermark / glare boxes: split exterior background badges (clear to empty)
   // from interior foreground watermarks (keep occupied for de-blended colour
   // recovery and neighborhood BFS inpainting so plates/motifs get zero holes).
-  const wmMask = options.watermarkRegions?.length
-    ? classifyWatermarkOccupancy(occupied, w, h, options.watermarkRegions)
-    : new Uint8Array(n);
+  const wmMask =
+    options.watermarkInpaint !== false && options.watermarkRegions?.length
+      ? classifyWatermarkOccupancy(
+          features[0]?.holeEvidence||options.preserveMaskOccupancy ? occupied.slice():occupied,
+          w,
+          h,
+          options.watermarkRegions,
+        )
+      : new Uint8Array(n);
   if (options.emptySeedCells) {
     for (const idx of options.emptySeedCells) {
       if (idx >= 0 && idx < n) occupied[idx] = 0;
@@ -601,10 +713,11 @@ export function resolveBoardGrid(
       m++;
     }
     const denom = m * sxx - sx * sx;
-    if (Math.abs(denom) > 1e-6) {
+    lOffset = (sy - sx) / m;
+    if (denom > m * m * 0.0004) {
       lGain = (m * sxy - sx * sy) / denom;
-      lOffset = (sy - lGain * sx) / m;
       lGain = Math.min(2, Math.max(0.5, lGain));
+      lOffset = (sy - lGain * sx) / m;
     }
     let da = 0,
       db = 0;
@@ -651,36 +764,40 @@ export function resolveBoardGrid(
       : undefined;
   let effectiveAllowed: number[] | undefined = stockAllowed;
   if (preselected) {
-    const withAnchors = [
-      ...new Set([
-        ...preselected.filter((id) => id >= 0 && !!paletteOklab[id]),
-        ...anchors.map((a) => a.paletteId),
-      ]),
+    effectiveAllowed = [
+      ...new Set(
+        preselected.filter(
+          (id) =>
+            !!paletteOklab[id] && (!stockAllowed || stockAllowed.includes(id)),
+        ),
+      ),
     ];
-    if (stockAllowed) {
-      const inter = withAnchors.filter((id) => stockAllowed.includes(id));
-      effectiveAllowed = inter.length ? inter : stockAllowed;
-    } else if (withAnchors.length) {
-      effectiveAllowed = withAnchors;
-    }
+    if (!effectiveAllowed.length)
+      throw Error("当前色卡、库存与指定色池没有交集");
   }
+  if (options.allowedPaletteIds?.length === 0) throw Error("当前没有可用色号");
 
   const shadowChromaPriority = shading;
   const preferred = priorPaletteIds(options.dominantColors, effectiveAllowed);
   const useFineClusters =
     Boolean(features[0]?.holeEvidence) && options.clusterConvergence !== false;
+  const measured = useFineClusters && features[0]?.wallRgb !== undefined;
+  if (measured && shading && !anchors.length)
+    correctLocalCast(corrected, features, occupied, wmMask, w, h);
   const fineClusterOut = useFineClusters
     ? (options.cachedFineClusterData ??
       clusterWalls(
         corrected,
         occupied,
         wmMask,
-        options.targetFineClusters ?? options.estimatedColorCount,
+        options.targetFineClusters,
         w,
         h,
       ))
     : null;
-  const clustered = fineClusterOut ? fineClusterOut.clustered.slice() : corrected;
+  const clustered = fineClusterOut
+    ? fineClusterOut.clustered.slice()
+    : corrected;
   let fineClusters: FineClusterInfo[] | undefined;
   if (fineClusterOut && fineClusterOut.centers.length > 0) {
     fineClusters = summarizeFineClusters({
@@ -691,6 +808,44 @@ export function resolveBoardGrid(
       allowedPaletteIds: effectiveAllowed,
       topK: 3,
     });
+  }
+
+  if (measured && fineClusterOut?.centers.length) {
+    photometryByCluster.set(fineClusterOut, {
+      features,
+      w,
+      h,
+      calibSig,
+      occupied,
+      wmMask,
+      anchors,
+      corrected,
+      boardRef,
+    });
+    const pool = (stockAllowed ?? paletteOklab.map((_, i) => i)).filter(
+      (id) => !!paletteOklab[id] && (!preselected || preselected.includes(id)),
+    );
+    if (!pool.length) throw Error("当前色卡、库存与指定色池没有交集");
+    const finished = finishMeasured(
+      fineClusterOut,
+      corrected,
+      features,
+      occupied,
+      wmMask,
+      w,
+      pool,
+      anchors,
+      options.maxColors,
+      options.watermarkInpaint !== false,
+    );
+    return {
+      ...finished,
+      occupied,
+      corrected,
+      fineClusters,
+      fineClusterData: fineClusterOut,
+      estimatedBoardLab: boardRef,
+    };
   }
 
   // Protect measured detail before the cluster assigns an entire region one
@@ -805,6 +960,7 @@ export function resolveBoardGrid(
   const isSparseStockFilter =
     Boolean(stockAllowed) &&
     stockAllowed!.length !== CORE_PALETTE_COUNT &&
+    stockAllowed!.length !== solidPaletteIds.length &&
     stockAllowed!.length !== paletteOklab.length;
   if (
     options.clusterConvergence !== false &&
@@ -829,6 +985,7 @@ export function resolveBoardGrid(
       for (let j = 0; j < idx; j++) {
         const [bigId, bigCnt] = sortedCodes[j];
         const rootBig = remap.get(bigId) ?? bigId;
+        if (effectiveAllowed && !effectiveAllowed.includes(rootBig)) continue;
         if (bigCnt < smallCnt * 1.6) continue;
         const d = labDist(paletteOklab[smallId], paletteOklab[rootBig]);
         if (d <= mergeMaxDist && d < bestD) {
@@ -899,6 +1056,7 @@ export function resolveBoardGrid(
         let best = -1,
           bestDist = Infinity;
         for (const kid of keep) {
+          if (effectiveAllowed && !effectiveAllowed.includes(kid)) continue;
           const d = labDist(paletteOklab[id], paletteOklab[kid]);
           if (d < bestDist) {
             bestDist = d;
@@ -921,6 +1079,24 @@ export function resolveBoardGrid(
     distances[a.cellIndex] = 0;
   }
 
+  // Smoothing and legacy watermark repair can copy a nearby lock. Its
+  // stock exception is positional, so reproject only affected non-locks.
+  if (effectiveAllowed) {
+    const valid = new Set(effectiveAllowed);
+    for (let i = 0; i < n; i++) {
+      if (grid[i] < 0 || protectedAnchorCells.has(i) || valid.has(grid[i]))
+        continue;
+      let best = Infinity;
+      for (const id of valid) {
+        const d = labDist(corrected[i], paletteOklab[id]);
+        if (d < best) {
+          best = d;
+          grid[i] = id;
+        }
+      }
+      distances[i] = best;
+    }
+  }
   // Flag cells whose winning palette entry was not clearly ahead.
   const lowConfidenceCells: number[] = [];
   for (let i = 0; i < n; i++) {

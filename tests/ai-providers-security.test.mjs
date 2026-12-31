@@ -485,7 +485,7 @@ test("sanitizeVisionAnalysis extracts the first balanced JSON object and ignores
   assert.equal(out.dominantColors[0].name, "a}b{c");
 });
 
-test("analyze retries once without response_format when an OpenAI-compatible endpoint returns 400", async (t) => {
+test("analyze stops after one authorized call on HTTP 400", async (t) => {
   const pngBytes = makeRealPng(16, 16);
   const dataUrl = "data:image/png;base64," + pngBytes.toString("base64");
   const seen = [];
@@ -542,13 +542,10 @@ test("analyze retries once without response_format when an OpenAI-compatible end
     { image: dataUrl, scanKind: "ironed_piece", confirm: true },
     tested.doc.token,
   );
-  assert.equal(analyzed.status, 200, analyzed.doc.error);
-  assert.equal(analyzed.doc.analysis.estimatedCols, 20);
-  assert.equal(analyzed.doc.analysis.estimatedRows, 10);
+  assert.equal(analyzed.status, 502);
   const chatCalls = seen.filter((s) => s.url.endsWith("/chat/completions"));
-  assert.equal(chatCalls.length, 2, "expected one retry without response_format");
+  assert.equal(chatCalls.length, 1);
   assert.ok(JSON.parse(chatCalls[0].init.body).response_format);
-  assert.equal(JSON.parse(chatCalls[1].init.body).response_format, undefined);
 });
 
 test("POST /api/studio/analyze routes five vendors' vision models and sanitizes output", async (t) => {
@@ -1144,7 +1141,7 @@ test("DeepSeek official pure-vision connect/analyze disables thinking and blocks
   assert.equal(seen.length, 0);
 });
 
-test("DeepSeek analyze retries once without thinking and response_format on HTTP 400", async (t) => {
+test("DeepSeek analyze does not retry on HTTP 400", async (t) => {
   const pngBytes = makeRealPng(16, 16);
   const dataUrl = "data:image/png;base64," + pngBytes.toString("base64");
   const analysisJson = JSON.stringify({
@@ -1184,13 +1181,11 @@ test("DeepSeek analyze retries once without thinking and response_format on HTTP
     { image: dataUrl, confirm: true },
     tested.doc.token,
   );
-  assert.equal(analyzed.status, 200, analyzed.doc.error);
-  assert.equal(chatBodies.length, 2);
+  assert.equal(analyzed.status, 502);
+  assert.equal(chatBodies.length, 1);
   assert.deepEqual(chatBodies[0].thinking, { type: "disabled" });
   assert.deepEqual(chatBodies[0].response_format, { type: "json_object" });
-  assert.equal(chatBodies[1].thinking, undefined);
-  assert.equal(chatBodies[1].response_format, undefined);
-  assert.equal(chatBodies[1].model, "deepseek-flash");
+  assert.equal(chatBodies[0].model, "deepseek-flash");
 });
 
 test("Volcengine supports pure-vision deepseek preset, dual endpoints, and model-less probe fallback", async (t) => {
@@ -2164,7 +2159,7 @@ test("AC-04 & AC-06: sanitizeVisionPatch and POST /api/studio/patch enforce 1-ba
   assert.match(promptText, /\(3,4=H1\)/);
 });
 
-test("scan-guard AC-04: leading bracket/brace chatter is skipped cleanly and dual-image HTTP 400 fallback stitches both images side-by-side", async (t) => {
+test("scan-guard AC-04: leading bracket/brace chatter is skipped cleanly and dual-image HTTP 400 stops within one call", async (t) => {
   // 1. Leading `[说明]` and `{注: ...}` prose before the real JSON payload must not crash
   const noisyAnalysis = sanitizeVisionAnalysis(
     '[识别说明] 环境观察 {注: 暖黄台灯} 结论如下：{"estimatedCols":56,"estimatedRows":67,"backgroundType":"plain","confidence":0.91}',
@@ -2256,29 +2251,9 @@ test("scan-guard AC-04: leading bracket/brace chatter is skipped cleanly and dua
       },
       connected.doc.token,
     );
-    assert.equal(patched.status, 200, patched.doc.error);
-    assert.deepEqual(patched.doc.patches, [
-      { col: 2, row: 2, mardCode: "H7" },
-    ]);
-    assert.equal(seenBodies.length, 3, `${service} should try 2-img twice then 1-img stitched`);
-
-    const finalContent = seenBodies[2].messages[0].content;
-    assert.equal(finalContent.length, 2, "1 text + 1 stitched image_url");
-    assert.match(finalContent[0].text, /LEFT.*RIGHT/);
-    const dataUrl = finalContent[1].image_url.url;
-    assert.match(dataUrl, /^data:image\/png;base64,/);
-
-    const b64 = dataUrl.slice("data:image/png;base64,".length);
-    const decoded = await loadImage(Buffer.from(b64, "base64"));
-    const probeCanvas = createCanvas(decoded.width, decoded.height);
-    const pctx = probeCanvas.getContext("2d");
-    pctx.drawImage(decoded, 0, 0);
-    // Left half centre (x=12, y=headerH+12=38) -> blue (#3479ab: R<90, B>140)
-    const leftPx = pctx.getImageData(12, 38, 1, 1).data;
-    assert.ok(leftPx[2] > leftPx[0] + 60, "left half must preserve Image 1 pixels");
-    // Right half centre (x=24+16+12=52, y=38) -> orange (#fa9e48: R>200, B<110)
-    const rightPx = pctx.getImageData(52, 38, 1, 1).data;
-    assert.ok(rightPx[0] > rightPx[2] + 90, "right half must preserve Image 2 pixels");
+    assert.equal(patched.status, 502);
+    assert.equal(seenBodies.length, 1);
+    assert.equal(seenBodies[0].messages[0].content.filter(c=>c.type==="image_url").length,2);
   }
 });
 
@@ -2340,11 +2315,12 @@ test("AC-06: POST /api/studio/pipeline enforces confirm, SVG/pixel-bomb guards, 
   });
   assert.equal(cross.status, 403);
 
+  const {measured}=await import("./scan-fixture.mjs");
   // 4. Secret redaction on complete pipeline failure
   leakKey = "sk-pipe-sec-secret-999";
   const failed = await args.call(
     "pipeline",
-    { confirm: true, cols: 8, rows: 8, warpedImage },
+    measured({ confirm: true, cols: 8, rows: 8, warpedImage }),
     ds.doc.token,
   );
   leakKey = "";

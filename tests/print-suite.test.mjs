@@ -22,6 +22,7 @@ const bundle = buildSync({
   format: "esm",
 });
 const {
+  CATALOG_MARD_249,
   CATALOG_MARD_291,
   paletteEntries,
   paletteCodes,
@@ -363,4 +364,52 @@ test("AC-06: standalone interactive .html is 100% offline, blocks XSS/data:image
   assert.equal(lines[0], "色号,中文色名,HEX,总颗数,已拼颗数,剩余颗数");
   assert.equal(lines.length, 24, "1 header + 23 colour rows");
   assert.ok(lines.some((l) => l.startsWith(`R17,"青绿",#4e8379,${expectedR17Count},${expectedR17Count},0`)));
+});
+
+test("photo fills and purchase IDs remain independent across exports", () => {
+  const input = { title: "scan", w: 3, h: 1, grid: [0,0,-1],
+    catalog: { label: "test", colors: [{code:"X1",hex:"#112233",name:"测试"}] } };
+  const standard = makeChart(input);
+  const simulated = makeChart({...input,calibrated:[false], inferred:[1], fills:["#eeeeee","#333333",""]});
+  assert.deepEqual(simulated.inferred,[false,true,false]);
+  const samples={...input,fills:["#112233","#eeeeee",""]};
+  for(const flags of [{inferred:[0]},{fallback:[0]}]){
+    assert.equal(makeChart({...samples,...flags}).pages[0].area.legend[0].sample,"#eeeeee");
+  }
+  assert.equal(makeChart({...samples,inferred:[0],fallback:[1]}).pages[0].area.legend[0].sample,undefined);
+  assert.throws(()=>makeChart({...input, inferred:[2]}));
+  assert.deepEqual(simulated.grid, standard.grid);
+  assert.equal(simulated.pages[0].area.legend[0].count, 2);
+  assert.equal(simulated.colors[0].hex, "#112233");
+  assert.equal(simulated.fills[0].ink, "#000000");
+  assert.equal(simulated.fills[1].ink, "#ffffff");
+  assert.equal(chartStorageKey(simulated), chartStorageKey(standard));
+  assert.ok(chartHtmlString(simulated).includes("#eeeeee"));
+  assert.match(chartHtmlString(simulated),/估配·未标定/);
+  assert.match(chartHtmlString(simulated),/推断位置/);
+  assert.throws(() => makeChart({...input, fills:["#eeeeee"]}));
+
+  // MARD-249/v1 chart accepts R17 and fallback markers, but rejects P12 optical beads
+  const cat249 = {
+    label: CATALOG_MARD_249,
+    colors: paletteEntries.map((e) => ({ code: e.code, hex: e.hex, name: e.nameZh })),
+  };
+  const r17 = paletteCodes.indexOf("R17");
+  const p12 = paletteCodes.indexOf("P12");
+  const c249 = makeChart({
+    title: "249实色导出",
+    w: 2,
+    h: 1,
+    grid: [r17, 0],
+    catalog: cat249,
+    fills: ["#55887e", "#f6d7d7"],
+    fallback: [1],
+    calibrated: paletteEntries.map((e) => e.calibrated),
+  });
+  assert.deepEqual(c249.fallback, [false, true]);
+  assert.match(chartHtmlString(c249), /标准回退位置/);
+  assert.throws(
+    () => makeChart({ title: "非法珠光", w: 2, h: 1, grid: [p12, 0], catalog: cat249 }),
+    /不存在的色号/,
+  );
 });

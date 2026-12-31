@@ -265,6 +265,7 @@ const DUAL_STITCH_PROMPT_NOTE =
   "\n[单图并排对照说明：因接口限制，图 1（左侧 LEFT：正交拉直实拍图）与图 2（右侧 RIGHT：当前识别豆稿与青色可疑框）已左右并排合成为同一张对照图，两侧 1-based 行列标尺完全一致，请左右比对输出补丁 JSON。]";
 
 // Clean whatever a vision model said into the shape the client expects.
+import { requireComplete } from "./scan-contract.mjs";
 export function sanitizeVisionAnalysis(raw) {
   let parsed = raw;
   if (typeof raw === "string") {
@@ -279,6 +280,9 @@ export function sanitizeVisionAnalysis(raw) {
   }
   const obj =
     parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  requireComplete(obj);
+  if (obj.dominantColors?.length > 24 || obj.watermarkRegions?.length > 16)
+    throw Error("分析列表过长");
   const clamp01 = (v) => Math.max(0, Math.min(1, v));
   const finite = (v) => typeof v === "number" && Number.isFinite(v);
   const cleanText = (v, max = 40) =>
@@ -412,6 +416,9 @@ async function readVisionResponse(res) {
   try {
     const result = JSON.parse(text);
     if (!result || typeof result !== "object") throw new Error("缺少响应正文");
+    if(result.error||result.incomplete_details||result.choices?.some(c=>c.finish_reason!=null&&c.finish_reason!=="stop")||
+      result.candidates?.some(c=>c.finishReason!=null&&c.finishReason!=="STOP")||
+      result.status==="incomplete"||result.stop_reason==="max_tokens") throw Error("视觉响应不完整");
     return result;
   } catch (err) {
     throw invalidVisionResponse(err);
@@ -422,7 +429,7 @@ async function readVisionResponse(res) {
 // entries within `[1..cols] x [1..rows]` and `MARD_CODES` (plus optional `allowedCodes`).
 export function sanitizeVisionPatch(
   raw,
-  { cols = 128, rows = 128, allowedCodes, rejectConflicts = false } = {},
+  { cols = 128, rows = 128, allowedCodes, patchLimit = 512, rejectConflicts = false } = {},
 ) {
   let parsed = raw;
   if (typeof raw === "string") {
@@ -459,6 +466,10 @@ export function sanitizeVisionPatch(
       : { patches: parsed };
   if (!Array.isArray(obj.patches)) throw new Error("缺少视觉补丁列表");
   const rawList = obj.patches;
+  if (rejectConflicts) {
+    requireComplete(obj);
+    if (rawList.length > patchLimit) throw Error("补丁列表过长");
+  }
   if (
     !rawList.length &&
     [obj.errors, obj.rejected, obj.error].some((v) =>
@@ -684,7 +695,7 @@ function createOpenAICompatibleAdapter({
     models,
     visionModels,
     capabilities: resolveCapabilities,
-    async analyze({ apiKey, model, prompt, image, images, request, signal }) {
+    async analyze({ apiKey, model, prompt, image, images, request, signal, singleAttempt = false }) {
       const imageList =
         Array.isArray(images) && images.length > 0
           ? images
@@ -737,7 +748,7 @@ function createOpenAICompatibleAdapter({
       });
       // Some OpenAI-compatible endpoints reject `response_format`, `thinking`,
       // or multi-image content arrays with HTTP 400. Retry cleanly in order.
-      if (res.status === 400) {
+      if (!singleAttempt && res.status === 400) {
         await res.body?.cancel();
         res = await send({
           imgs: imageList,
@@ -745,7 +756,7 @@ function createOpenAICompatibleAdapter({
           withThinking: false,
         });
       }
-      if (res.status === 400 && imageList.length > 1) {
+      if (!singleAttempt && res.status === 400 && imageList.length > 1) {
         await res.body?.cancel();
         const fallback = await composeDualImageFallback(imageList);
         res = await send({
@@ -985,7 +996,7 @@ function createGeminiAdapter(sendRequest) {
     models,
     visionModels,
     capabilities: resolveCapabilities,
-    async analyze({ apiKey, model, prompt, image, images, request, signal }) {
+    async analyze({ apiKey, model, prompt, image, images, request, signal, singleAttempt = false }) {
       const imageList =
         Array.isArray(images) && images.length > 0
           ? images
@@ -1282,7 +1293,7 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
       }
       await readLimitedText(res, PROBE_LIMIT);
     },
-    async analyze({ apiKey, model, prompt, image, images, request, signal }) {
+    async analyze({ apiKey, model, prompt, image, images, request, signal, singleAttempt = false }) {
       const imageList =
         Array.isArray(images) && images.length > 0
           ? images
@@ -1331,11 +1342,11 @@ function createDashScopeAdapter(sendRequest, { pollIntervalMs = 1500, maxPolls =
         response_format: { type: "json_object" },
         ...thinkingControl,
       });
-      if (res.status === 400) {
+      if (!singleAttempt && res.status === 400) {
         await res.body?.cancel();
         res = await send(imageList);
       }
-      if (res.status === 400 && imageList.length > 1) {
+      if (!singleAttempt && res.status === 400 && imageList.length > 1) {
         await res.body?.cancel();
         const fallback = await composeDualImageFallback(imageList);
         res = await send(

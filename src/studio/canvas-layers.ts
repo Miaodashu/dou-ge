@@ -17,6 +17,7 @@ export function paintBeads(
   h: number,
   g: number[],
   labels: boolean,
+  fills?: readonly string[],
 ) {
   const s = 24;
   const ctx = prepareLayer(c, w * s, h * s);
@@ -26,7 +27,8 @@ export function paintBeads(
     if (id < 0) return;
     const x = (i % w) * s,
       y = Math.floor(i / w) * s;
-    ctx.fillStyle = colors[id];
+    const color = fills?.[i] || colors[id];
+    ctx.fillStyle = color;
     ctx.fillRect(x, y, s, s);
     if (nearWhite[id]) {
       ctx.strokeStyle = "#6f858c";
@@ -35,7 +37,7 @@ export function paintBeads(
     }
     if (labels) {
       ctx.fillStyle =
-        parseInt(colors[id].slice(3, 5), 16) > 140 ? "#121b19" : "white";
+        parseInt(color.slice(3, 5), 16) > 140 ? "#121b19" : "white";
       ctx.fillText(codes[id], x + 12, y + 15);
     }
   });

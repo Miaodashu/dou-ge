@@ -1,23 +1,24 @@
 import { Fragment, useId, useMemo, useState } from "react";
-import {
-  Check,
-  Lock,
-  Unlock,
-  Undo2,
-  Plus,
-  Minus,
-} from "lucide-react";
+import { Check, Lock, Unlock, Undo2, Plus, Minus } from "lucide-react";
 import {
   CATALOG_MARD_221,
+  CATALOG_MARD_249,
   CATALOG_MARD_291,
   CORE_PALETTE_COUNT,
+  isSpecialOpticalPaletteId,
 } from "../algorithm/color";
 import { hashGrid } from "../algorithm/quality";
-import { boardLayout, boardSource, overviewPlan, sliceTile } from "./make-tiles";
+import {
+  boardLayout,
+  boardSource,
+  overviewPlan,
+  sliceTile,
+} from "./make-tiles";
 import { ChartExport } from "./print/ChartExport";
 import type { PrintCatalog } from "./print/chart";
 import {
   codes,
+  colorCalibrated,
   colors,
   colorNamesZh,
   stats,
@@ -38,6 +39,7 @@ import {
   download,
   parseStock,
   revise,
+  bulkReplace,
   specs,
   stockKey,
   materials,
@@ -322,6 +324,9 @@ export function Store({ db, write, notify }: Shared) {
   );
 }
 function list(p: Work, db: DB, missing = false) {
+  const scan =
+    p.origin === "实拍还原" || !!p.scanAppearance || !!p.scanOriginal;
+  const locks = new Set(p.scanLocks?.map((l) => l.i));
   const rows = materials(p, db)
     .filter((x) => !missing || x.missing === null || x.missing > 0)
     .map(({ id, n, have, missing }) =>
@@ -332,11 +337,39 @@ function list(p: Work, db: DB, missing = false) {
         have ?? "未盘点",
         missing ?? "待确认",
         p.ready.includes(id) ? "是" : "否",
+        ...(scan
+          ? [
+              colorCalibrated[id] ? "估配" : "估配·未标定",
+              p.scanFlags
+                ?.filter(
+                  (f) => f.id === id && (f.inferred || f.source === "inferred"),
+                )
+                .map(
+                  (f) =>
+                    Math.floor(f.i / p.cfg.w + 1) +
+                    "行" +
+                    ((f.i % p.cfg.w) + 1) +
+                    "列",
+                )
+                .join(" ") ?? "",
+              p.grid
+                .flatMap((v, i) =>
+                  v === id &&
+                  ((p.scanAppearance?.groups[i] ?? -1) < 0 || locks.has(i))
+                    ? [`${Math.floor(i / p.cfg.w) + 1}行${(i % p.cfg.w) + 1}列`]
+                    : [],
+                )
+                .join(" "),
+            ]
+          : []),
       ].join(","),
     );
   download(
     p.name + (missing ? "-补货" : "-材料") + ".csv",
-    "\ufeff规格,色号,需求,库存,缺口,已备\n" + rows.join("\n"),
+    "\ufeff规格,色号,需求,库存,缺口,已备" +
+      (scan ? ",色号说明,推断位置,标准回退位置" : "") +
+      "\n" +
+      rows.join("\n"),
     "text/csv",
   );
 }
@@ -460,6 +493,9 @@ export function Prepare({ db, p, update, write, notify }: Desk) {
           return subs.length ? (
             <div className="panel5">
               <h3>豆仓有货平替建议</h3>
+              {!!p.scanLocks?.length && (
+                <small>平替跳过已锁定位置，锁格仍需按原色备料。</small>
+              )}
               {subs.map(({ from, missing, sub }) => (
                 <div key={from} className="row5">
                   <span>
@@ -471,12 +507,7 @@ export function Prepare({ db, p, update, write, notify }: Desk) {
                   <button
                     className="line5"
                     onClick={() =>
-                      update(
-                        revise(
-                          p,
-                          p.grid.map((x) => (x === from ? sub.id : x)),
-                        ),
-                      )
+                      update(revise(p, bulkReplace(p, from, sub.id)))
                     }
                   >
                     替换 {codes[from]} → {codes[sub.id]}
@@ -539,7 +570,14 @@ export function Follow({ p, update }: Desk) {
     layout = useMemo(() => boardLayout(w, h, p.bw, p.bh), [w, h, p.bw, p.bh]),
     plates = layout.tiles,
     boardIndex = Math.max(0, Math.min(plates.length - 1, p.board)),
-    { indices: part, data, tileW: cols, x0, y0, position } = useMemo(
+    {
+      indices: part,
+      data,
+      tileW: cols,
+      x0,
+      y0,
+      position,
+    } = useMemo(
       () => sliceTile(layout, boardIndex, p.grid, false),
       [layout, boardIndex, p.grid],
     );
@@ -730,6 +768,10 @@ const catalog291: PrintCatalog = {
     name: colorNamesZh[i],
   })),
 };
+const catalog249: PrintCatalog = {
+  label: CATALOG_MARD_249,
+  colors: catalog291.colors,
+};
 const catalog221: PrintCatalog = {
   label: CATALOG_MARD_221,
   colors: codes.slice(0, CORE_PALETTE_COUNT).map((code, i) => ({
@@ -760,14 +802,52 @@ export function Output({
     [seamOn, S] = useState(true),
     [view, V] = useState<"overview" | "single">("overview");
   const hintBase = useId();
-  const { w, h } = p.cfg,
+  const orig = original ? p.scanOriginal : undefined;
+  const viewState = original ? orig : p;
+  const { w, h } = orig ?? p.cfg,
     layout = useMemo(() => boardLayout(w, h, p.bw, p.bh), [w, h, p.bw, p.bh]),
     { tiles: parts, cols: boardCols, rows: boardRows } = layout,
     safeIndex = Math.max(0, Math.min(parts.length - 1, index)),
     { src, grid: g } = useMemo(
-      () => boardSource(p, original, mirror),
-      [p.grid, p.original, w, original, mirror],
+      () =>
+        boardSource(
+          orig ? { grid: p.grid, original: orig.grid, cfg: { w } } : p,
+          original,
+          mirror,
+        ),
+      [p.grid, p.original, w, original, mirror, orig],
     );
+  const [simulate, setSimulate] = useState(true);
+  const sourceIndex = (i: number) => (mirror ? i + w - 1 - 2 * (i % w) : i);
+  const lockedIndices = new Set(viewState?.scanLocks?.map((f) => f.i));
+  const fills =
+    simulate && viewState?.scanAppearance
+      ? g.map((id, i) => {
+          const view = viewState.scanAppearance!;
+          return id < 0
+            ? ""
+            : lockedIndices.has(sourceIndex(i))
+              ? colors[id]
+              : (view.swatches[view.groups[sourceIndex(i)]] ?? colors[id]);
+        })
+      : undefined;
+  const fallback = fills
+    ? g.flatMap((id, i) =>
+        id >= 0 &&
+        ((viewState?.scanAppearance?.groups[sourceIndex(i)] ?? -1) < 0 ||
+          lockedIndices.has(sourceIndex(i)))
+          ? [i]
+          : [],
+      )
+    : undefined;
+  const inferred = viewState?.scanFlags
+    ?.filter(
+      (f) => (f.source === "inferred" || f.inferred) && src[f.i] === f.id,
+    )
+    .map((f) => sourceIndex(f.i));
+  const scan =
+    p.origin === "实拍还原" || !!p.scanOriginal || !!p.scanAppearance;
+  const card = viewState?.catalogVersion ?? p.catalogVersion;
   const multi = parts.length > 1;
   const currentPart = parts[safeIndex];
   function setBoard(bw: number, bh: number) {
@@ -797,6 +877,17 @@ export function Output({
       print,
       print
         ? {
+            fills:
+              part && fills
+                ? part.data.map(
+                    (_, i) =>
+                      fills[
+                        (part.y0 + Math.floor(i / part.tileW)) * w +
+                          part.x0 +
+                          (i % part.tileW)
+                      ],
+                  )
+                : fills,
             offsetX: part?.x0 ?? 0,
             offsetY: part?.y0 ?? 0,
             seam: part?.seam,
@@ -805,7 +896,7 @@ export function Output({
                 ? { rows: boardRows, cols: boardCols, current: k }
                 : undefined,
           }
-        : undefined,
+        : { fills },
     );
   }
   function render(k = -1, print = true) {
@@ -844,7 +935,7 @@ export function Output({
     win.print();
   }
   function drawOverview(c: HTMLCanvasElement) {
-    paint(c, g, w, h, true);
+    paint(c, g, w, h, true, false, { fills });
     if (!multi) return;
     const plan = overviewPlan(layout, c.width, c.height);
     const ctx = c.getContext("2d");
@@ -920,6 +1011,16 @@ export function Output({
       <div className="uxOutput5">
         <div className="uxOutputPreview5">
           <div className="flow5">
+            {viewState?.scanAppearance && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={simulate}
+                  onChange={(e) => setSimulate(e.target.checked)}
+                />
+                模拟照片填色（取消使用标准色，备料编号不变）
+              </label>
+            )}
             <button aria-pressed={!original} onClick={() => O(false)}>
               当前稿
             </button>
@@ -971,8 +1072,8 @@ export function Output({
               <div className="stack5">
                 <p>
                   正在预览：第 {safeIndex + 1} / {parts.length} 板 · 起点行{" "}
-                  {currentPart.y0 + 1} 列{" "}
-                  {currentPart.x0 + 1}（{currentPart.tileW} × {currentPart.tileH} 格）
+                  {currentPart.y0 + 1} 列 {currentPart.x0 + 1}（
+                  {currentPart.tileW} × {currentPart.tileH} 格）
                 </p>
                 {parts.length > 1 && parts.length <= 16 && (
                   <div className="uxBoardPills5">
@@ -1084,21 +1185,25 @@ export function Output({
         <div className="uxOutputSide5">
           {(() => {
             const usesExt = g.some((id) => id >= CORE_PALETTE_COUNT);
+            const usesSpecial = g.some((id) => isSpecialOpticalPaletteId(id));
             const activeCatalog =
               printCatalog ??
-              (p.catalogVersion === CATALOG_MARD_221 && !usesExt
+              (card === CATALOG_MARD_221 && !usesExt
                 ? catalog221
-                : catalog291);
+                : card === CATALOG_MARD_249 && !usesSpecial
+                  ? catalog249
+                  : catalog291);
             const catalogUnknown =
-              p.catalogVersion !== undefined &&
-              p.catalogVersion !== CATALOG_MARD_221 &&
-              p.catalogVersion !== CATALOG_MARD_291 &&
-              p.catalogVersion !== activeCatalog.label;
+              card !== undefined &&
+              card !== CATALOG_MARD_221 &&
+              card !== CATALOG_MARD_249 &&
+              card !== CATALOG_MARD_291 &&
+              card !== activeCatalog.label;
             const autoNote =
               printNote ??
-              (p.scanOcclusion && usesExt
+              (viewState?.scanOcclusion && usesExt
                 ? "实拍含遮挡推断补色；P/Q/R/T/Y/ZG 扩展色为社区参考色值，请对照实物色卡取豆。"
-                : p.scanOcclusion
+                : viewState?.scanOcclusion
                   ? "实拍含遮挡，补色为推断。请对照原照按色号取豆，屏幕色仅供参考。"
                   : usesExt
                     ? "含 MARD 291 扩展色（社区参考色值，未经实物光谱标定），备豆前请核对实物色卡。"
@@ -1115,7 +1220,23 @@ export function Output({
                     h,
                     grid: g,
                     catalog: activeCatalog,
-                    note: autoNote,
+                    calibrated: scan ? colorCalibrated : undefined,
+                    fills,
+                    inferred,
+                    fallback,
+                    note:
+                      [
+                        fills
+                          ? "模拟填色，色号估配。图例左实采右标准，单色为标准回退。按编号备料。"
+                          : scan
+                            ? "标准填色，色号估配。"
+                            : "",
+                        inferred?.length ? "左上角标记为推断格。" : "",
+                        fallback?.length ? "右上角标记为标准回退。" : "",
+                        autoNote,
+                      ]
+                        .filter(Boolean)
+                        .join("") || undefined,
                   }}
                   filename={title}
                   disabled={!has || catalogUnknown}
@@ -1213,7 +1334,29 @@ export function Output({
                 disabled={!has}
                 onClick={() =>
                   list(
-                    { ...p, grid: g, name: title, ready: original ? [] : p.ready },
+                    {
+                      ...p,
+                      grid: g,
+                      cfg: { ...p.cfg, w, h },
+                      catalogVersion: card,
+                      scanLocks: viewState?.scanLocks?.map((f) => ({
+                        ...f,
+                        i: sourceIndex(f.i),
+                      })),
+                      scanAppearance: viewState?.scanAppearance && {
+                        ...viewState.scanAppearance,
+                        groups: g.map(
+                          (_, i) =>
+                            viewState.scanAppearance!.groups[sourceIndex(i)],
+                        ),
+                      },
+                      scanFlags: viewState?.scanFlags?.map((f) => ({
+                        ...f,
+                        i: sourceIndex(f.i),
+                      })),
+                      name: title,
+                      ready: original ? [] : p.ready,
+                    },
                     db,
                   )
                 }

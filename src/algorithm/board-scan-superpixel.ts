@@ -2051,8 +2051,7 @@ export function applyClusterDecisions(
   const canAssignPid = (cl: SuperpixelCluster, targetPid: number): boolean => {
     if (targetPid < 0 || !paletteOklab[targetPid]) return false;
     const d = labDist(cl.calibratedLab, paletteOklab[targetPid]);
-    if (d <= 0.24 || cl.inIgnoreOrWatermark >= 0.35) return true;
-    return false;
+    return d <= 0.24;
   };
 
   // Assignments first, then merges (merges also coalesce cluster groups)
@@ -2090,7 +2089,6 @@ export function applyClusterDecisions(
     const pid = resolveAllowedPid(m.mardCode);
     if (pid < 0) continue;
     const validMembers: number[] = [];
-    let anchorCie: [number, number, number] | null = null;
     for (const rawId of m.clusterIds) {
       const cid = Number(rawId);
       const cl = byId.get(cid);
@@ -2104,13 +2102,12 @@ export function applyClusterDecisions(
         cl.calibratedRgb[1],
         cl.calibratedRgb[2],
       );
-      const pairTooFar =
-        anchorCie !== null &&
-        cl.inIgnoreOrWatermark < 0.35 &&
-        ciede2000Lab(anchorCie, clCie) > MAX_MERGE_PAIR_DE00;
+      const pairTooFar = validMembers.some((prev) => {
+        const [r, g, b] = byId.get(prev)!.calibratedRgb;
+        return ciede2000Lab(rgbToCieLab(r, g, b), clCie) > MAX_MERGE_PAIR_DE00;
+      });
       if (!pairTooFar && canAssignPid(cl, pid)) {
         validMembers.push(cid);
-        if (!anchorCie) anchorCie = clCie;
       } else {
         blockedInversionClusterIds.push(cid);
       }
@@ -2121,6 +2118,40 @@ export function applyClusterDecisions(
         finalPidByCluster.set(cid, pid);
       }
       mergedGroups.push({ memberIds: validMembers, pid });
+    }
+  }
+
+  // A pair of independent assignments can also collapse two separate
+  // groups. Roll back whole offending merges, then check the restored IDs.
+  const retained = clusters.filter(cl => finalPidByCluster.has(cl.clusterId));
+  for (;;) {
+    const revert = new Set<number>();
+    for (let i = 0; i < retained.length; i++) {
+      const a = retained[i];
+      for (let j = i + 1; j < retained.length; j++) {
+        const b = retained[j];
+        if (a.initialPaletteId === b.initialPaletteId ||
+            finalPidByCluster.get(a.clusterId) !== finalPidByCluster.get(b.clusterId)) continue;
+        if (isKeptSeparate(a.clusterId, b.clusterId) ||
+            ciede2000Lab(rgbToCieLab(...a.calibratedRgb), rgbToCieLab(...b.calibratedRgb)) > MAX_MERGE_PAIR_DE00) {
+          revert.add(a.clusterId);
+          revert.add(b.clusterId);
+        }
+      }
+    }
+    if (!revert.size) break;
+    for (let i = mergedGroups.length - 1; i >= 0; i--) {
+      const group = mergedGroups[i];
+      if (!group.memberIds.some(id => revert.has(id))) continue;
+      mergedGroups.splice(i, 1);
+      for (const id of group.memberIds) {
+        revert.add(id);
+        consumedInMerge.delete(id);
+      }
+    }
+    for (const id of revert) {
+      finalPidByCluster.set(id, byId.get(id)!.initialPaletteId);
+      blockedInversionClusterIds.push(id);
     }
   }
 
@@ -2154,7 +2185,9 @@ export function applyClusterDecisions(
         nextGrid[idx] = -1;
       } else {
         const pid = resolveAllowedPid(raw);
-        if (pid >= 0) nextGrid[idx] = pid;
+        const owner=workbench.clusters.find(c=>c.cellIndices.includes(idx));
+        if (pid>=0&&owner&&canAssignPid(owner,pid)&&!workbench.clusters.some(other=>
+          isKeptSeparate(owner.clusterId,other.clusterId)&&other.cellIndices.some(i=>nextGrid[i]===pid))) nextGrid[idx]=pid;
       }
     }
   }

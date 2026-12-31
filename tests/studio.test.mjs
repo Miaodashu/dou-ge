@@ -821,3 +821,127 @@ test("AC-02: MARD-291/v1 extended archive & stock compatibility while keeping le
   assert.throws(() => m.readWork({ ...coreDoc, catalogVersion: "MARD-999/v9" }), /不兼容/);
   assert.throws(() => m.materials({ ...coreWork, catalogVersion: "MARD-999/v9" }, dbWithExt), /色卡版本/);
 });
+
+test("scan display groups and pending flags follow grid history without retaining the reference", () => {
+  const p = m.createWork("实采", m.config(4,4), Array(16).fill(2), "实拍还原");
+  p.ref = "photo-only";
+  p.scanAppearance = {version:1,groups:Array(16).fill(0),swatches:["#334455"]};
+  p.scanFlags = [{i:4,id:2,source:"inferred"}];
+  const grid = p.grid.slice();
+  grid[4] = 3;
+  const q = m.revise(p,grid);
+  assert.equal(q.scanAppearance.groups[4],-1);
+  assert.equal(q.scanAppearance.groups[5],0);
+  assert.deepEqual(q.scanFlags,[]);
+  const doc = m.fileOf(q);
+  assert.ok(!JSON.stringify(doc).includes("photo-only"));
+  const loaded = m.readWork(doc);
+  assert.deepEqual(loaded.scanAppearance,q.scanAppearance);
+  const restored = m.revise(loaded,loaded.history[0].grid);
+  assert.deepEqual(restored.scanAppearance,p.scanAppearance);
+  assert.deepEqual(restored.scanFlags,p.scanFlags);
+  assert.throws(()=>m.readWork({...doc,scanAppearance:{...q.scanAppearance,swatches:["red"]}}));
+});
+
+test("active card and scan locks survive extended original and history", () => {
+  const p=m.createWork("校准",m.config(4,4),Array(16).fill(1),"实拍还原");
+  p.catalogVersion="MARD-221/v1";
+  p.original=Array(16).fill(265);
+  p.scanLocks=[{i:1,id:1,kind:"paint"}];
+  p.scanLimit=24;
+  p.scanOriginal={w:5,h:6,grid:Array(30).fill(265),catalogVersion:"MARD-291/v1"};
+  p.scanFlags=[{i:2,id:1,source:"ai-review",inferred:true}];
+  const file=m.fileOf(p);
+  const loaded=m.readWork(file);
+  assert.equal(loaded.catalogVersion,p.catalogVersion);
+  assert.deepEqual(loaded.scanLocks,p.scanLocks);
+  assert.equal(loaded.scanLimit,24);
+  assert.deepEqual(loaded.scanFlags,p.scanFlags);
+  assert.equal(loaded.scanOriginal.grid.length,30);
+  assert.throws(()=>m.readWork({...file,scanOriginal:{...p.scanOriginal,w:6}}));
+  assert.throws(()=>m.readWork({...file,scanLocks:[{i:1,id:2,kind:"paint"}]}));
+  assert.throws(()=>m.fileOf({...p,catalogVersion:"unknown"}));
+});
+
+test("bulk substitutions preserve locks, active card and original",()=>{
+ const p=m.createWork("scan",m.config(4,4),Array(16).fill(2),"实拍还原");
+ p.scanLocks=[{i:0,id:2,kind:"anchor"}];
+ p.catalogVersion="MARD-221/v1";
+ assert.deepEqual(m.bulkReplace(p,2,265),p.grid);
+ const q=m.revise(p,m.bulkReplace(p,2,3));
+ assert.equal(q.grid[0],2);
+ assert.equal(q.grid[1],3);
+ assert.deepEqual(q.scanLocks,p.scanLocks);
+ assert.deepEqual(q.original,p.grid);
+ assert.deepEqual(q.history[0].scanLocks,p.scanLocks);
+});
+
+test("AC-01 & AC-02: MARD-249/v1 solid palette tier allows R1..R28, rejects P/Q/T/Y/ZG optical beads, and skips scanLocks in shortage substitutes", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const sha = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  assert.equal(
+    sha("src/assets/palette.json"),
+    "23bf686e30a47f365ebd335f961d1f4a9386dcd6997cf5b34a12b15665aef6c3",
+  );
+  assert.equal(
+    sha("src/assets/palette-mard-291.json"),
+    "33304119835c1e0397ccd993f6437b323e3232f0dddc110dc6d4c22c30120a7b",
+  );
+
+  const colorCode = buildSync({
+    entryPoints: ["src/algorithm/color.ts"],
+    format: "esm",
+    bundle: true,
+    write: false,
+  }).outputFiles[0].contents;
+  const col = await import(
+    "data:text/javascript;base64," + Buffer.from(colorCode).toString("base64")
+  );
+  assert.equal(col.CATALOG_MARD_249, "MARD-249/v1");
+  assert.equal(col.solidPaletteIds.length, 249);
+  const r17 = col.paletteCodes.indexOf("R17");
+  const p12 = col.paletteCodes.indexOf("P12");
+  const zg2 = col.paletteCodes.indexOf("ZG2");
+  assert.equal(col.isSolidPaletteId(r17), true);
+  assert.equal(col.isSolidPaletteId(p12), false);
+  assert.equal(col.isSpecialOpticalPaletteId(p12), true);
+  assert.equal(col.isSpecialOpticalPaletteId(zg2), true);
+  assert.equal(col.isSpecialOpticalPaletteId(r17), false);
+
+  // MARD-249/v1 archive round-trip with R17 succeeds; tampering P12 fails!
+  const grid = Array(16).fill(0);
+  grid[0] = r17;
+  const w249 = m.createWork("实色249作品", m.config(4, 4), grid, "实拍还原");
+  w249.catalogVersion = "MARD-249/v1";
+  w249.scanLocks = [{ i: 0, id: r17, kind: "anchor" }];
+  const doc249 = m.fileOf(w249);
+  assert.equal(doc249.catalogVersion, "MARD-249/v1");
+  assert.equal(doc249.palette, m.palette291);
+  const loaded249 = m.readWork(doc249);
+  assert.equal(loaded249.catalogVersion, "MARD-249/v1");
+  assert.deepEqual(loaded249.grid, grid);
+  assert.throws(
+    () => m.readWork({ ...doc249, grid: [p12, ...grid.slice(1)], scanLocks: undefined }),
+    /色卡版本不兼容/,
+  );
+
+  // bulkReplace & substituteForShortage under MARD-249/v1 allow R-series, reject P12, and skip scanLocks
+  assert.deepEqual(m.bulkReplace(w249, 0, p12), w249.grid);
+  const replaced = m.bulkReplace(w249, r17, 1);
+  assert.equal(replaced[0], r17, "locked cell 0 must be skipped by bulkReplace");
+
+  // H2 shortage: stock has P12 (optical, closer) and H1 (solid). Under MARD-249/v1, P12 must be excluded!
+  const h2 = col.paletteCodes.indexOf("H2");
+  const h1 = col.paletteCodes.indexOf("H1");
+  const wSub = m.createWork("缺豆平替", m.config(4, 4), [h2, h2, h2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1], "实拍还原");
+  wSub.catalogVersion = "MARD-249/v1";
+  wSub.scanLocks = [{ i: 0, id: h2, kind: "anchor" }];
+  const db = m.ledger(m.empty(), "入库", {
+    [`${wSub.spec}/P12`]: 50,
+    [`${wSub.spec}/H1`]: 2, // exactly covers the 2 unlocked H2 cells!
+  });
+  const sub = m.substituteForShortage(wSub, db, h2);
+  assert.ok(sub, "2 unlocked H2 cells should match 2 stocked H1 beads");
+  assert.equal(sub.id, h1, "optical P12 must never be suggested under MARD-249/v1");
+});

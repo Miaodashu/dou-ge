@@ -31,7 +31,13 @@ import {
   stats,
 } from "../render/render";
 import { paintBeads, paintGrid } from "./canvas-layers";
-import { CATALOG_MARD_221 } from "../algorithm/color";
+import {
+  CATALOG_MARD_221,
+  CATALOG_MARD_249,
+  CORE_PALETTE_COUNT,
+  isSpecialOpticalPaletteId,
+  paletteIdsForCatalog,
+} from "../algorithm/color";
 import {
   matchReferenceColorToPalette,
   sampleRefCellRgb,
@@ -51,6 +57,7 @@ import {
   imageFile,
   layer,
   revise,
+  bulkReplace,
   stockKey,
   stockedPaletteIds,
   pitch,
@@ -167,7 +174,8 @@ export function Canvas({
   update,
   notify,
   retake,
-}: Desk & { retake: () => void }) {
+  beforeRescan,
+}: Desk & { retake: () => void; beforeRescan?: Work }) {
   const { w, h } = p.cfg,
     l = p.layer;
   const [tool, T] = useState("画笔"),
@@ -210,8 +218,37 @@ export function Canvas({
   const [draft, D] = useState<number[]>(),
     [selection, S] = useState<ReturnType<typeof box>>(),
     [pending, F] = useState<ReturnType<typeof move>>();
-  const undo = useRef<number[][]>([]),
-    redo = useRef<number[][]>([]);
+  type EditFrame = Pick<
+    Work,
+    | "grid"
+    | "scanLimit"
+    | "catalogVersion"
+    | "scanLocks"
+    | "scanFlags"
+    | "scanAppearance"
+    | "scanOcclusion"
+  > & { rescan?: Work };
+  const frameOf = ({
+    grid,
+    scanLimit,
+    catalogVersion,
+    scanLocks,
+    scanFlags,
+    scanAppearance,
+    scanOcclusion,
+  }: EditFrame) => ({
+    grid,
+    scanLimit,
+    catalogVersion,
+    scanLocks,
+    scanFlags,
+    scanAppearance,
+    scanOcclusion,
+  });
+  const undo = useRef<EditFrame[]>(
+      beforeRescan ? [{ ...frameOf(beforeRescan), rescan: beforeRescan }] : [],
+    ),
+    redo = useRef<EditFrame[]>([]);
   const live = useRef<Work | null>(p);
   live.current = p;
   const refRequest = useRef(0);
@@ -230,7 +267,12 @@ export function Canvas({
     drawRulersRef = useRef<() => void>(() => {}),
     points = useRef(new Map<number, Pt>()),
     gesture = useRef<Session>(undefined);
-  const g = original ? p.original : draft || p.grid;
+  const [simulate, setSimulate] = useState(true);
+  const source =
+    p.scanOriginal?.w === w && p.scanOriginal.h === h
+      ? p.scanOriginal
+      : undefined;
+  const g = original ? (source?.grid ?? p.original) : draft || p.grid;
   const usage = useMemo(() => stats(g), [g]),
     risk = useMemo(
       () => (p.cfg.mini ? structure(g, w) : null),
@@ -278,8 +320,16 @@ export function Canvas({
   );
   // The reference image uses CSS transforms. Only the rulers track hover.
   useEffect(() => {
-    if (beadLayer.current) paintBeads(beadLayer.current, w, h, g, labels);
-  }, [w, h, g, labels]);
+    const a = original ? source?.scanAppearance : p.scanAppearance;
+    const fills =
+      simulate && a
+        ? a.groups.map((v, i) =>
+            original || g[i] === p.grid[i] ? (a.swatches[v] ?? "") : "",
+          )
+        : undefined;
+    if (beadLayer.current)
+      paintBeads(beadLayer.current, w, h, g, labels, fills);
+  }, [w, h, g, labels, p.scanAppearance, p.grid, simulate, original, source]);
   useEffect(() => {
     if (gridLayer.current)
       paintGrid(gridLayer.current, w, h, lines, selection, visibleRisk);
@@ -287,8 +337,29 @@ export function Canvas({
 
   const base = !!p.ref && !l.locked && l.visible;
   function paint(next: number[]) {
-    if (next.every((id, i) => id === p.grid[i])) return;
-    undo.current = [...undo.current.slice(-49), p.grid];
+    if (
+      !p.history.some((h) => h.grid === next) &&
+      next.every((id, i) => id === p.grid[i])
+    )
+      return;
+    const needs291 =
+      (p.catalogVersion === CATALOG_MARD_221 ||
+        p.catalogVersion === CATALOG_MARD_249) &&
+      next.some((id) => isSpecialOpticalPaletteId(id));
+    const needs249 =
+      !needs291 &&
+      p.catalogVersion === CATALOG_MARD_221 &&
+      next.some((id) => id >= CORE_PALETTE_COUNT);
+    if (needs291 && !confirm("本次操作需要切换到 291 色卡，确认切换？")) return;
+    if (needs249 && !confirm("本次操作需要切换到 249 实色卡，确认切换？"))
+      return;
+    const changedLocks = p.scanLocks?.filter((f) => next[f.i] !== f.id).length;
+    if (
+      changedLocks &&
+      !confirm(`将改写并解除 ${changedLocks} 格校准锁，确认继续？`)
+    )
+      return;
+    undo.current = [...undo.current.slice(-49), frameOf(p)];
     redo.current = [];
     update(revise(p, next));
     O(false);
@@ -298,8 +369,14 @@ export function Canvas({
       to = back ? redo : undo,
       next = from.current.pop();
     if (next) {
-      to.current.push(p.grid);
-      update(revise(p, next));
+      if (next.rescan) {
+        if (next.rescan.id !== p.id || next.rescan.batch !== p.batch) return;
+        to.current.push({ ...frameOf(p), rescan: p });
+        update({ ...next.rescan, fingerprint: p.fingerprint });
+      } else {
+        to.current.push(frameOf(p));
+        update({ ...revise(p, next.grid), ...next });
+      }
       O(false);
     }
   }
@@ -355,7 +432,10 @@ export function Canvas({
       const tr = top.getBoundingClientRect();
       const cw = Math.max(1, Math.round(tr.width)),
         ch = Math.max(1, Math.round(tr.height));
-      if (top.width !== Math.round(cw * dpr) || top.height !== Math.round(ch * dpr)) {
+      if (
+        top.width !== Math.round(cw * dpr) ||
+        top.height !== Math.round(ch * dpr)
+      ) {
         top.width = Math.round(cw * dpr);
         top.height = Math.round(ch * dpr);
       }
@@ -380,7 +460,10 @@ export function Canvas({
       const lr = left.getBoundingClientRect();
       const cw = Math.max(1, Math.round(lr.width)),
         ch = Math.max(1, Math.round(lr.height));
-      if (left.width !== Math.round(cw * dpr) || left.height !== Math.round(ch * dpr)) {
+      if (
+        left.width !== Math.round(cw * dpr) ||
+        left.height !== Math.round(ch * dpr)
+      ) {
         left.width = Math.round(cw * dpr);
         left.height = Math.round(ch * dpr);
       }
@@ -559,6 +642,10 @@ export function Canvas({
             rgb: sampled.rgb,
             topK: 5,
             includeExtended: p.catalogVersion !== CATALOG_MARD_221,
+            allowedIds:
+              p.catalogVersion === CATALOG_MARD_249
+                ? paletteIdsForCatalog(CATALOG_MARD_249)
+                : undefined,
             stockOnly: refStockOnly && stockedIds.length > 0,
             stock: db.stock,
             spec: p.spec,
@@ -828,7 +915,11 @@ export function Canvas({
             }}
             aria-pressed={original}
           >
-            {original ? "返回修图" : "原稿"}
+            {original
+              ? "返回修图"
+              : p.scanOriginal && !source
+                ? "采纳稿"
+                : "原稿"}
           </button>
           {p.ref && (
             <>
@@ -929,10 +1020,7 @@ export function Canvas({
                 style={{ opacity: peek ? 0 : l.beads / 100 }}
                 ref={beadLayer}
               />
-              <canvas
-                style={{ opacity: peek ? 0 : 1 }}
-                ref={gridLayer}
-              />
+              <canvas style={{ opacity: peek ? 0 : 1 }} ref={gridLayer} />
             </div>
           </div>
         </div>
@@ -1062,6 +1150,10 @@ export function Canvas({
                         rgb: refSample.rgb,
                         topK: 5,
                         includeExtended: p.catalogVersion !== CATALOG_MARD_221,
+                        allowedIds:
+                          p.catalogVersion === CATALOG_MARD_249
+                            ? paletteIdsForCatalog(CATALOG_MARD_249)
+                            : undefined,
                         stockOnly: nextOnly && stockedIds.length > 0,
                         stock: db.stock,
                         spec: p.spec,
@@ -1079,6 +1171,10 @@ export function Canvas({
                   rgb: refSample.rgb,
                   topK: 5,
                   includeExtended: p.catalogVersion !== CATALOG_MARD_221,
+                  allowedIds:
+                    p.catalogVersion === CATALOG_MARD_249
+                      ? paletteIdsForCatalog(CATALOG_MARD_249)
+                      : undefined,
                   stockOnly: refStockOnly && stockedIds.length > 0,
                   stock: db.stock,
                   spec: p.spec,
@@ -1126,17 +1222,16 @@ export function Canvas({
                           {matched.bestInStock.deltaE00}）
                         </span>
                       )}
-                    <button
-                      type="button"
-                      onClick={() => setRefSample(null)}
-                    >
+                    <button type="button" onClick={() => setRefSample(null)}>
                       关闭取色条
                     </button>
                   </>
                 );
               })()
             ) : (
-              <small>点击空白格或切到「吸参考图」即可采集底图颜色匹配豆色</small>
+              <small>
+                点击空白格或切到「吸参考图」即可采集底图颜色匹配豆色
+              </small>
             )}
           </div>
         )}
@@ -1293,11 +1388,11 @@ export function Canvas({
                             role="group"
                             aria-label="相近杂色合并建议"
                           >
-                            <small>相近杂色一键合并（可撤销）：</small>
+                            <small>
+                              相近杂色一键合并（跳过锁格，可撤销）：
+                            </small>
                             {mergePairs.map(({ from, to }) => {
-                              const next = p.grid.map((v) =>
-                                v === from ? to : v,
-                              );
+                              const next = bulkReplace(p, from, to);
                               const changed = countChanged(p.grid, next);
                               return (
                                 <button
@@ -1328,6 +1423,12 @@ export function Canvas({
             ) : panel === "历史" ? (
               <>
                 <small>恢复后保留当前版本，最近 12 次修改可回看。</small>
+                {p.scanOriginal && !source && (
+                  <small>
+                    本机原稿为 {p.scanOriginal.w} × {p.scanOriginal.h}
+                    ，请在导出中切换到原稿查看。
+                  </small>
+                )}
                 {p.history.map((item, i) => (
                   <button
                     className="version5"
@@ -1337,12 +1438,27 @@ export function Canvas({
                     }}
                   >
                     <Preview w={w} g={item.grid} />
-                    {new Date(item.time).toLocaleTimeString()} · 恢复
+                    {new Date(item.time).toLocaleTimeString()}{" "}
+                    {item.scanLimit ? `· ${item.scanLimit} 色上限` : ""}{" "}
+                    {item.scanLocks?.length
+                      ? `· ${item.scanLocks.length} 格校准`
+                      : ""}{" "}
+                    · 恢复
                   </button>
                 ))}
               </>
             ) : panel === "显示" ? (
               <>
+                {p.scanAppearance && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={simulate}
+                      onChange={(e) => setSimulate(e.target.checked)}
+                    />{" "}
+                    模拟照片填色
+                  </label>
+                )}
                 <label>
                   <input
                     type="checkbox"

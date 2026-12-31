@@ -51,6 +51,12 @@ export function chartHtmlString(chart: Chart): string {
     code: item.code,
     name: item.name,
     hex: item.hex,
+    sample: item.sample,
+    estimate: chart.calibrated
+      ? chart.calibrated[item.id]
+        ? "估配"
+        : "估配·未标定"
+      : undefined,
     ink: item.ink,
     count: item.count,
   }));
@@ -70,6 +76,8 @@ export function chartHtmlString(chart: Chart): string {
     storageKey,
     colors: usedPalette,
     grid: compactGrid,
+    fills: chart.fills,
+    inferred: chart.inferred, fallback: chart.fallback,
   };
 
   return `<!doctype html>
@@ -265,10 +273,19 @@ footer.note{padding:8px 12px;font-size:11px;color:#526b6d;border-top:1px solid #
         const u = DATA.grid[idx];
         if (u < 0) continue;
         const colInfo = DATA.colors[u];
+        const fill = DATA.fills ? DATA.fills[idx] : colInfo;
         const dimmed = spotlight >= 0 && u !== spotlight;
         ctx.globalAlpha = dimmed ? 0.14 : (done[idx] ? 0.42 : 1);
-        ctx.fillStyle = colInfo.hex;
+        ctx.fillStyle = fill.hex;
         ctx.fillRect(px, py, cell, cell);
+        if(DATA.fallback && DATA.fallback[idx]){
+          ctx.fillStyle=fill.ink;
+          ctx.fillRect(px+cell*.81,py+cell*.06,cell*.13,cell*.13);
+        }
+        if (DATA.inferred && DATA.inferred[idx]) {
+          ctx.fillStyle = fill.ink;
+          ctx.fillRect(px + cell*.06, py + cell*.06, cell*.13, cell*.13);
+        }
         ctx.globalAlpha = 1;
 
         if (spotlight >= 0 && u === spotlight && !done[idx]) {
@@ -278,7 +295,7 @@ footer.note{padding:8px 12px;font-size:11px;color:#526b6d;border-top:1px solid #
         }
 
         if (done[idx]) {
-          ctx.strokeStyle = dimmed ? "rgba(22,47,51,.25)" : colInfo.ink;
+          ctx.strokeStyle = dimmed ? "rgba(22,47,51,.25)" : fill.ink;
           ctx.lineWidth = Math.max(1.4, cell * 0.11);
           ctx.beginPath();
           ctx.moveTo(px + cell * 0.24, py + cell * 0.52);
@@ -286,7 +303,7 @@ footer.note{padding:8px 12px;font-size:11px;color:#526b6d;border-top:1px solid #
           ctx.lineTo(px + cell * 0.78, py + cell * 0.28);
           ctx.stroke();
         } else if (drawLabels && !dimmed) {
-          ctx.fillStyle = colInfo.ink;
+          ctx.fillStyle = fill.ink;
           ctx.fillText(colInfo.code, px + cell * 0.5, py + cell * 0.52);
         }
       }
@@ -365,7 +382,7 @@ footer.note{padding:8px 12px;font-size:11px;color:#526b6d;border-top:1px solid #
 
       const chip = document.createElement("span");
       chip.className = "chip";
-      chip.style.backgroundColor = c.hex;
+      chip.style.background = c.sample ? "linear-gradient(90deg," + c.sample + " 50%," + c.hex + " 50%)" : c.hex;
       const codeEl = document.createElement("span");
       codeEl.className = "code";
       codeEl.textContent = c.code;
@@ -501,11 +518,14 @@ footer.note{padding:8px 12px;font-size:11px;color:#526b6d;border-top:1px solid #
       const u = DATA.grid[i];
       if (u >= 0 && done[i]) donePerColor[u]++;
     }
-    const rows = ["色号,中文色名,HEX,总颗数,已拼颗数,剩余颗数"];
+    const rows = ["色号,中文色名,HEX,总颗数,已拼颗数,剩余颗数"+(DATA.colors.some(c=>c.estimate)?",色号说明,推断位置,标准回退位置":"")];
     DATA.colors.forEach(function(c, u) {
       const d = donePerColor[u];
       const safeName = '"' + String(c.name).replace(/"/g, '""') + '"';
-      rows.push([c.code, safeName, c.hex, c.count, d, c.count - d].join(","));
+      const row=[c.code, safeName, c.hex, c.count, d, c.count - d];
+      if(c.estimate) row.push(c.estimate,(DATA.inferred||[]).flatMap((v,i)=>v&&DATA.grid[i]===u?[Math.floor(i/DATA.w+1)+"行"+(i%DATA.w+1)+"列"]:[]).join(" "));
+      if(c.estimate) row.push((DATA.fallback||[]).flatMap((v,i)=>v&&DATA.grid[i]===u?[Math.floor(i/DATA.w+1)+"行"+(i%DATA.w+1)+"列"]:[]).join(" "));
+      rows.push(row.join(","));
     });
     const csv = "\\uFEFF" + rows.join("\\r\\n") + "\\r\\n";
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });

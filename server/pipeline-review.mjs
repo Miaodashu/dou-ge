@@ -1,6 +1,7 @@
 // PatternReviewer: compares the original rectified photo with the restored
 // pattern side-by-side (with 5-cell coordinate rulers). Outputs bounded 1-based
 // review issues; never emits raw replacement grids or unvalidated prose.
+import { requireComplete } from "./scan-contract.mjs";
 import { encodePngRgba } from "./png-codec.mjs";
 import { parseFirstValidJsonObject } from "./providers.mjs";
 
@@ -10,11 +11,12 @@ const limit = 24;
 export function parsePhotoReview(raw, cols, rows, locked) {
   const value =
     typeof raw === "string" ? parseFirstValidJsonObject(raw).value : raw;
-  if (!Array.isArray(value?.issues)) throw new Error("复核格式错误");
+  requireComplete(value);
+  if (!Array.isArray(value?.issues) || value.issues.length > limit)
+    throw new Error("复核格式错误");
   const issues = [];
   const seen = new Set();
-  let validCount = 0;
-  for (const item of value.issues.slice(0, limit * 2)) {
+  for (const item of value.issues) {
     const { col, row, kind } = item ?? {};
     if (
       !Number.isInteger(col) ||
@@ -25,15 +27,12 @@ export function parsePhotoReview(raw, cols, rows, locked) {
       row > rows ||
       !issueKinds.includes(kind)
     )
-      continue;
-    validCount++;
+      throw Error("复核坐标或疑点类型无效");
     const cellIndex = (row - 1) * cols + col - 1;
     if (seen.has(cellIndex) || locked.has(cellIndex)) continue;
     seen.add(cellIndex);
     issues.push({ cellIndex, kind });
-    if (issues.length >= limit) break;
   }
-  if (value.issues.length && !validCount) throw new Error("复核坐标无效");
   return issues;
 }
 

@@ -591,7 +591,8 @@ function measureWindow(
   );
   const strength = refine(centers, cw, ch, scores, w, h, px, py);
 
-  const colors = sampleWalls(photo, centers, px, py, paper ? cw : 0);
+  const spread = new Float32Array(centers.length);
+  const colors = sampleWalls(photo, centers, px, py, cw, spread);
   const marginColors = paper
     ? colors.filter((_, i) => i % cw < 4 || i % cw >= cw - 4)
     : [];
@@ -668,6 +669,7 @@ function measureWindow(
   });
   const seen = new Set<number>();
   let subject: number[] = [];
+  const islands: number[][] = [];
   mask.forEach((value, i) => {
     if (!value || seen.has(i)) return;
     const group = [i];
@@ -680,6 +682,8 @@ function measureWindow(
         }
       });
     if (group.length > subject.length) subject = group;
+    if (group.length >= 3 && group.every((i) => strength[i] > 0.85))
+      islands.push(group);
   });
   if (subject.length < 24) return null;
   if (
@@ -700,6 +704,16 @@ function measureWindow(
     })
   )
     return "truncated" as const;
+  // Detached ornaments on a measured lattice require confirmation. Only
+  // include islands with corroborating peaks, never arbitrary border padding.
+  const detached = islands.filter(
+    (g) =>
+      g !== subject &&
+      g.every(
+        (i) => i >= cw && i < cw * (ch - 1) && i % cw > 0 && i % cw < cw - 1,
+      ),
+  );
+  if (paper) for (const group of detached) subject.push(...group);
   const xs = subject.map((i) => i % cw),
     ys = subject.map((i) => Math.floor(i / cw));
   const x0 = Math.min(...xs),
@@ -752,6 +766,7 @@ function measureWindow(
     return {
       wallLab: rgbToOklab(colors[i][0], colors[i][1], colors[i][2]),
       wallRgb: colors[i] as [number, number, number],
+      spread: spread[i],
       center: centers[i],
       occupied: filled || plausible,
       weak: weak || plausible,
@@ -785,6 +800,7 @@ function measureWindow(
     cols: width,
     rows: height,
     expanded: Boolean(paper),
+    detachedCandidates: detached.length,
     axes: window.axes,
     corners,
     evidence,
@@ -893,6 +909,7 @@ function sampleWalls(
   px: number,
   py: number,
   adaptiveCols: number,
+  spread: Float32Array,
 ) {
   const offsets = WALL_SAMPLE_PITCH_RINGS.flatMap((r) =>
     Array.from({ length: 24 }, (_, i) => {
@@ -903,28 +920,32 @@ function sampleWalls(
   const samples = new Uint8ClampedArray(72 * 4),
     values = new Uint8Array(72);
   return centers.map(({ x, y }, index) => {
-    const scale = (d: number) => Math.max(0.8, Math.min(1.2, d));
-    const interior =
-      adaptiveCols &&
-      index >= adaptiveCols &&
-      index < centers.length - adaptiveCols &&
-      index % adaptiveCols !== 0 &&
-      index % adaptiveCols !== adaptiveCols - 1;
-    const sx = interior
-      ? scale((centers[index + 1].x - centers[index - 1].x) / (2 * px))
-      : 1;
-    const sy = interior
-      ? scale(
-          (centers[index + adaptiveCols].y - centers[index - adaptiveCols].y) /
-            (2 * py),
-        )
-      : 1;
+    // Use the local tangent frame, including shear, with bounded one-sided
+    // differences at the edges. Bad neighbours cannot drag the ring off a bead.
+    const col = index % adaptiveCols;
+    const left = centers[index - Number(col > 0)];
+    const right = centers[index + Number(col + 1 < adaptiveCols)];
+    const up = centers[index - (index >= adaptiveCols ? adaptiveCols : 0)];
+    const down =
+      centers[
+        index + (index + adaptiveCols < centers.length ? adaptiveCols : 0)
+      ];
+    const bounded = (v: number, base: number) =>
+      Math.abs(v - base) <= 0.18 ? v : base;
+    const dx =
+      px * (left === centers[index] || right === centers[index] ? 1 : 2);
+    const dy = py * (up === centers[index] || down === centers[index] ? 1 : 2);
+    const xx = bounded((right.x - left.x) / dx, 1);
+    const xy = bounded((right.y - left.y) / dx, 0);
+    const yx = bounded((down.x - up.x) / dy, 0);
+    const yy = bounded((down.y - up.y) / dy, 1);
     offsets.forEach(([u, v], i) =>
-      read(photo, x + u * sx, y + v * sy, samples, i * 4),
+      read(photo, x + u * xx + v * yx, y + u * xy + v * yy, samples, i * 4),
     );
     return [0, 1, 2].map((ch) => {
       for (let i = 0; i < 72; i++) values[i] = samples[4 * i + ch];
       values.sort();
+      spread[index] += (values[54] - values[17]) / (3 * 255);
       return Math.round((values[35] + values[36]) / 2);
     });
   });

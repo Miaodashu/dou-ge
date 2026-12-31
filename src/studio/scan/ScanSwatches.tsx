@@ -1,12 +1,15 @@
 import { useMemo, useState } from "react";
 import {
   CATALOG_MARD_221,
+  CATALOG_MARD_249,
   CATALOG_MARD_291,
   CORE_PALETTE_COUNT,
   paletteCalibrated,
   paletteCodes,
   paletteHex,
+  paletteIdsForCatalog,
   paletteNamesZh,
+  type CatalogMode,
 } from "../../algorithm/color";
 import { oklabToRgb } from "../../algorithm/board-scan-superpixel";
 import {
@@ -57,8 +60,8 @@ export function ScanSwatches({
   pool?: readonly number[];
   spec: string;
   stock: Record<string, number>;
-  catalogMode: "291" | "221";
-  onCatalogMode: (mode: "291" | "221") => void;
+  catalogMode: CatalogMode;
+  onCatalogMode: (mode: CatalogMode) => void;
   maxColorsCap: number | null;
   onMaxColorsCap: (next: number | null) => void;
   spotlightId: number | null;
@@ -100,15 +103,25 @@ export function ScanSwatches({
   const indices = groups[part >= 0 ? part : 0];
   const sample = useMemo(() => {
     if (!indices?.length || !corrected) return null;
+    const inferred = new Set(scan.result.inpaintedWatermarkCells);
+    const trusted = indices.filter(
+      (i) => !inferred.has(i) && !scan.features[i].holeEvidence?.weak,
+    );
+    const members = trusted.length ? trusted : indices;
     const raw = medianSwatch(
-      indices,
+      members,
       (i) =>
         scan.evidence?.[i]?.wallRgb ??
         scan.features[i]?.wallRgb ??
         oklabToRgb(scan.features[i].wallLab),
     );
-    const adjusted = medianSwatch(indices, (i) => oklabToRgb(corrected[i]));
-    return { raw, adjusted, choices: rankedSwatches(adjusted, pool, 3) };
+    const adjusted = medianSwatch(members, (i) => oklabToRgb(corrected[i]));
+    return {
+      raw,
+      adjusted,
+      trusted: trusted.length,
+      choices: pool?.length === 0 ? [] : rankedSwatches(adjusted, pool, 3),
+    };
   }, [scan, indices, corrected, pool]);
 
   const previewCounts = new Map(counts);
@@ -126,12 +139,14 @@ export function ScanSwatches({
   const needs = new Map<number, number>();
   for (const i of pending) needs.set(shown[i], (needs.get(shown[i]) ?? 0) + 1);
 
-  const maxAllowedIndex =
-    catalogMode === "221" ? CORE_PALETTE_COUNT - 1 : paletteCodes.length - 1;
+  const catalogSet = useMemo(
+    () => new Set(paletteIdsForCatalog(catalogMode)),
+    [catalogMode],
+  );
   const target = paletteCodes.indexOf(manual.trim().toUpperCase());
   const valid = (id: number) =>
     id >= 0 &&
-    id <= maxAllowedIndex &&
+    catalogSet.has(id) &&
     id !== current &&
     (!pool || pool.includes(id));
 
@@ -146,11 +161,22 @@ export function ScanSwatches({
     () => checkedMergeIds.filter((id) => counts.has(id)),
     [checkedMergeIds, counts],
   );
-  const resolvedMergeTarget =
-    activeMergeIds.includes(mergeTargetId)
-      ? mergeTargetId
-      : (activeMergeIds[0] ?? -1);
+  const targets = activeMergeIds.filter(
+    (id) => catalogSet.has(id) && (!pool || pool.includes(id)),
+  );
+  const resolvedMergeTarget = targets.includes(mergeTargetId)
+    ? mergeTargetId
+    : (targets[0] ?? -1);
 
+  const mergePreview =
+    activeMergeIds.length >= 2 && resolvedMergeTarget >= 0
+      ? mergePaletteIdsInGrid(
+          grid,
+          activeMergeIds,
+          resolvedMergeTarget,
+          blocked,
+        )
+      : undefined;
   const hasCommunityExt = useMemo(
     () => order.some(([id]) => id >= CORE_PALETTE_COUNT),
     [order],
@@ -189,11 +215,11 @@ export function ScanSwatches({
             <button
               type="button"
               className="line5"
-              aria-pressed={catalogMode === "291"}
+              aria-pressed={catalogMode === "249"}
               disabled={disabled}
-              onClick={() => onCatalogMode("291")}
+              onClick={() => onCatalogMode("249")}
             >
-              MARD 291 全色卡（含扩展）
+              MARD 249 实色（默认）
             </button>
             <button
               type="button"
@@ -203,6 +229,15 @@ export function ScanSwatches({
               onClick={() => onCatalogMode("221")}
             >
               MARD 221 核心色
+            </button>
+            <button
+              type="button"
+              className="line5"
+              aria-pressed={catalogMode === "291"}
+              disabled={disabled}
+              onClick={() => onCatalogMode("291")}
+            >
+              MARD 291 全色（含珠光/夜光特殊豆）
             </button>
             {canUndoGroupEdit && (
               <button
@@ -216,11 +251,17 @@ export function ScanSwatches({
             )}
           </div>
           <p>
-            {catalogMode === "291" ? CATALOG_MARD_291 : CATALOG_MARD_221} ·{" "}
-            {spec}。
-            {catalogMode === "291" || hasCommunityExt
-              ? "P/Q/R/T/Y/ZG 扩展色为社区参考色值，未做实物光谱标定，请以实物色卡为准。"
-              : "屏幕色仅供比对，未做实物标定。"}
+            {catalogMode === "221"
+              ? CATALOG_MARD_221
+              : catalogMode === "291"
+                ? CATALOG_MARD_291
+                : CATALOG_MARD_249}{" "}
+            · {spec}。
+            {catalogMode === "249"
+              ? "默认排除珠光/温变/透明/夜光特殊豆；R1..R28 补充实色为社区参考色值，请以实物色卡为准。"
+              : catalogMode === "291" || hasCommunityExt
+                ? "P/Q/R/T/Y/ZG 扩展色为社区参考色值，未做实物光谱标定，请以实物色卡为准。"
+                : "屏幕色仅供比对，未做实物标定。"}
             手修、锁格和推断格不参加换色。
           </p>
 
@@ -333,9 +374,25 @@ export function ScanSwatches({
               <p>
                 实采 {swatch(`rgb(${sample.raw})`)} {sample.raw.join("/")}　校正{" "}
                 {swatch(`rgb(${sample.adjusted})`)} {sample.adjusted.join("/")}
-                　→ 当前推荐 {swatch(paletteHex[current])} {formatLabel(current)}
+                　→ 当前备料 {swatch(paletteHex[current])}{" "}
+                {formatLabel(current)}
+                {!sample.trusted && "（缺少可信样本，仅供核对）"}
+                {sample.choices[0] && sample.choices[0].id !== current && (
+                  <span>
+                    {" "}
+                    · 最近色为 {sample.choices[0].code}，当前按
+                    {indices?.some((i) => scan.result.grid[i] !== grid[i])
+                      ? "人工或已采纳调整"
+                      : "整组限色与合色"}
+                    备料。
+                  </span>
+                )}
               </p>
-              <div className="scan-chips" role="group" aria-label="相近候选色替换">
+              <div
+                className="scan-chips"
+                role="group"
+                aria-label="相近候选色替换"
+              >
                 {sample.choices.map(({ id, code, nameZh, hex, delta }) => (
                   <button
                     type="button"
@@ -372,7 +429,8 @@ export function ScanSwatches({
               )}
               {manual.trim() &&
                 target >= 0 &&
-                (target > maxAllowedIndex || (pool && !pool.includes(target))) && (
+                (!catalogSet.has(target) ||
+                  (pool && !pool.includes(target))) && (
                   <p role="status">此色不在当前色池或库存中。</p>
                 )}
             </>
@@ -403,14 +461,24 @@ export function ScanSwatches({
           )}
 
           {activeMergeIds.length >= 2 && (
-            <div className="scan-chips" role="group" aria-label="勾选色组合并栏">
+            <div
+              className="scan-chips"
+              role="group"
+              aria-label="勾选色组合并栏"
+            >
               <span>已勾选 {activeMergeIds.length} 个色组 → 合并为</span>
+              {mergePreview && (
+                <span>
+                  预计调整 {mergePreview.changed} 颗，合并后用{" "}
+                  {new Set(mergePreview.grid.filter((id) => id >= 0)).size} 色
+                </span>
+              )}
               <select
                 aria-label="合并目标色号"
                 value={resolvedMergeTarget}
                 onChange={(e) => setMergeTargetId(Number(e.target.value))}
               >
-                {activeMergeIds.map((id) => (
+                {targets.map((id) => (
                   <option key={id} value={id}>
                     {formatLabel(id)}（{counts.get(id) ?? 0} 颗）
                   </option>
@@ -419,14 +487,10 @@ export function ScanSwatches({
               <button
                 type="button"
                 className="solid5"
-                disabled={disabled || resolvedMergeTarget < 0}
+                disabled={disabled || !mergePreview?.changed}
                 onClick={() => {
-                  const merged = mergePaletteIdsInGrid(
-                    grid,
-                    activeMergeIds,
-                    resolvedMergeTarget,
-                    blocked,
-                  );
+                  const merged = mergePreview;
+                  if (!merged) return;
                   if (merged.changed > 0) {
                     const fromLabels = activeMergeIds
                       .filter((id) => id !== resolvedMergeTarget)

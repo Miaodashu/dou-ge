@@ -1,3 +1,4 @@
+import { draftRevision, requireComplete } from "../../server/scan-contract.mjs";
 import { useState, useEffect, useRef } from "react";
 import { Popup } from "./common";
 import { AiOrbBadge, BeamPanel } from "./fx";
@@ -45,7 +46,10 @@ const visionOnlyCapabilities = (): AICapabilities => ({
   mode: "vision_only",
 });
 
-const defaultCapabilities = (model: string, service?: string): AICapabilities => {
+const defaultCapabilities = (
+  model: string,
+  service?: string,
+): AICapabilities => {
   if (!model || !model.trim()) return visionOnlyCapabilities();
   const lower = model.trim().toLowerCase();
   // Keep custom IDs in sync with createDashScopeAdapter until the probe returns.
@@ -128,7 +132,9 @@ export type DeploymentPrivacyInfo = {
 };
 
 export function describeDeploymentPrivacy(
-  hostname = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1",
+  hostname = typeof window !== "undefined"
+    ? window.location.hostname
+    : "127.0.0.1",
   isStaticPreview = !canConfigureAI,
 ): DeploymentPrivacyInfo {
   if (isStaticPreview) {
@@ -166,7 +172,9 @@ export function describeDeploymentPrivacy(
 
 export function classifyNonJsonGatewayError(
   status: number,
-  hostname = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1",
+  hostname = typeof window !== "undefined"
+    ? window.location.hostname
+    : "127.0.0.1",
 ): string {
   if (status === 413) {
     return "上传图片体积超出服务网关上限（HTTP 413），已保留当前豆稿，请裁剪图片后重试";
@@ -224,7 +232,12 @@ export function computeCapabilityBadges(input: {
     ? { id: "vision", title: "看图识别", status: "不支持", tone: "off" }
     : input.connected
       ? { id: "vision", title: "看图识别", status: "可用", tone: "ok" }
-      : { id: "vision", title: "看图识别", status: "待连接验证", tone: "pending" };
+      : {
+          id: "vision",
+          title: "看图识别",
+          status: "待连接验证",
+          tone: "pending",
+        };
 
   const patchBadge: CapabilityBadge = !visionSupported
     ? { id: "patch", title: "局部补丁修正", status: "不支持", tone: "off" }
@@ -282,11 +295,7 @@ export function computeCapabilityBadges(input: {
 }
 
 export type PipelineStepStatus =
-  | "running"
-  | "done"
-  | "skipped"
-  | "fallback"
-  | "degraded";
+  "running" | "done" | "skipped" | "fallback" | "degraded";
 
 export type PipelineStepState = {
   id:
@@ -321,6 +330,8 @@ export type ReviewIssue = {
 };
 
 export type PipelineResultDoc = {
+  keepSeparate?: [number, number][];
+  draftRevision?: string;
   reviewIssues?: ReviewIssue[];
   reviewRoundsUsed?: number;
   lowConfidenceCells?: number[];
@@ -388,6 +399,8 @@ export async function callAI(
   }
   const doc = await res.json();
   if (!res.ok) throw Error(doc.error || "连接失败");
+  if (action === "patch" || action === "analyze" || action === "generate")
+    requireComplete(doc);
   if (
     action === "generate" &&
     token &&
@@ -414,6 +427,51 @@ export async function callPipelineAI(
   }
   const token = session.token;
   const epoch = sessionEpoch;
+  const revision = draftRevision(body);
+  function checked(doc: PipelineResultDoc) {
+    requireComplete(doc);
+    const wanted = body.reviewOnly
+      ? ["review"]
+      : [
+          "triage",
+          "cleanse",
+          "workbench",
+          "palette_unify",
+          "micro_repair",
+          ...(body.reviewFinal ? ["review"] : []),
+        ];
+    if (
+      signal?.aborted ||
+      token !== session.token ||
+      epoch !== sessionEpoch ||
+      doc?.type !== "result" ||
+      doc.draftRevision !== revision ||
+      doc.ok !== true ||
+      "error" in doc ||
+      !Array.isArray(doc.clusters) ||
+      !Array.isArray(doc.confirmedPaletteIds) ||
+      doc.degraded !== false ||
+      doc.partialWarning !== "" ||
+      doc.reviewRoundsUsed !== Number(body.reviewFinal) ||
+      !Array.isArray(doc.steps) ||
+      doc.steps.length !== wanted.length ||
+      wanted.some((id, i) => {
+        const s = doc.steps[i];
+        return (
+          s?.id !== id ||
+          s.index !== i + 1 ||
+          s.total !== wanted.length ||
+          !(id === "cleanse"
+            ? s.status === "skipped"
+            : s.status === "done" ||
+              (id === "micro_repair" && s.status === "skipped"))
+        );
+      }) ||
+      (body.reviewFinal && !Array.isArray(doc.reviewIssues))
+    )
+      throw Error("AI 还原未完整完成，已保留调用前原稿。");
+    return doc;
+  }
   const res = await fetch("/api/studio/pipeline", {
     method: "POST",
     headers: {
@@ -421,38 +479,27 @@ export async function callPipelineAI(
       "X-Douge": "studio",
       "X-Studio-Session": token,
     },
-    body: JSON.stringify({ ...body, stream: true }),
+    body: JSON.stringify({ ...body, draftRevision: revision, stream: true }),
     signal,
   });
 
-  const handle401 = () => {
-    if (
-      !signal?.aborted &&
-      token &&
-      session.token === token &&
-      sessionEpoch === epoch
-    ) {
-      session.token = "";
-      session.imageVerified = false;
-      sessionChanged(true);
-    }
-  };
-
-  if (res.status === 401) {
-    handle401();
-    throw Error("AI 会话已失效，请重新连接");
-  }
-
+  if (!res.ok)
+    throw Error(
+      res.status === 401
+        ? "AI 会话已失效，请重新连接"
+        : "AI 请求失败，已保留调用前原稿。",
+    );
   const contentType = res.headers.get("content-type") || "";
   if (contentType.includes("application/x-ndjson") && res.body) {
     const reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "";
     let finalDoc: PipelineResultDoc | null = null;
 
     const handleLine = (rawLine: string) => {
       const line = rawLine.trim();
       if (!line) return;
+      if (finalDoc) throw Error("终稿后出现多余数据，已保留调用前原稿。");
       const evt = JSON.parse(line) as
         | { type: "step"; step: PipelineStepState }
         | { type: "error"; status?: number; error?: string }
@@ -460,11 +507,10 @@ export async function callPipelineAI(
       if (evt.type === "step" && "step" in evt && evt.step) {
         onStep?.(evt.step);
       } else if (evt.type === "error") {
-        if ("status" in evt && evt.status === 401) handle401();
         throw Error(("error" in evt && evt.error) || "AI 深度还原失败");
       } else if ("grid" in evt && Array.isArray(evt.grid)) {
         finalDoc = evt;
-      }
+      } else throw Error("响应格式无效，已保留调用前原稿。");
     };
 
     try {
@@ -481,7 +527,7 @@ export async function callPipelineAI(
         }
       }
       buffer += decoder.decode();
-      if (buffer.trim()) handleLine(buffer);
+      if (buffer.trim()) throw Error("响应截断，已保留调用前原稿。");
     } finally {
       reader.releaseLock();
     }
@@ -489,16 +535,7 @@ export async function callPipelineAI(
     if (!finalDoc) {
       throw Error("AI 深度还原连接中断，已保留当前豆稿");
     }
-    const resolvedDoc: PipelineResultDoc = finalDoc;
-    if (
-      token &&
-      session.token === token &&
-      sessionEpoch === epoch &&
-      resolvedDoc.steps?.some((s) => s.id === "cleanse" && s.status === "done")
-    ) {
-      session.imageVerified = true;
-    }
-    return resolvedDoc;
+    return checked(finalDoc);
   }
 
   if (!contentType.includes("application/json")) {
@@ -509,7 +546,7 @@ export async function callPipelineAI(
   if (Array.isArray(doc.steps)) {
     for (const s of doc.steps as PipelineStepState[]) onStep?.(s);
   }
-  return doc as PipelineResultDoc;
+  return checked(doc);
 }
 
 export const currentAIService = () => ({
@@ -556,9 +593,7 @@ function normalizeProviders(doc: {
             transparentBg: false,
           },
         ],
-        visionModels: [
-          { id: "gpt-4o-mini", label: "GPT-4o mini（视觉分析）" },
-        ],
+        visionModels: [{ id: "gpt-4o-mini", label: "GPT-4o mini（视觉分析）" }],
       }));
   }
   return [];
@@ -614,8 +649,7 @@ export function AI({ close }: { close: () => void }) {
           VM(list[0].defaultVisionModel || "");
         } else if (list.length) {
           const found = list.find((p) => p.id === service);
-          if (found && !visionModel)
-            VM(found.defaultVisionModel || "");
+          if (found && !visionModel) VM(found.defaultVisionModel || "");
         }
       })
       .catch(() => {});
@@ -672,9 +706,7 @@ export function AI({ close }: { close: () => void }) {
         const resolvedVision =
           typeof v.visionModel === "string" && v.visionModel
             ? v.visionModel
-            : visionModel.trim() ||
-              activeProvider?.defaultVisionModel ||
-              model;
+            : visionModel.trim() || activeProvider?.defaultVisionModel || model;
         const resolvedModel =
           typeof v.model === "string"
             ? v.model
@@ -820,7 +852,8 @@ export function AI({ close }: { close: () => void }) {
             )}
             {activeProvider?.visionOnly ? (
               <p className="scan-hint">
-                纯视觉分析服务：已支持完整 AI 深度还原流水线、智能识格与补丁精修，无需配置生图模型
+                纯视觉分析服务：已支持完整 AI
+                深度还原流水线、智能识格与补丁精修，无需配置生图模型
               </p>
             ) : (
               activeProvider && (
@@ -868,7 +901,9 @@ export function AI({ close }: { close: () => void }) {
                       ))}
                     </div>
                     <input
-                      disabled={busy || activeProvider?.allowCustomModel === false}
+                      disabled={
+                        busy || activeProvider?.allowCustomModel === false
+                      }
                       aria-label="模型"
                       value={model}
                       onChange={(e) => {
@@ -948,7 +983,11 @@ export function AI({ close }: { close: () => void }) {
           </>
         ) : (
           <>
-            <p>{privacy.mode === "public_https" ? "AI 网关暂未就绪，可稍后重试或直接使用离线识别。" : "本机服务未就绪，可稍后重试或使用离线识别。"}</p>
+            <p>
+              {privacy.mode === "public_https"
+                ? "AI 网关暂未就绪，可稍后重试或直接使用离线识别。"
+                : "本机服务未就绪，可稍后重试或使用离线识别。"}
+            </p>
             {msg && (
               <p role="status" className="ai-connect-status5">
                 {msg}

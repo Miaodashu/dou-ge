@@ -1195,7 +1195,7 @@ export async function gridFromRepairedImages(
     try {
       img = await loadImage(image);
     } catch {
-      continue;
+      throw Error("部分候选图无法解码，已保留当前稿。");
     }
     const raw = sampleModelImageWithAutoLattice(img, cols, rows, allowed, {
       referenceGrid: input.grid,

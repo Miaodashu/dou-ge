@@ -8,8 +8,11 @@ import { codes, colors, stats, full } from "../render/render";
 import type { Config } from "../algorithm/runner";
 import {
   CATALOG_MARD_221,
+  CATALOG_MARD_249,
   CATALOG_MARD_291,
   CORE_PALETTE_COUNT,
+  isSolidPaletteId,
+  isSpecialOpticalPaletteId,
   nearestSubstitute,
 } from "../algorithm/color";
 import { adjust, retain } from "../storage/boards";
@@ -29,7 +32,11 @@ export const palette291 =
       [...(codes[i] + hex)].map((c) => c.charCodeAt(0)),
     ),
   );
-const VALID_CATALOGS = new Set<string>([CATALOG_MARD_221, CATALOG_MARD_291]);
+const VALID_CATALOGS = new Set<string>([
+  CATALOG_MARD_221,
+  CATALOG_MARD_249,
+  CATALOG_MARD_291,
+]);
 export const config = (w = 30, h = w): Config => ({
   w,
   h,
@@ -52,14 +59,37 @@ export const layer = () => ({
 });
 export type Stage = "创作" | "备料" | "跟拼";
 export type ScanFlag = {
+  kind?: "color" | "missing" | "extra" | "occluded" | "alignment";
+  inferred?: boolean;
   i: number;
   id: number;
   source: "ai-occluded" | "ai-review" | "inferred" | "uncertain";
 };
-export type Work = {
+type ScanAppearance = import("../algorithm/scan-finish").ScanAppearance;
+export type ScanState = {
+  scanLimit?: number | null;
   catalogVersion?: string;
+  scanLocks?: {
+    i: number;
+    id: number;
+    kind: "paint" | "empty" | "anchor" | "background";
+  }[];
   scanFlags?: ScanFlag[];
+  scanAppearance?: ScanAppearance;
   scanOcclusion?: boolean;
+};
+export function scanState(p: ScanState): ScanState {
+  return {
+    scanLimit: p.scanLimit,
+    catalogVersion: p.catalogVersion,
+    scanLocks: p.scanLocks,
+    scanFlags: p.scanFlags,
+    scanAppearance: p.scanAppearance,
+    scanOcclusion: p.scanOcclusion,
+  };
+}
+export type Work = ScanState & {
+  scanOriginal?: ScanState & { grid: number[]; w: number; h: number };
   id: string;
   name: string;
   origin: string;
@@ -76,7 +106,7 @@ export type Work = {
   layer: ReturnType<typeof layer>;
   tags: string;
   star: boolean;
-  history: { grid: number[]; time: number }[];
+  history: ({ grid: number[]; time: number } & ScanState)[];
   stage: Stage;
   done: number[];
   ready: number[];
@@ -105,8 +135,12 @@ export function createWork(
   origin: string,
 ): Work {
   const min = origin === "实拍还原" ? 4 : 1;
-  if (!int(cfg.w, 128, min) || !int(cfg.h, 128, min) ||
-      !Array.isArray(grid) || grid.length !== cfg.w * cfg.h)
+  if (
+    !int(cfg.w, 128, min) ||
+    !int(cfg.h, 128, min) ||
+    !Array.isArray(grid) ||
+    grid.length !== cfg.w * cfg.h
+  )
     throw Error("作品尺寸必须是 " + min + " 到 128 的整数，格数须与尺寸一致");
   return {
     id: uid(),
@@ -143,17 +177,43 @@ export function revise(p: Work, grid: number[]): Work {
       changed.add(p.grid[i]);
     }
   });
-  if (!changed.size) return p;
+  const restored = p.history.find((item) => item.grid === grid);
+  if (!changed.size && !restored) return p;
+  const upgradeCatalog = (base: string | undefined, g: readonly number[]) =>
+    g.some((v) => isSpecialOpticalPaletteId(v))
+      ? CATALOG_MARD_291
+      : base === CATALOG_MARD_221 && g.some((v) => v >= CORE_PALETTE_COUNT)
+        ? CATALOG_MARD_249
+        : g.some((v) => v >= CORE_PALETTE_COUNT)
+          ? (base ?? CATALOG_MARD_249)
+          : base;
   return {
     ...p,
     grid,
-    catalogVersion: grid.some((v) => v >= CORE_PALETTE_COUNT)
-      ? CATALOG_MARD_291
-      : p.catalogVersion,
+    catalogVersion: upgradeCatalog(p.catalogVersion, grid),
+    scanLocks: p.scanLocks?.filter((f) => grid[f.i] === f.id),
     scanFlags: p.scanFlags?.filter((f) => grid[f.i] === f.id),
+    scanAppearance: p.scanAppearance && {
+      ...p.scanAppearance,
+      groups: p.scanAppearance.groups.map((v, i) =>
+        grid[i] === p.grid[i] ? v : -1,
+      ),
+    },
+    ...(restored
+      ? {
+          ...scanState(restored),
+          catalogVersion: upgradeCatalog(
+            restored.catalogVersion ?? p.catalogVersion,
+            grid,
+          ),
+        }
+      : {}),
     done: retain(p.done, p.grid, grid),
     ready: p.ready.filter((id) => !changed.has(id)),
-    history: [{ grid: p.grid, time: p.time }, ...p.history].slice(0, 12),
+    history: [
+      { grid: p.grid, time: p.time, ...scanState(p) },
+      ...p.history,
+    ].slice(0, 12),
   };
 }
 export type Ledger = {
@@ -236,13 +296,31 @@ export function stockedPaletteIds(
   }
   return out;
 }
+export function bulkReplace(p: Work, from: number, to: number) {
+  if (
+    !Number.isInteger(to) ||
+    to < 0 ||
+    to >= codes.length ||
+    (p.catalogVersion === CATALOG_MARD_221 && to >= CORE_PALETTE_COUNT) ||
+    (p.catalogVersion === CATALOG_MARD_249 && !isSolidPaletteId(to))
+  )
+    return p.grid;
+  const protectedCells = new Set(p.scanLocks?.map((f) => f.i));
+  return p.grid.map((v, i) => (v === from && !protectedCells.has(i) ? to : v));
+}
 export function substituteForShortage(p: Work, db: DB, id: number) {
   const used = new Map(stats(p.grid));
-  const need = used.get(id) ?? 0;
+  const need =
+    (used.get(id) ?? 0) - (p.scanLocks?.filter((f) => f.id === id).length ?? 0);
   if (need <= 0) return null;
   const candidates: number[] = [];
   for (let cand = 0; cand < codes.length; cand++) {
-    if (cand === id) continue;
+    if (
+      cand === id ||
+      (p.catalogVersion === CATALOG_MARD_221 && cand >= CORE_PALETTE_COUNT) ||
+      (p.catalogVersion === CATALOG_MARD_249 && !isSolidPaletteId(cand))
+    )
+      continue;
     const have = db.stock[stockKey(p.spec, cand)] ?? 0;
     const reserved = used.get(cand) ?? 0;
     if (have >= reserved + need) candidates.push(cand);
@@ -276,6 +354,7 @@ function hasExtendedPaletteId(p: Work): boolean {
   return (
     over(p.grid) ||
     over(p.original) ||
+    over(p.scanOriginal?.grid) ||
     over(p.baseline) ||
     over(p.ready) ||
     over(p.cfg?.allowed) ||
@@ -283,12 +362,15 @@ function hasExtendedPaletteId(p: Work): boolean {
   );
 }
 export const fileOf = (p: Work) => {
+  if (p.catalogVersion !== undefined && !VALID_CATALOGS.has(p.catalogVersion))
+    throw Error("色卡版本不兼容");
   const ext = hasExtendedPaletteId(p);
   return {
     ...p,
     format: WORK_FORMAT,
-    catalogVersion: ext ? CATALOG_MARD_291 : p.catalogVersion,
+    catalogVersion: p.catalogVersion ?? (ext ? CATALOG_MARD_291 : undefined),
     scanFlags: p.scanFlags?.filter((f) => p.grid[f.i] === f.id),
+    scanLocks: p.scanLocks?.filter((f) => p.grid[f.i] === f.id),
     palette: ext ? palette291 : palette,
     source: undefined,
     ref: undefined,
@@ -300,18 +382,101 @@ export const fileOf = (p: Work) => {
 };
 const int = (v: number, max = 128, min = 1) =>
   Number.isInteger(v) && v >= min && v <= max;
+function checkedScan(s: ScanState, grid: number[]): ScanState {
+  if (
+    s.catalogVersion !== undefined &&
+    (!VALID_CATALOGS.has(s.catalogVersion) ||
+      (s.catalogVersion === CATALOG_MARD_221 &&
+        grid.some((id) => id >= CORE_PALETTE_COUNT)) ||
+      (s.catalogVersion === CATALOG_MARD_249 &&
+        grid.some((id) => isSpecialOpticalPaletteId(id))))
+  )
+    throw Error("色卡版本不兼容");
+  if (s.scanLimit != null && !int(s.scanLimit, codes.length))
+    throw Error("实拍限色无效");
+  const locks = s.scanLocks;
+  if (
+    locks !== undefined &&
+    (!Array.isArray(locks) ||
+      locks.length > grid.length ||
+      locks.some(
+        (l) =>
+          !l ||
+          !int(l.i, grid.length - 1, 0) ||
+          l.id !== grid[l.i] ||
+          !["empty", "paint", "background", "anchor"].includes(l.kind) ||
+          ["empty", "background"].includes(l.kind) !== l.id < 0,
+      ) ||
+      new Set(locks.map((l) => l.i)).size !== locks.length)
+  )
+    throw Error("校准锁与格网不匹配");
+  const a = s.scanAppearance;
+  if (
+    a !== undefined &&
+    (!a ||
+      a.version !== 1 ||
+      !Array.isArray(a.groups) ||
+      a.groups.length !== grid.length ||
+      !Array.isArray(a.swatches) ||
+      a.swatches.length > grid.length ||
+      a.swatches.some(
+        (hex) => typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex),
+      ) ||
+      a.groups.some(
+        (g, i) =>
+          !int(g, a.swatches.length - 1, -1) || (grid[i] < 0 && g !== -1),
+      ))
+  )
+    throw Error("实采色组与格网不匹配");
+  const flags = s.scanFlags;
+  if (
+    flags !== undefined &&
+    (!Array.isArray(flags) ||
+      flags.length > grid.length ||
+      flags.some(
+        (f) =>
+          !f ||
+          !int(f.i, grid.length - 1, 0) ||
+          f.id !== grid[f.i] ||
+          (f.kind !== undefined &&
+            !["color", "missing", "extra", "occluded", "alignment"].includes(
+              f.kind,
+            )) ||
+          (f.inferred !== undefined && typeof f.inferred !== "boolean") ||
+          !["ai-occluded", "ai-review", "inferred", "uncertain"].includes(
+            f.source,
+          ),
+      ))
+  )
+    throw Error("待核记录无效");
+  return {
+    scanAppearance: a && {
+      version: 1,
+      groups: a.groups.slice(),
+      swatches: a.swatches.slice(),
+    },
+    ...(s.catalogVersion ? { catalogVersion: s.catalogVersion } : {}),
+    scanLimit: s.scanLimit,
+    scanLocks: locks?.map(({ i, id, kind }) => ({ i, id, kind })),
+    scanFlags: flags?.map(({ i, id, source, inferred, kind }) => ({
+      ...(kind ? { kind } : {}),
+      i,
+      id,
+      source,
+      ...(inferred === true ? { inferred: true } : {}),
+    })),
+    scanOcclusion: s.scanOcclusion === true || undefined,
+  };
+}
 function validateWork(o: ReturnType<typeof fileOf>) {
   const min = o?.origin === "实拍还原" ? 4 : 1;
   const catalogOk =
     o?.catalogVersion === undefined || VALID_CATALOGS.has(o.catalogVersion);
   const paletteOk =
     (o?.palette === palette && catalogOk) ||
-    (o?.palette === palette291 &&
-      (o.catalogVersion === undefined || o.catalogVersion === CATALOG_MARD_291));
+    (o?.palette === palette291 && catalogOk);
   const maxId =
-    o?.palette === palette291 || o?.catalogVersion === CATALOG_MARD_291
-      ? codes.length - 1
-      : CORE_PALETTE_COUNT - 1;
+    o?.palette === palette291 ? codes.length - 1 : CORE_PALETTE_COUNT - 1;
   const c = o?.cfg,
     valid = (g: number[]) =>
       Array.isArray(g) &&
@@ -348,6 +513,23 @@ function validateWork(o: ReturnType<typeof fileOf>) {
     !o.ready.every((i) => int(i, maxId, 0))
   )
     throw Error("作品格式、色卡或尺寸不兼容，未写入");
+  checkedScan(o, o.grid);
+  const orig = o.scanOriginal;
+  if (orig !== undefined) {
+    if (
+      !orig ||
+      !int(orig.w) ||
+      !int(orig.h) ||
+      !Array.isArray(orig.grid) ||
+      orig.grid.length !== orig.w * orig.h ||
+      orig.grid.some((id) => !int(id, maxId, -1))
+    )
+      throw Error("实拍原稿无效");
+    checkedScan(orig, orig.grid);
+  }
+  if (Array.isArray(o.history))
+    for (const item of o.history.slice(0, 12))
+      if (item && valid(item.grid)) checkedScan(item, item.grid);
   const f = c.frame;
   if (
     !f ||
@@ -392,8 +574,11 @@ export function readWork(o: ReturnType<typeof fileOf>) {
   );
   if (o.catalogVersion) p.catalogVersion = o.catalogVersion;
   else if (o.palette === palette291) p.catalogVersion = CATALOG_MARD_291;
-  if (o.scanFlags)
-    p.scanFlags = o.scanFlags.map(({ i, id, source }) => ({ i, id, source }));
+  Object.assign(p, checkedScan(o, o.grid));
+  if (o.scanOriginal) {
+    const { w, h, grid } = o.scanOriginal;
+    p.scanOriginal = { w, h, grid, ...checkedScan(o.scanOriginal, grid) };
+  }
   if (o.scanOcclusion === true) p.scanOcclusion = true;
   p.mode = int(o.mode, c.mini ? 9 : 8, 6) ? o.mode : 7;
   p.join = o.join !== false;
@@ -439,7 +624,11 @@ export function readWork(o: ReturnType<typeof fileOf>) {
     p.history = o.history
       .slice(0, 12)
       .filter((x) => x && valid(x.grid) && Number.isFinite(x.time))
-      .map(({ grid, time }) => ({ grid, time }));
+      .map((item) => ({
+        grid: item.grid,
+        time: item.time,
+        ...checkedScan(item, item.grid),
+      }));
   return p;
 }
 // The revision check and inventory + work writes share one serializable transaction.
@@ -575,7 +764,8 @@ export function parseStock(csv: string, spec: string) {
 export function readWorkDocument(value: unknown) {
   const doc = unpackWorkDocument(value);
   const read = (item: unknown) => readWork(item as ReturnType<typeof fileOf>);
-  if (doc.kind === "work") return { kind: "work" as const, work: read(doc.item) };
+  if (doc.kind === "work")
+    return { kind: "work" as const, work: read(doc.item) };
   const works: Work[] = [];
   for (const item of doc.items) {
     try {
@@ -584,7 +774,11 @@ export function readWorkDocument(value: unknown) {
       // Skip only this record. The confirmation reports the skipped count.
     }
   }
-  return { kind: "library" as const, works, skipped: doc.items.length - works.length };
+  return {
+    kind: "library" as const,
+    works,
+    skipped: doc.items.length - works.length,
+  };
 }
 
 export const workLibraryOf = (works: Work[]) =>

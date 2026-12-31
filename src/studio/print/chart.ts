@@ -1,3 +1,7 @@
+import {
+  CATALOG_MARD_249,
+  isSpecialOpticalPaletteId,
+} from "../../algorithm/color";
 import { boardLayout } from "../make-tiles";
 
 export type PrintCatalog = {
@@ -13,6 +17,10 @@ export type ChartInput = {
   grid: ArrayLike<number>; // row-major, -1 is empty
   catalog: PrintCatalog;
   note?: string;
+  fills?: readonly string[];
+  fallback?: readonly number[];
+  inferred?: readonly number[];
+  calibrated?: readonly boolean[];
 };
 
 function contrast(hex: string) {
@@ -56,10 +64,42 @@ export function makeChart(input: ChartInput) {
   );
   const grid = Object.freeze(Array.from(input.grid));
   for (const id of grid) {
-    if (!Number.isInteger(id) || id < -1 || id >= colors.length)
+    if (
+      !Number.isInteger(id) ||
+      id < -1 ||
+      id >= colors.length ||
+      (catalog.label === CATALOG_MARD_249 && isSpecialOpticalPaletteId(id))
+    )
       throw Error("确认稿包含当前色卡中不存在的色号，请核对色卡版本");
   }
 
+  if (
+    input.fills &&
+    (input.fills.length !== grid.length ||
+      input.fills.some((s, i) =>
+        grid[i] < 0 ? s !== "" : !/^#[\da-f]{6}$/i.test(s),
+      ))
+  )
+    throw Error("实采显示层与确认稿不匹配");
+  const fills =
+    input.fills &&
+    Object.freeze(
+      input.fills.map((hex) =>
+        Object.freeze({ hex, ink: hex ? contrast(hex) : "#000000" }),
+      ),
+    );
+  const fallback = new Set(input.fallback);
+  for (const i of fallback)
+    if (!Number.isInteger(i) || i < 0 || i >= grid.length || grid[i] < 0)
+      throw Error("回退位置与确认稿不符");
+  const inferred = input.inferred?.length
+    ? Array<boolean>(grid.length).fill(false)
+    : undefined;
+  for (const i of input.inferred ?? []) {
+    if (!Number.isInteger(i) || i < 0 || i >= grid.length || grid[i] < 0)
+      throw Error("推断位置与确认稿不符");
+    inferred![i] = true;
+  }
   const { tiles, cols, rows } = boardLayout(w, h, 40, 35);
   function region(
     x: number,
@@ -69,17 +109,34 @@ export function makeChart(input: ChartInput) {
     index: number,
   ) {
     const count = new Map<number, number>();
+    const samples = new Map<number, string>();
     let total = 0;
     for (let j = y; j < y + height; j++) {
       for (let i = x; i < x + width; i++) {
         const id = grid[j * w + i];
         if (id === -1) continue;
         total++;
+        if (
+          fills &&
+          !samples.has(id) &&
+          !fallback.has(j * w + i) &&
+          !inferred?.[j * w + i]
+        )
+          samples.set(id, fills[j * w + i].hex);
         count.set(id, (count.get(id) ?? 0) + 1);
       }
     }
     const legend = colors.flatMap((color, i) =>
-      count.has(i) ? [Object.freeze({ ...color, id: i, count: count.get(i)! })] : [],
+      count.has(i)
+        ? [
+            Object.freeze({
+              ...color,
+              id: i,
+              sample: samples.get(i),
+              count: count.get(i)!,
+            }),
+          ]
+        : [],
     );
     return Object.freeze({
       x,
@@ -113,6 +170,12 @@ export function makeChart(input: ChartInput) {
     w,
     h,
     grid,
+    fills,
+    calibrated: input.calibrated,
+    fallback: input.fallback?.length
+      ? Object.freeze(grid.map((_, i) => fallback.has(i)))
+      : undefined,
+    inferred: inferred && Object.freeze(inferred),
     colors,
     cols,
     rows,

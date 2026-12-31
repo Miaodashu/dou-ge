@@ -19,6 +19,7 @@ export function ScanPhotoReview({
   onIndex,
   photo,
   grid,
+  fills,
   cols,
   rows,
 }: {
@@ -27,6 +28,7 @@ export function ScanPhotoReview({
   onIndex: (index: number) => void;
   photo: string;
   grid: number[];
+  fills?: string[];
   cols: number;
   rows: number;
 }) {
@@ -76,7 +78,11 @@ export function ScanPhotoReview({
               y={r}
               width="1"
               height="1"
-              fill={paletteHex[grid[r * cols + c]] ?? "#cdd3d9"}
+              fill={
+                fills?.[r * cols + c] ||
+                paletteHex[grid[r * cols + c]] ||
+                "#cdd3d9"
+              }
               stroke={k === 12 ? "#00e4ff" : "none"}
               strokeWidth=".075"
             />

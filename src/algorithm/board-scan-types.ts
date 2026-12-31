@@ -1,5 +1,6 @@
 export type CellFeature = {
   holeEvidence?: { occupied: boolean; weak: boolean };
+  ringSpread?: number;
   wallRgb?: [number, number, number];
   wallLab: [number, number, number];
   holeL: number;
@@ -34,6 +35,8 @@ export type BoardScanOptions = {
   preselectedPaletteIds?: readonly number[];
   estimatedColorCount?: number;
   watermarkInpaint?: boolean;
+  /** In interactive recovery the user alone confirms changes to occupancy. */
+  preserveMaskOccupancy?: boolean;
   spatialCoherence?: boolean;
   levelsNormalization?: boolean;
   clusterConvergence?: boolean;
@@ -115,6 +118,8 @@ export type LatticeResidualStats = {
 };
 
 export type BoardScanResult = {
+  materialAudit?: import("./scan-finish").MaterialAudit;
+  appearance?: import("./scan-finish").ScanAppearance;
   /** Session only. Calibrated Oklab per cell before palette quantisation. */
   corrected?: [number, number, number][];
   /** Session only. Detail-preserving fine clusters (1..K) with Top-3 MARD candidates. */
@@ -127,5 +132,6 @@ export type BoardScanResult = {
   occupied: Uint8Array;
   lowConfidenceCells: number[];
   inpaintedWatermarkCells: number[];
+  watermarkSuspects?:number[];
   estimatedBoardLab: [number, number, number];
 };
